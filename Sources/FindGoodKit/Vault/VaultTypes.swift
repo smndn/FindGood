@@ -286,9 +286,15 @@ public struct BackupStatus: Codable, Equatable, Sendable {
     public var paused: Bool
     public var lastProblem: String?
     public var updated: Date
+    /// Recent measured upload speed in bytes per second; nil before any upload has been timed.
+    public var bytesPerSecond: Double?
+    /// Rough seconds left at the measured speed; nil when speed is unknown, 0 when caught up.
+    public var estimatedSecondsRemaining: Double?
     public init(locationId: String, filesTotal: Int = 0, filesBackedUp: Int = 0, bytesTotal: Int64 = 0, bytesBackedUp: Int64 = 0,
-                bytesToday: Int64 = 0, paused: Bool = false, lastProblem: String? = nil, updated: Date = Date()) {
+                bytesToday: Int64 = 0, paused: Bool = false, lastProblem: String? = nil, updated: Date = Date(),
+                bytesPerSecond: Double? = nil, estimatedSecondsRemaining: Double? = nil) {
         self.locationId = locationId; self.filesTotal = filesTotal; self.filesBackedUp = filesBackedUp; self.bytesTotal = bytesTotal
         self.bytesBackedUp = bytesBackedUp; self.bytesToday = bytesToday; self.paused = paused; self.lastProblem = lastProblem; self.updated = updated
+        self.bytesPerSecond = bytesPerSecond; self.estimatedSecondsRemaining = estimatedSecondsRemaining
     }
 }

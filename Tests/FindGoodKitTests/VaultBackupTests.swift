@@ -1,0 +1,711 @@
+import XCTest
+@testable import FindGoodKit
+
+final class VaultBackupTests: XCTestCase {
+    private var tempRoot: URL!
+    private var masterRoot: URL!
+    private var remoteRoot: URL!
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("findgood-vault-backup-tests-\(UUID().uuidString)", isDirectory: true)
+        masterRoot = tempRoot.appendingPathComponent("master", isDirectory: true)
+        remoteRoot = tempRoot.appendingPathComponent("remote", isDirectory: true)
+        try FileManager.default.createDirectory(at: masterRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: remoteRoot, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        if let tempRoot {
+            try? FileManager.default.removeItem(at: tempRoot)
+        }
+        try super.tearDownWithError()
+    }
+
+    // MARK: - Helpers
+
+    @discardableResult
+    private func writeFile(under root: URL, relativePath: String, content: String, modified: Date? = nil) throws -> URL {
+        let url = root.appendingPathComponent(relativePath)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(content.utf8).write(to: url, options: .atomic)
+        if let modified {
+            try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: url.path)
+        }
+        return url
+    }
+
+    private func makeDate(year: Int, month: Int, day: Int, hour: Int = 12, minute: Int = 0) -> Date {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        return cal.date(from: DateComponents(year: year, month: month, day: day, hour: hour, minute: minute))!
+    }
+
+    private var utcCalendar: Calendar {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        return cal
+    }
+
+    private func assertNoForbiddenVerbs(_ runner: FakeRcloneRunner, file: StaticString = #filePath, line: UInt = #line) {
+        let forbidden: Set<String> = ["sync", "move", "moveto", "delete", "deletefile", "purge", "rmdir", "rmdirs"]
+        for args in runner.recordedCalls {
+            let verb = args.first(where: { !$0.hasPrefix("-") })?.lowercased() ?? ""
+            XCTAssertFalse(forbidden.contains(verb), "Forbidden rclone verb called: \(args)", file: file, line: line)
+        }
+    }
+
+    // MARK: - 1. Plan: missing, changed, mismatch, ordering, persistence
+
+    func testPlanFindsMissingChangedAndOrdersNewestTripsFirstThenRestOldestFirst() async throws {
+        let jan2022 = makeDate(year: 2022, month: 1, day: 10)
+        let nov2025 = makeDate(year: 2025, month: 11, day: 20)
+        let mar2026 = makeDate(year: 2026, month: 3, day: 15)
+        let may2026 = makeDate(year: 2026, month: 5, day: 12)
+
+        // Already backed up identically
+        try writeFile(under: masterRoot, relativePath: "RawFootage/APR-26/SYD-MEL/done.mov", content: "identical-bytes", modified: mar2026)
+        try writeFile(under: remoteRoot, relativePath: "RawFootage/APR-26/SYD-MEL/done.mov", content: "identical-bytes", modified: mar2026)
+
+        // Missing trips (newest trip should come before older trip)
+        try writeFile(under: masterRoot, relativePath: "RawFootage/MAR-26/SYD-SIN/older_trip.mov", content: "march-clip", modified: mar2026)
+        try writeFile(under: masterRoot, relativePath: "RawFootage/MAY-26/BOM-KUL/newest_trip.mov", content: "may-clip", modified: may2026)
+
+        // Non-trip ("the rest") should come after trips, oldest first
+        try writeFile(under: masterRoot, relativePath: "RawFootage/Archive/newer_misc.mov", content: "newer-misc", modified: nov2025)
+        try writeFile(under: masterRoot, relativePath: "RawFootage/Archive/older_misc.mov", content: "older-misc", modified: jan2022)
+
+        // Different size on remote
+        try writeFile(under: masterRoot, relativePath: "RawFootage/FEB-26/DXB-LHR/resized.mov", content: "1234567890", modified: mar2026)
+        try writeFile(under: remoteRoot, relativePath: "RawFootage/FEB-26/DXB-LHR/resized.mov", content: "12345", modified: mar2026)
+
+        // Same size, different SHA-256 on remote
+        try writeFile(under: masterRoot, relativePath: "RawFootage/JAN-26/HND-SYD/corrupt.mov", content: "AAAA", modified: mar2026)
+        try writeFile(under: remoteRoot, relativePath: "RawFootage/JAN-26/HND-SYD/corrupt.mov", content: "BBBB", modified: mar2026)
+
+        let runner = FakeRcloneRunner(remoteRoot: remoteRoot)
+        let planner = BackupPlanner(masterRoot: masterRoot, remote: remoteRoot.path, folders: ["RawFootage"], runner: runner)
+        let plan = try await planner.buildPlan(locationId: "loc_testdrive123456789012345")
+
+        XCTAssertEqual(plan.totalFiles, 7)
+        XCTAssertEqual(plan.alreadyBackedUpFiles, 1)
+        XCTAssertEqual(plan.items.count, 6)
+
+        // Verify order: MAY-26 -> MAR-26 -> FEB-26 -> JAN-26 -> Archive/older_misc -> Archive/newer_misc
+        XCTAssertEqual(plan.items.map(\.relativePath), [
+            "RawFootage/MAY-26/BOM-KUL/newest_trip.mov",
+            "RawFootage/MAR-26/SYD-SIN/older_trip.mov",
+            "RawFootage/FEB-26/DXB-LHR/resized.mov",
+            "RawFootage/JAN-26/HND-SYD/corrupt.mov",
+            "RawFootage/Archive/older_misc.mov",
+            "RawFootage/Archive/newer_misc.mov"
+        ])
+
+        let resized = try XCTUnwrap(plan.items.first { $0.relativePath.hasSuffix("resized.mov") })
+        XCTAssertEqual(resized.reason, .sizeChanged)
+        XCTAssertTrue(resized.requiresOverwriteApproval)
+
+        let corrupt = try XCTUnwrap(plan.items.first { $0.relativePath.hasSuffix("corrupt.mov") })
+        XCTAssertEqual(corrupt.reason, .hashMismatch)
+        XCTAssertTrue(corrupt.requiresOverwriteApproval)
+
+        // Plan persisted to .findgood/backup/plan.json
+        let loaded = BackupLedgerStore(masterRoot: masterRoot).loadPlan()
+        XCTAssertEqual(loaded, plan)
+        assertNoForbiddenVerbs(runner)
+    }
+
+    // MARK: - 2. Exclusions
+
+    func testPlannerExcludesFinalCutHiddenIncomingAndFindGoodFolders() async throws {
+        try writeFile(under: masterRoot, relativePath: "RawFootage/MAY-26/keep.mov", content: "keep-me")
+        try writeFile(under: masterRoot, relativePath: "RawFootage/MAY-26/keep.lrv", content: "preview-ok")
+        try writeFile(under: masterRoot, relativePath: "RawFootage/Project.fcpbundle/CurrentVersion.flexolibrary", content: "fcp")
+        try writeFile(under: masterRoot, relativePath: "RawFootage/FCPX-Files/render.mov", content: "render")
+        try writeFile(under: masterRoot, relativePath: "RawFootage/.DS_Store", content: "ds")
+        try writeFile(under: masterRoot, relativePath: "RawFootage/MAY-26/._keep.mov", content: "appledouble")
+        try writeFile(under: masterRoot, relativePath: "RawFootage/.incoming/batch1/part.mov", content: "incoming")
+        try writeFile(under: masterRoot, relativePath: "RawFootage/.findgood/catalog/clip.json", content: "{}")
+        try writeFile(under: masterRoot, relativePath: "RawFootage/.findgood-cache/index.sqlite", content: "db")
+        try writeFile(under: masterRoot, relativePath: "UnselectedFolder/outside.mov", content: "ignored")
+
+        let runner = FakeRcloneRunner(remoteRoot: remoteRoot)
+        let planner = BackupPlanner(masterRoot: masterRoot, remote: remoteRoot.path, folders: ["RawFootage"], runner: runner)
+        let plan = try await planner.buildPlan()
+
+        XCTAssertEqual(Set(plan.items.map(\.relativePath)), [
+            "RawFootage/MAY-26/keep.mov",
+            "RawFootage/MAY-26/keep.lrv"
+        ])
+    }
+
+    // MARK: - 3. Forbidden verbs & copy flags
+
+    func testForbiddenVerbsAreRejectedAndNeverCalled() async throws {
+        for verb in ["sync", "move", "moveto", "delete", "deletefile", "purge", "rmdir", "rmdirs"] {
+            XCTAssertThrowsError(try RcloneRunner.validateSafeCommand([verb, "/src", "gdrive:dst"])) { error in
+                XCTAssertEqual(error as? BackupError, .forbiddenCommand(verb))
+            }
+        }
+        XCTAssertNoThrow(try RcloneRunner.validateSafeCommand(["copy", "/src", "gdrive:dst"]))
+        XCTAssertNoThrow(try RcloneRunner.validateSafeCommand(["lsjson", "-R", "gdrive:dst"]))
+
+        try writeFile(under: masterRoot, relativePath: "RawFootage/MAY-26/a.mov", content: "hello-world")
+        let runner = FakeRcloneRunner(remoteRoot: remoteRoot)
+        let config = BackupConfig(
+            masterRoot: masterRoot,
+            remote: remoteRoot.path,
+            folders: ["RawFootage"],
+            schedule: .anyTime,
+            bandwidthLimit: "4M"
+        )
+        let backup = DriveBackup(config: config, runner: runner)
+        let result = try await backup.run()
+        XCTAssertEqual(result.stopReason, .completed)
+        assertNoForbiddenVerbs(runner)
+
+        let copyCall = try XCTUnwrap(runner.recordedCalls.first { $0.first == "copy" })
+        XCTAssertTrue(copyCall.contains("--drive-stop-on-upload-limit"))
+        XCTAssertTrue(copyCall.contains("--transfers"))
+        XCTAssertTrue(copyCall.contains("2"))
+        XCTAssertTrue(copyCall.contains("--drive-chunk-size"))
+        XCTAssertTrue(copyCall.contains("256M"))
+        XCTAssertTrue(copyCall.contains("--tpslimit"))
+        XCTAssertTrue(copyCall.contains("8"))
+        XCTAssertTrue(copyCall.contains("--use-json-log"))
+        XCTAssertTrue(copyCall.contains("--stats"))
+        XCTAssertTrue(copyCall.contains("5s"))
+        XCTAssertTrue(copyCall.contains("--bwlimit"))
+        XCTAssertTrue(copyCall.contains("4M"))
+    }
+
+    // MARK: - 4. Daily byte budget stops and carries on in next window
+
+    func testDailyBudgetStopsRunAndCarriesOnInNext24HourWindow() async throws {
+        let payload = String(repeating: "x", count: 100)
+        try writeFile(under: masterRoot, relativePath: "RawFootage/MAY-26/clip1.mov", content: payload)
+        try writeFile(under: masterRoot, relativePath: "RawFootage/APR-26/clip2.mov", content: payload)
+        try writeFile(under: masterRoot, relativePath: "RawFootage/MAR-26/clip3.mov", content: payload)
+
+        let clock = MutableClock(makeDate(year: 2026, month: 6, day: 1, hour: 1))
+        let runner = FakeRcloneRunner(remoteRoot: remoteRoot)
+        let config = BackupConfig(
+            masterRoot: masterRoot,
+            remote: remoteRoot.path,
+            folders: ["RawFootage"],
+            dailyBudgetBytes: 150, // Fits 1 file (100 B), not 2 (200 B)
+            schedule: .anyTime,
+            batchSize: 10
+        )
+        let backup = DriveBackup(config: config, runner: runner, calendar: utcCalendar, clock: { clock.now })
+
+        // Window 1: sends clip1, stops on budget
+        let run1 = try await backup.run()
+        XCTAssertEqual(run1.stopReason, .budgetReached)
+        XCTAssertEqual(run1.verifiedFiles, ["RawFootage/MAY-26/clip1.mov"])
+        XCTAssertEqual(backup.status().bytesToday, 100)
+        XCTAssertEqual(backup.status().filesBackedUp, 1)
+
+        // 1 hour later: still over remaining budget -> sends nothing
+        clock.advance(by: 3600)
+        let run1b = try await backup.run()
+        XCTAssertEqual(run1b.stopReason, .budgetReached)
+        XCTAssertTrue(run1b.verifiedFiles.isEmpty)
+
+        // Next 24h window: sends clip2, stops on budget
+        clock.advance(by: 24 * 3600)
+        let run2 = try await backup.run()
+        XCTAssertEqual(run2.stopReason, .budgetReached)
+        XCTAssertEqual(run2.verifiedFiles, ["RawFootage/APR-26/clip2.mov"])
+        XCTAssertEqual(backup.status().filesBackedUp, 2)
+
+        // Third 24h window: sends clip3 and completes
+        clock.advance(by: 24 * 3600 + 1)
+        let run3 = try await backup.run()
+        XCTAssertEqual(run3.stopReason, .completed)
+        XCTAssertEqual(run3.verifiedFiles, ["RawFootage/MAR-26/clip3.mov"])
+        XCTAssertEqual(backup.status().filesBackedUp, 3)
+        XCTAssertEqual(backup.status().filesTotal, 3)
+        assertNoForbiddenVerbs(runner)
+    }
+
+    // MARK: - 5. Schedule window
+
+    func testScheduleWindowEnforcesOvernightHoursAndAnyTime() async throws {
+        let overnight = BackupSchedule.overnight // 23:00–08:00
+        XCTAssertTrue(overnight.isAllowed(at: makeDate(year: 2026, month: 6, day: 1, hour: 23, minute: 0), calendar: utcCalendar))
+        XCTAssertTrue(overnight.isAllowed(at: makeDate(year: 2026, month: 6, day: 2, hour: 3, minute: 30), calendar: utcCalendar))
+        XCTAssertTrue(overnight.isAllowed(at: makeDate(year: 2026, month: 6, day: 2, hour: 7, minute: 59), calendar: utcCalendar))
+        XCTAssertFalse(overnight.isAllowed(at: makeDate(year: 2026, month: 6, day: 2, hour: 8, minute: 0), calendar: utcCalendar))
+        XCTAssertFalse(overnight.isAllowed(at: makeDate(year: 2026, month: 6, day: 2, hour: 14, minute: 0), calendar: utcCalendar))
+        XCTAssertFalse(overnight.isAllowed(at: makeDate(year: 2026, month: 6, day: 2, hour: 22, minute: 59), calendar: utcCalendar))
+
+        XCTAssertEqual(try BackupSchedule.parse("23-8"), .window(startHour: 23, endHour: 8))
+        XCTAssertEqual(try BackupSchedule.parse("any-time"), .anyTime)
+        XCTAssertThrowsError(try BackupSchedule.parse("not-hours"))
+
+        try writeFile(under: masterRoot, relativePath: "RawFootage/MAY-26/night.mov", content: "night-upload")
+        let clock = MutableClock(makeDate(year: 2026, month: 6, day: 2, hour: 14, minute: 0))
+        let runner = FakeRcloneRunner(remoteRoot: remoteRoot)
+        let config = BackupConfig(masterRoot: masterRoot, remote: remoteRoot.path, folders: ["RawFootage"], schedule: .overnight)
+        let backup = DriveBackup(config: config, runner: runner, calendar: utcCalendar, clock: { clock.now })
+
+        // Daytime -> blocked, zero copy commands
+        let dayRun = try await backup.run()
+        XCTAssertEqual(dayRun.stopReason, .outsideSchedule)
+        XCTAssertEqual(runner.recordedCalls.filter { $0.first == "copy" }.count, 0)
+
+        // Advance to 23:30 -> allowed, completes
+        clock.now = makeDate(year: 2026, month: 6, day: 2, hour: 23, minute: 30)
+        let nightRun = try await backup.run()
+        XCTAssertEqual(nightRun.stopReason, .completed)
+        XCTAssertEqual(nightRun.verifiedFiles, ["RawFootage/MAY-26/night.mov"])
+    }
+
+    // MARK: - 6. Only matching hashes are marked verified & ClipLocation emitted for FindGood clips
+
+    func testOnlyMatchingHashesMarkedVerifiedAndClipLocationsReturned() async throws {
+        let clipContent = "main-aviation-clip-bytes"
+        let sidecarContent = "lrv-preview-bytes"
+        let noHashContent = "missing-hash-file"
+
+        try writeFile(under: masterRoot, relativePath: "RawFootage/MAY-26/BOM-KUL/IMG_0001.MOV", content: clipContent)
+        try writeFile(under: masterRoot, relativePath: "RawFootage/MAY-26/BOM-KUL/IMG_0001.LRV", content: sidecarContent)
+        try writeFile(under: masterRoot, relativePath: "RawFootage/MAY-26/BOM-KUL/NOHASH.MOV", content: noHashContent)
+
+        let clip = ClipRecord(
+            id: "fg1-clip0001",
+            source: ClipRecord.Source(
+                root: masterRoot.appendingPathComponent("RawFootage").path,
+                relativePath: "MAY-26/BOM-KUL/IMG_0001.MOV",
+                byteSize: Int64(clipContent.utf8.count),
+                modified: Date()
+            )
+        )
+
+        let runner = FakeRcloneRunner(remoteRoot: remoteRoot)
+        runner.omitHashForPaths.insert("RawFootage/MAY-26/BOM-KUL/NOHASH.MOV")
+
+        let locationId = VaultID.make("loc")
+        let config = BackupConfig(
+            masterRoot: masterRoot,
+            remote: remoteRoot.path,
+            folders: ["RawFootage"],
+            locationId: locationId,
+            schedule: .anyTime
+        )
+        let backup = DriveBackup(config: config, runner: runner)
+        let result = try await backup.run(clips: [clip])
+
+        XCTAssertEqual(result.stopReason, .completedWithProblems)
+        XCTAssertEqual(Set(result.verifiedFiles), [
+            "RawFootage/MAY-26/BOM-KUL/IMG_0001.MOV",
+            "RawFootage/MAY-26/BOM-KUL/IMG_0001.LRV"
+        ])
+        // Only the matched FindGood clip produces a ClipLocation
+        XCTAssertEqual(result.verifiedClipLocations.count, 1)
+        let verifiedClip = try XCTUnwrap(result.verifiedClipLocations.first)
+        XCTAssertEqual(verifiedClip.clipId, "fg1-clip0001")
+        XCTAssertEqual(verifiedClip.location.at, locationId)
+        XCTAssertEqual(verifiedClip.location.role, .original)
+        XCTAssertNil(verifiedClip.location.path)
+        XCTAssertTrue(verifiedClip.location.isVerifiedOriginal)
+        XCTAssertEqual(verifiedClip.location.bytes, Int64(clipContent.utf8.count))
+        XCTAssertNotNil(verifiedClip.location.remoteId)
+
+        let expectedHash = try BackupHash.sha256(of: masterRoot.appendingPathComponent("RawFootage/MAY-26/BOM-KUL/IMG_0001.MOV"))
+        XCTAssertEqual(verifiedClip.location.sha256, expectedHash)
+
+        // Ledger has verified entry for the LRV sidecar, and failed (unverified) for NOHASH.MOV
+        let ledger = try XCTUnwrap(BackupLedgerStore(masterRoot: masterRoot).loadLedger())
+        XCTAssertEqual(ledger.entries["RawFootage/MAY-26/BOM-KUL/IMG_0001.LRV"]?.isVerified, true)
+        XCTAssertEqual(ledger.entries["RawFootage/MAY-26/BOM-KUL/NOHASH.MOV"]?.isVerified, false)
+        XCTAssertEqual(ledger.entries["RawFootage/MAY-26/BOM-KUL/NOHASH.MOV"]?.state, .failed)
+        XCTAssertEqual(backup.status().filesBackedUp, 2)
+        assertNoForbiddenVerbs(runner)
+    }
+
+    // MARK: - 7. Different remote hash reported, never deleted; re-sent only when allowed
+
+    func testDifferentRemoteHashIsReportedNotDeletedAndOnlyResentWhenAllowed() async throws {
+        try writeFile(under: masterRoot, relativePath: "RawFootage/MAY-26/conflict.mov", content: "MASTER01")
+        let remoteFile = try writeFile(under: remoteRoot, relativePath: "RawFootage/MAY-26/conflict.mov", content: "REMOTE99")
+
+        let runner = FakeRcloneRunner(remoteRoot: remoteRoot)
+        let safeConfig = BackupConfig(
+            masterRoot: masterRoot,
+            remote: remoteRoot.path,
+            folders: ["RawFootage"],
+            schedule: .anyTime,
+            allowOverwrite: false
+        )
+        let backup = DriveBackup(config: safeConfig, runner: runner)
+        let first = try await backup.run()
+
+        XCTAssertEqual(first.stopReason, .completedWithProblems)
+        XCTAssertEqual(first.mismatches.map(\.relativePath), ["RawFootage/MAY-26/conflict.mov"])
+        XCTAssertEqual(first.skippedOverwrites.map(\.relativePath), ["RawFootage/MAY-26/conflict.mov"])
+        XCTAssertTrue(first.verifiedFiles.isEmpty)
+        XCTAssertEqual(backup.status().filesBackedUp, 0)
+        XCTAssertTrue(backup.status().lastProblem?.contains("doesn't match") == true)
+        // Remote file was never deleted or overwritten
+        XCTAssertTrue(FileManager.default.fileExists(atPath: remoteFile.path))
+        XCTAssertEqual(try String(contentsOf: remoteFile, encoding: .utf8), "REMOTE99")
+        XCTAssertEqual(runner.recordedCalls.filter { $0.first == "copy" }.count, 0)
+        assertNoForbiddenVerbs(runner)
+
+        // Now user explicitly allows re-sending planner-flagged files
+        var overwriteConfig = safeConfig
+        overwriteConfig.allowOverwrite = true
+        let overwriteBackup = DriveBackup(config: overwriteConfig, runner: runner)
+        let second = try await overwriteBackup.run()
+
+        XCTAssertEqual(second.stopReason, .completed)
+        XCTAssertEqual(second.verifiedFiles, ["RawFootage/MAY-26/conflict.mov"])
+        XCTAssertEqual(try String(contentsOf: remoteFile, encoding: .utf8), "MASTER01")
+        XCTAssertEqual(overwriteBackup.status().filesBackedUp, 1)
+        assertNoForbiddenVerbs(runner)
+    }
+
+    // MARK: - 8. Upload limit stops until cooldown resets
+
+    func testUploadLimitErrorStopsWithPlainMessageUntilReset() async throws {
+        try writeFile(under: masterRoot, relativePath: "RawFootage/MAY-26/big.mov", content: "big-file-content")
+        let clock = MutableClock(makeDate(year: 2026, month: 6, day: 1, hour: 2))
+        let runner = FakeRcloneRunner(remoteRoot: remoteRoot)
+        runner.simulateUploadLimitOnNextCopy = true
+
+        let config = BackupConfig(masterRoot: masterRoot, remote: remoteRoot.path, folders: ["RawFootage"], schedule: .anyTime)
+        let backup = DriveBackup(config: config, runner: runner, calendar: utcCalendar, clock: { clock.now })
+
+        let hit = try await backup.run()
+        XCTAssertEqual(hit.stopReason, .uploadLimitReached)
+        XCTAssertEqual(hit.message, "Google's daily limit reached, carrying on tomorrow")
+        XCTAssertEqual(backup.status().lastProblem, "Google's daily limit reached, carrying on tomorrow")
+        let callsAfterHit = runner.recordedCalls.filter { $0.first == "copy" }.count
+        XCTAssertEqual(callsAfterHit, 1)
+
+        // Retry 2 hours later: stays stopped in cooldown without calling copy again
+        clock.advance(by: 2 * 3600)
+        let stillCooling = try await backup.run()
+        XCTAssertEqual(stillCooling.stopReason, .uploadLimitReached)
+        XCTAssertEqual(runner.recordedCalls.filter { $0.first == "copy" }.count, 1)
+
+        // Next day: cooldown expired, carries on and succeeds
+        clock.advance(by: 24 * 3600)
+        let resumed = try await backup.run()
+        XCTAssertEqual(resumed.stopReason, .completed)
+        XCTAssertEqual(resumed.verifiedFiles, ["RawFootage/MAY-26/big.mov"])
+        XCTAssertNil(backup.status().lastProblem)
+    }
+
+    // MARK: - 9. Pause / Resume keeps progress & status persists
+
+    func testPauseResumeKeepsProgressAndStatusPersists() async throws {
+        try writeFile(under: masterRoot, relativePath: "RawFootage/MAY-26/first.mov", content: "first-clip-bytes")
+        try writeFile(under: masterRoot, relativePath: "RawFootage/APR-26/second.mov", content: "second-clip-bytes")
+
+        let clock = MutableClock(makeDate(year: 2026, month: 6, day: 1, hour: 1))
+        let runner = FakeRcloneRunner(remoteRoot: remoteRoot)
+        runner.simulatedSpeedBytesPerSecond = 8.0 // 8 B/s -> measurable speed & ETA
+
+        let config = BackupConfig(
+            masterRoot: masterRoot,
+            remote: remoteRoot.path,
+            folders: ["RawFootage"],
+            schedule: .anyTime,
+            batchSize: 1
+        )
+        let backup = DriveBackup(config: config, runner: runner, calendar: utcCalendar, clock: { clock.now })
+
+        // Pause right after the first file verifies
+        let firstRun = try await backup.run { event in
+            if case .verified(let path, _, _) = event, path.hasSuffix("first.mov") {
+                try? backup.pause()
+            }
+        }
+        XCTAssertEqual(firstRun.stopReason, .paused)
+        XCTAssertEqual(firstRun.verifiedFiles, ["RawFootage/MAY-26/first.mov"])
+        XCTAssertTrue(backup.status().paused)
+        XCTAssertEqual(backup.status().filesBackedUp, 1)
+        XCTAssertEqual(backup.status().filesTotal, 2)
+
+        // Fresh DriveBackup instance reads persisted paused status, progress, speed, and ETA
+        let reloaded = DriveBackup(config: config, runner: runner, calendar: utcCalendar, clock: { clock.now })
+        let persistedStatus = reloaded.status()
+        XCTAssertTrue(persistedStatus.paused)
+        XCTAssertEqual(persistedStatus.filesBackedUp, 1)
+        XCTAssertEqual(persistedStatus.filesTotal, 2)
+        XCTAssertEqual(persistedStatus.bytesBackedUp, Int64("first-clip-bytes".utf8.count))
+        XCTAssertNotNil(persistedStatus.bytesPerSecond)
+        XCTAssertGreaterThan(persistedStatus.estimatedSecondsRemaining ?? 0, 0)
+        XCTAssertTrue(persistedStatus.summaryText.hasPrefix("Paused"))
+
+        // Running while paused does nothing
+        let copyCallsBefore = runner.recordedCalls.filter { $0.first == "copy" }.count
+        let whilePaused = try await reloaded.run()
+        XCTAssertEqual(whilePaused.stopReason, .paused)
+        XCTAssertEqual(runner.recordedCalls.filter { $0.first == "copy" }.count, copyCallsBefore)
+
+        // Resume carries on with only the remaining file
+        try reloaded.resume()
+        XCTAssertFalse(reloaded.status().paused)
+        let resumedRun = try await reloaded.run()
+        XCTAssertEqual(resumedRun.stopReason, .completed)
+        XCTAssertEqual(resumedRun.verifiedFiles, ["RawFootage/APR-26/second.mov"])
+        XCTAssertEqual(reloaded.status().filesBackedUp, 2)
+        XCTAssertEqual(reloaded.status().estimatedSecondsRemaining, 0)
+        XCTAssertEqual(reloaded.status().etaText, "Done")
+        assertNoForbiddenVerbs(runner)
+    }
+
+    // MARK: - 10. Runner helpers: locate, JSON progress, path join, process-group cancel
+
+    func testRcloneRunnerLocateProgressParsingAndPathJoin() {
+        XCTAssertEqual(RclonePath.join(remote: "gdrive:", relativePath: "RawFootage/a.mov"), "gdrive:RawFootage/a.mov")
+        XCTAssertEqual(RclonePath.join(remote: "gdrive:FlightFormula", relativePath: "/RawFootage/a.mov"), "gdrive:FlightFormula/RawFootage/a.mov")
+        XCTAssertEqual(RclonePath.join(remote: "gdrive:FlightFormula/", relativePath: "RawFootage/a.mov"), "gdrive:FlightFormula/RawFootage/a.mov")
+        XCTAssertEqual(RclonePath.join(remote: "/tmp/remote", relativePath: "RawFootage/a.mov"), "/tmp/remote/RawFootage/a.mov")
+
+        // Configured path takes priority over shell PATH
+        let configured = RcloneRunner.locate(
+            configuredPath: "/custom/rclone",
+            isExecutable: { $0 == "/custom/rclone" || $0 == "/opt/homebrew/bin/rclone" },
+            loginShellLookup: { "/shell/rclone" }
+        )
+        XCTAssertEqual(configured?.path, "/custom/rclone")
+
+        // Falls back to login shell when standard paths are absent
+        let fromShell = RcloneRunner.locate(
+            configuredPath: nil,
+            isExecutable: { $0 == "/nix/store/rclone" },
+            loginShellLookup: { "/nix/store/rclone" },
+            processPath: ""
+        )
+        XCTAssertEqual(fromShell?.path, "/nix/store/rclone")
+
+        // Parses --use-json-log --stats 5s lines
+        let statsLine = #"{"level":"info","msg":"Transferred: ...","stats":{"bytes":5242880,"totalBytes":10485760,"speed":1048576.0,"eta":5,"transfers":1,"totalTransfers":2,"transferring":[{"name":"RawFootage/MAY-26/a.mov"}]}}"#
+        let progress = RcloneRunner.parseProgressLine(statsLine)
+        XCTAssertEqual(progress?.bytesTransferred, 5_242_880)
+        XCTAssertEqual(progress?.totalBytes, 10_485_760)
+        XCTAssertEqual(progress?.bytesPerSecond, 1_048_576.0)
+        XCTAssertEqual(progress?.etaSeconds, 5)
+        XCTAssertEqual(progress?.transfersDone, 1)
+        XCTAssertEqual(progress?.totalTransfers, 2)
+        XCTAssertEqual(progress?.currentFile, "RawFootage/MAY-26/a.mov")
+    }
+
+    func testRcloneRunnerCancelsProcessGroupCleanly() async throws {
+        // Use /bin/sh to verify posix_spawn process-group termination on Swift task cancellation.
+        let runner = RcloneRunner(executableURL: URL(fileURLWithPath: "/bin/sh"))
+        let started = Date()
+        let task = Task {
+            try await runner.run(arguments: ["-c", "sleep 30"], onProgress: nil)
+        }
+        try await Task.sleep(nanoseconds: 150_000_000)
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            XCTAssertLessThan(Date().timeIntervalSince(started), 5.0)
+        }
+    }
+
+    // MARK: - 11. Local hash cache, dry run, and status formatting
+
+    func testLocalHashCacheAndDryRunAndStatusFormatting() async throws {
+        let t1 = makeDate(year: 2026, month: 5, day: 10)
+        let t2 = makeDate(year: 2026, month: 5, day: 11)
+        let file = try writeFile(under: masterRoot, relativePath: "RawFootage/MAY-26/cache.mov", content: "v1-data", modified: t1)
+
+        var ledger = BackupLedger()
+        let h1 = try ledger.cachedOrComputeHash(relativePath: "RawFootage/MAY-26/cache.mov", fileURL: file, byteSize: 7, modified: t1)
+        XCTAssertEqual(h1.count, 64)
+        // Re-overwrite with same size/different bytes but keep same mtime? Wait: if mtime & size match, cache hits without re-reading.
+        // Changing mtime invalidates cache and computes new hash.
+        try writeFile(under: masterRoot, relativePath: "RawFootage/MAY-26/cache.mov", content: "v2-data", modified: t2)
+        let h2 = try ledger.cachedOrComputeHash(relativePath: "RawFootage/MAY-26/cache.mov", fileURL: file, byteSize: 7, modified: t2)
+        XCTAssertNotEqual(h1, h2)
+        XCTAssertEqual(h2, try BackupHash.sha256(of: file))
+
+        // Dry run plans without invoking copy
+        let runner = FakeRcloneRunner(remoteRoot: remoteRoot)
+        let config = BackupConfig(masterRoot: masterRoot, remote: remoteRoot.path, folders: ["RawFootage"], schedule: .anyTime)
+        let backup = DriveBackup(config: config, runner: runner)
+        let dry = try await backup.run(dryRun: true)
+        XCTAssertEqual(dry.stopReason, .dryRun)
+        XCTAssertEqual(runner.recordedCalls.filter { $0.first == "copy" }.count, 0)
+        XCTAssertTrue(dry.message.contains("Dry run"))
+
+        // Plain-English status formatting
+        let status = BackupStatus(
+            locationId: "loc_demo",
+            filesTotal: 100,
+            filesBackedUp: 40,
+            bytesTotal: 13_000_000_000_000,
+            bytesBackedUp: 4_200_000_000_000,
+            bytesToday: 500_000_000_000,
+            paused: false,
+            lastProblem: nil,
+            bytesPerSecond: 5_000_000,
+            estimatedSecondsRemaining: 3 * 3600
+        )
+        XCTAssertTrue(status.summaryText.hasPrefix("Backed up "))
+        XCTAssertEqual(status.etaText, "About 3 hours left")
+    }
+}
+
+// MARK: - Test doubles
+
+private final class MutableClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: Date
+    init(_ initial: Date) { self.current = initial }
+    var now: Date {
+        get { lock.lock(); defer { lock.unlock() }; return current }
+        set { lock.lock(); current = newValue; lock.unlock() }
+    }
+    func advance(by seconds: TimeInterval) {
+        lock.lock(); current = current.addingTimeInterval(seconds); lock.unlock()
+    }
+}
+
+/// Local-folder rclone fake: implements `lsjson` (with real SHA-256) and `copy` (`--files-from`),
+/// records every invocation so tests can assert forbidden verbs are never used, and supports fault injection.
+private final class FakeRcloneRunner: RcloneRunning, @unchecked Sendable {
+    let remoteRoot: URL
+    private let lock = NSLock()
+    private var calls: [[String]] = []
+    var omitHashForPaths: Set<String> = []
+    var simulateUploadLimitOnNextCopy = false
+    var simulatedSpeedBytesPerSecond: Double = 5_000_000
+
+    init(remoteRoot: URL) {
+        self.remoteRoot = remoteRoot.standardizedFileURL
+    }
+
+    var recordedCalls: [[String]] {
+        lock.lock(); defer { lock.unlock() }
+        return calls
+    }
+
+    func run(arguments: [String], onProgress: (@Sendable (RcloneProgress) -> Void)?) async throws -> RcloneRunResult {
+        try Self.validateSafeCommand(arguments)
+        let (shouldHitLimit, omitted, speed) = lock.withLock { () -> (Bool, Set<String>, Double) in
+            calls.append(arguments)
+            let hit = simulateUploadLimitOnNextCopy && arguments.first == "copy"
+            if hit { simulateUploadLimitOnNextCopy = false }
+            return (hit, omitHashForPaths, simulatedSpeedBytesPerSecond)
+        }
+
+        guard let verb = arguments.first else {
+            return RcloneRunResult(exitStatus: 1, stderr: "missing verb")
+        }
+
+        switch verb {
+        case "lsjson":
+            return try handleListJSON(arguments: arguments, omitHashForPaths: omitted)
+        case "copy":
+            if shouldHitLimit {
+                let errLine = #"{"level":"error","msg":"Failed to copy: googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded"}"#
+                return RcloneRunResult(
+                    exitStatus: 7,
+                    stderr: errLine,
+                    uploadLimitHit: true,
+                    rateLimitDetail: "User rate limit exceeded"
+                )
+            }
+            return try handleCopy(arguments: arguments, speed: speed, onProgress: onProgress)
+        default:
+            return RcloneRunResult(exitStatus: 1, stderr: "unsupported test verb: \(verb)")
+        }
+    }
+
+    private func handleListJSON(arguments: [String], omitHashForPaths: Set<String>) throws -> RcloneRunResult {
+        let recursive = arguments.contains("-R")
+        let targetPath = arguments.last ?? ""
+        let targetURL = URL(fileURLWithPath: targetPath).standardizedFileURL
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: targetURL.path, isDirectory: &isDir) else {
+            return RcloneRunResult(exitStatus: 3, stderr: "directory not found")
+        }
+
+        var items: [RcloneListItem] = []
+        if isDir.boolValue {
+            if recursive {
+                let walker = FileManager.default.enumerator(at: targetURL, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey])
+                while let url = walker?.nextObject() as? URL {
+                    let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+                    guard values.isRegularFile == true else { continue }
+                    let relToTarget = RclonePath.normalize(String(url.standardizedFileURL.path.dropFirst(targetURL.path.count)))
+                    let relToRemote = RclonePath.normalize(String(url.standardizedFileURL.path.dropFirst(remoteRoot.path.count)))
+                    let sha = omitHashForPaths.contains(relToRemote) ? nil : try BackupHash.sha256(of: url)
+                    items.append(RcloneListItem(
+                        path: relToTarget,
+                        name: url.lastPathComponent,
+                        size: Int64(values.fileSize ?? 0),
+                        isDir: false,
+                        id: "drive-\(relToRemote.hashValue)",
+                        hashes: sha.map { ["sha256": $0] }
+                    ))
+                }
+            }
+        } else {
+            let values = try targetURL.resourceValues(forKeys: [.fileSizeKey])
+            let relToRemote = RclonePath.normalize(String(targetURL.standardizedFileURL.path.dropFirst(remoteRoot.path.count)))
+            let sha = omitHashForPaths.contains(relToRemote) ? nil : try BackupHash.sha256(of: targetURL)
+            items.append(RcloneListItem(
+                path: targetURL.lastPathComponent,
+                name: targetURL.lastPathComponent,
+                size: Int64(values.fileSize ?? 0),
+                isDir: false,
+                id: "drive-\(relToRemote.hashValue)",
+                hashes: sha.map { ["sha256": $0] }
+            ))
+        }
+
+        let data = try JSONEncoder().encode(items)
+        return RcloneRunResult(exitStatus: 0, stdout: String(decoding: data, as: UTF8.self))
+    }
+
+    private func handleCopy(
+        arguments: [String],
+        speed: Double,
+        onProgress: (@Sendable (RcloneProgress) -> Void)?
+    ) throws -> RcloneRunResult {
+        guard arguments.count >= 3 else {
+            return RcloneRunResult(exitStatus: 1, stderr: "missing copy src/dst")
+        }
+        let srcRoot = URL(fileURLWithPath: arguments[1], isDirectory: true)
+        let dstRoot = URL(fileURLWithPath: arguments[2], isDirectory: true)
+        guard let ffIdx = arguments.firstIndex(of: "--files-from"), ffIdx + 1 < arguments.count else {
+            return RcloneRunResult(exitStatus: 1, stderr: "missing --files-from")
+        }
+        let listText = try String(contentsOfFile: arguments[ffIdx + 1], encoding: .utf8)
+        let relPaths = listText.split(whereSeparator: \.isNewline).map(String.init).filter { !$0.isEmpty }
+
+        var totalBytes: Int64 = 0
+        for rel in relPaths {
+            let src = srcRoot.appendingPathComponent(rel)
+            let dst = dstRoot.appendingPathComponent(rel)
+            try FileManager.default.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let data = try Data(contentsOf: src)
+            try data.write(to: dst, options: .atomic)
+            totalBytes += Int64(data.count)
+        }
+        let progress = RcloneProgress(
+            bytesTransferred: totalBytes,
+            totalBytes: totalBytes,
+            bytesPerSecond: speed,
+            etaSeconds: 0,
+            transfersDone: relPaths.count,
+            totalTransfers: relPaths.count,
+            currentFile: relPaths.last
+        )
+        onProgress?(progress)
+        return RcloneRunResult(exitStatus: 0, lastProgress: progress)
+    }
+}
