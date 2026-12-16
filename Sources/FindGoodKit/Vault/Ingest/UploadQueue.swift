@@ -58,6 +58,9 @@ public actor UploadQueue {
         /// Why the base won't carry this batch on (it was begun before this Mac was paired again, or its pass was taken
         /// back), in plain words. Its unfinished files wait as failed until it is sent again (`sendAgain`).
         public var stranded: String?
+        /// The base's drive is too full to take this trip: the base's words, naming the drive. Its unsent files wait,
+        /// paused, and nothing of it is sent or retried until Resume (`resume`): trying again wouldn't make room.
+        public var full: String?
     }
 
     public struct Snapshot: Equatable, Sendable {
@@ -74,6 +77,9 @@ public actor UploadQueue {
             case waitingForDrive
             /// Can't reach the base, or it had a problem; plain words.
             case waitingForBase(String)
+            /// The base's drive is full: the trip is paused until Resume. The base's words, naming the drive and how
+            /// much more it needs (`Snapshot.words` adds what to do).
+            case baseFull(String)
             case done
         }
 
@@ -94,6 +100,8 @@ public actor UploadQueue {
             public var bundles: [CaptureBundle]
             /// As `Batch.stranded`.
             public var stranded: String?
+            /// As `Batch.full`.
+            public var full: String?
         }
 
         public var batches: [BatchSummary]
@@ -170,7 +178,7 @@ public actor UploadQueue {
                 batches[b].jobs[j].state = paused ? .paused : .waiting
             }
         }
-        if paused { activity = .paused }
+        if paused { activity = .paused } else if let full = batches.lazy.compactMap(\.full).first { activity = .baseFull(full) }
     }
 
     // MARK: - What the page calls
@@ -287,6 +295,25 @@ public actor UploadQueue {
         notify()
     }
 
+    /// What the queue says when the base is too full for a trip: the base's own words (which drive, how much more it
+    /// needs) and what to do.
+    public static func fullWords(_ why: String) -> String {
+        "The home base is full. \(why) This trip is paused: make room there, then press Resume."
+    }
+
+    /// The base has no room for this batch: its unsent files wait, paused, until Resume. Nothing is failed or retried.
+    private func holdForSpace(_ batchId: String, _ why: String) {
+        guard let b = batches.firstIndex(where: { $0.id == batchId }) else { return }
+        batches[b].full = why
+        for j in batches[b].jobs.indices where ![.arrived, .failed].contains(batches[b].jobs[j].state) {
+            batches[b].jobs[j].state = .paused
+            batches[b].jobs[j].problem = Self.fullWords(why)
+        }
+        activity = .baseFull(why)
+        try? save()
+        notify()
+    }
+
     /// Begins (or carries on) sending, unless paused or waiting for a connection.
     public func start() { kick() }
 
@@ -301,9 +328,19 @@ public actor UploadQueue {
         notify()
     }
 
+    /// Carries on sending, a trip the base was too full for included (it is asked again; if there's still no room, it
+    /// waits again).
     public func resume() {
         paused = false
-        for b in batches.indices { for j in batches[b].jobs.indices where batches[b].jobs[j].state == .paused { batches[b].jobs[j].state = .waiting } }
+        for b in batches.indices {
+            let wasFull = batches[b].full != nil
+            batches[b].full = nil
+            for j in batches[b].jobs.indices where batches[b].jobs[j].state == .paused {
+                batches[b].jobs[j].state = .waiting
+                if wasFull { batches[b].jobs[j].problem = nil }
+            }
+        }
+        failures = 0
         activity = .idle
         try? save()
         notify()
@@ -444,6 +481,9 @@ public actor UploadQueue {
                 case .notYours:
                     // Begun with another token: this batch can't be carried on from here; it waits to be sent again.
                     if let batch = job(jobId)?.batchId { strand(batch) }
+                case .noSpace(let why):
+                    // The base's drive is full: trying again won't make room, so the trip waits, paused, for Resume.
+                    if let batch = job(jobId)?.batchId { holdForSpace(batch, why) }
                 case .notFound:
                     // The base lost its copy: begin the file again.
                     update(jobId) { $0.chunksDone = [] }
@@ -467,7 +507,11 @@ public actor UploadQueue {
         guard generation == gen else { return }
         if !isBlocked {
             let jobs = batches.flatMap(\.jobs)
-            activity = !jobs.isEmpty && jobs.allSatisfy({ $0.state == .arrived }) ? .done : .idle
+            if let full = batches.lazy.compactMap(\.full).first {
+                activity = .baseFull(full)
+            } else {
+                activity = !jobs.isEmpty && jobs.allSatisfy({ $0.state == .arrived }) ? .done : .idle
+            }
         }
         runTask = nil
         meter = SpeedMeter()
@@ -698,7 +742,7 @@ public actor UploadQueue {
     // MARK: - State
 
     private func nextJobId() -> String? {
-        for batch in batches where batch.stranded == nil {
+        for batch in batches where batch.stranded == nil && batch.full == nil {
             if let job = batch.jobs.first(where: { ![.arrived, .failed].contains($0.state) }) { return job.id }
         }
         return nil
@@ -747,9 +791,11 @@ public actor UploadQueue {
             if failed > 0 { words += " · \(failed) \(failed == 1 ? "needs" : "need") a look" }
             if arrived == batch.jobs.count, !batch.jobs.isEmpty { words += batch.receipt == nil ? " · waiting for the receipt" : " · receipt in" }
             if batch.stranded != nil { words += " · begun before pairing again: send it again" }
+            if batch.full != nil { words += " · paused: the home base is full" }
             summaries.append(.init(id: batch.id, trip: batch.trip, sourceRoot: batch.sourceRoot, filesTotal: batch.jobs.count,
                                    filesArrived: arrived, filesFailed: failed, bytesTotal: total, bytesSent: sent,
-                                   hasReceipt: batch.receipt != nil, words: words, bundles: batch.bundles, stranded: batch.stranded))
+                                   hasReceipt: batch.receipt != nil, words: words, bundles: batch.bundles, stranded: batch.stranded,
+                                   full: batch.full))
             sentAll += sent; totalAll += total; arrivedAll += arrived; filesAll += batch.jobs.count; failedAll += failed
         }
         let speed = meter.bytesPerSecond
@@ -761,6 +807,7 @@ public actor UploadQueue {
         case .waitingForConnection: words = "Waiting for a connection"
         case .waitingForDrive: words = "Waiting for the trip drive"
         case .waitingForBase(let why): words = why
+        case .baseFull(let why): words = Self.fullWords(why)
         case .hashing(let name, _): words = "Getting \(name) ready"
         case .sending: words = "Sending \(min(filesAll, arrivedAll + 1)) of \(filesAll)"
         case .checking(let name): words = "The base is checking \(name)"

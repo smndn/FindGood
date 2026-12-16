@@ -115,10 +115,13 @@ public enum UploadError: LocalizedError, Equatable, Sendable {
     /// The upload, or its batch, was begun with another token (this Mac was paired again, or its pass was taken back):
     /// it can't be carried on from here. Send the batch again as a new one. HTTP 409, code `not_yours`.
     case notYours(String)
+    /// The base's drive is too full to take the file (HTTP 507, code `insufficient_storage`). Trying again won't help
+    /// until someone makes room: the trip waits, paused (`UploadQueue`).
+    case noSpace(String)
 
     public var errorDescription: String? {
         switch self {
-        case .refused(let why), .notFound(let why), .chunkRejected(let why), .transient(let why), .notYours(let why): why
+        case .refused(let why), .notFound(let why), .chunkRejected(let why), .transient(let why), .notYours(let why), .noSpace(let why): why
         }
     }
 
@@ -129,6 +132,7 @@ public enum UploadError: LocalizedError, Equatable, Sendable {
         case .chunkRejected: 422
         case .transient: 503
         case .notYours: 409
+        case .noSpace: 507
         }
     }
 }
@@ -269,6 +273,7 @@ public struct HTTPUploadEndpoint: UploadEndpoint {
         let problem = try? JSONDecoder().decode(Problem.self, from: data)
         let why = problem?.message ?? problem?.error ?? "The home base said \(code)."
         if problem?.error == "not_yours" { throw UploadError.notYours(why) }
+        if code == 507 || problem?.error == "insufficient_storage" { throw UploadError.noSpace(why) }
         switch code {
         case 400, 403, 409, 413: throw UploadError.refused(why)
         // Not the file's fault: the trip waits (nothing is failed) and the base is proved again before the next try.

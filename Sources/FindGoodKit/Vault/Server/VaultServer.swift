@@ -37,6 +37,9 @@ public final class VaultServer: @unchecked Sendable {
         public var chunkLimit: Int64 = 256 << 20
         /// The biggest single intake.
         public var intakeLimit: Int64 = 64 << 30
+        /// How full the base's drives are, and the room kept free on each (`DiskSpace`): bodies spooled into the state
+        /// folder and intakes filed into the Overlay library are refused (507) when they wouldn't fit.
+        public var space: DiskSpace = .system
 
         public init(libraries: [Library], name: String = Host.current().localizedName ?? "FindGood base", version: String = VaultServer.version,
                     port: UInt16 = 7788, listen: Listen = .local, stateFolder: URL = VaultServer.defaultStateFolder, tokens: VaultTokens = VaultTokens(url: VaultTokens.defaultURL),
@@ -84,7 +87,8 @@ public final class VaultServer: @unchecked Sendable {
         case .lan: (nil, HTTPServer.isNearby)
         case .all: (nil, { _ in true })
         }
-        let options = HTTPServer.Options(host: host, port: configuration.port, spoolFolder: configuration.stateFolder.appendingPathComponent("incoming-bodies", isDirectory: true), accepts: accepts)
+        var options = HTTPServer.Options(host: host, port: configuration.port, spoolFolder: configuration.stateFolder.appendingPathComponent("incoming-bodies", isDirectory: true), accepts: accepts)
+        options.space = configuration.space
         // Bodies left from a run that stopped mid-upload (only the server's own files; nothing else in the folder).
         HomeBaseHousekeeping.clearSpools(in: options.spoolFolder)
         let server = HTTPServer(router: routes(), options: options) { request, route in
@@ -126,9 +130,10 @@ public final class VaultServer: @unchecked Sendable {
         let configuration = configuration
         var router = HTTPRouter()
         func add(_ method: String, _ pattern: String, _ scope: VaultScope?, tokenOptional: Bool = false, limit: Int64? = nil, streams: Bool = false,
-                 bodyHash: String = VaultRequestSignature.bodyHeader, _ handler: @escaping @Sendable (HTTPRequest) async throws -> HTTPResponse) {
+                 bodyHash: String = VaultRequestSignature.bodyHeader, beforeBody: (@Sendable (HTTPRequest) -> VaultError?)? = nil,
+                 _ handler: @escaping @Sendable (HTTPRequest) async throws -> HTTPResponse) {
             router.add(HTTPRoute(method, pattern, scope: scope, tokenOptional: tokenOptional, bodyLimit: limit ?? configuration.jsonLimit, streamsBody: streams,
-                                 bodyHashHeader: bodyHash, handler: handler))
+                                 bodyHashHeader: bodyHash, beforeBody: beforeBody, handler: handler))
         }
         @Sendable func base(_ request: HTTPRequest) -> String? { request.header("host").map { "http://\($0)" } }
         @Sendable func clipId(_ request: HTTPRequest) -> String { request.params["id"] ?? "" }
@@ -212,7 +217,10 @@ public final class VaultServer: @unchecked Sendable {
             return .json(try service.changes(since: since, limit: Int(request.query["limit"] ?? "") ?? 1000, library: request.query["library"],
                                              after: request.query["after"], detail: ["1", "true", "yes"].contains(request.query["detail"] ?? "")))
         }
-        add("POST", "/v1/intake", .intake, limit: configuration.intakeLimit, streams: true) { request in
+        // Refused before the body is read when the Overlay library's drive has no room for it.
+        add("POST", "/v1/intake", .intake, limit: configuration.intakeLimit, streams: true, beforeBody: { request in
+            service.intakeSpaceProblem(bytes: request.bodyBytes, library: Self.intakeLibraryHint(request))
+        }) { request in
             try await Self.intake(request, service: service)
         }
 
@@ -346,6 +354,13 @@ public final class VaultServer: @unchecked Sendable {
         let attr = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$&+-.^_`|~")
         let exact = name.addingPercentEncoding(withAllowedCharacters: attr) ?? plain.addingPercentEncoding(withAllowedCharacters: attr) ?? "file"
         return "inline; filename=\"\(plain)\"; filename*=UTF-8''\(exact)"
+    }
+
+    /// The library an intake names in its `X-FindGood-Provenance` header, when it does (a multipart body's is only known
+    /// once it is read; the default Overlay library is asked about then).
+    static func intakeLibraryHint(_ request: HTTPRequest) -> String? {
+        guard let header = request.header("x-findgood-provenance") else { return nil }
+        return (try? decodeProvenance(Data(header.utf8)))?.library
     }
 
     static func decodeProvenance(_ data: Data) throws -> VaultIntakeProvenance {

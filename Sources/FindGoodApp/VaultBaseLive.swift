@@ -93,6 +93,7 @@ import FindGoodKit
     func setMasterRoot(_ path: String?) {
         model?.masterRoot = path
         guard update({ $0.masterRoot = path }) else { return }
+        refreshStateFolderSize(for: settings)
         if settings.isOn { restart() }
     }
 
@@ -110,9 +111,18 @@ import FindGoodKit
         let folder: URL = (s.stateFolder?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
             ? s.resolvedStateFolder
             : homeBase.stateFolder
+        let masterPath = s.masterRoot?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let master = masterPath.isEmpty ? nil : URL(fileURLWithPath: (masterPath as NSString).expandingTildeInPath, isDirectory: true)
         Task { [weak self] in
             let bytes = await Task.detached(priority: .utility) { HomeBaseHousekeeping.folderSize(folder) }.value
+            // Free space on the two drives the base writes most to (a master whose drive is off shows nothing).
+            let (stateVolume, masterVolume) = await Task.detached(priority: .utility) { () -> (DiskSpace.Volume?, DiskSpace.Volume?) in
+                let onMaster = master.flatMap { FileManager.default.fileExists(atPath: $0.path) ? DiskSpace.readSystem($0) : nil }
+                return (DiskSpace.readSystem(folder), onMaster)
+            }.value
             self?.model?.stateFolderBytes = bytes
+            self?.model?.stateVolume = stateVolume
+            self?.model?.masterVolume = masterVolume
         }
     }
 

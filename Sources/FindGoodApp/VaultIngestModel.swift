@@ -215,6 +215,8 @@ struct IngestTransfer: Equatable {
         case done
         /// Nothing is moving, but not every recording on the folder is safe to clear: plain words on why.
         case attention(String)
+        /// The home base's drive is full: the trip is paused until Resume (the base's words, naming the drive).
+        case baseFull(String)
         /// This Mac isn't paired with a home base.
         case noBase
     }
@@ -284,10 +286,14 @@ enum WifiCheck: Equatable {
     /// The app's: trips sent to the home base, or the made-up trip with `--vault-fixture`.
     static let shared = VaultIngestModel(service: VaultFixtures.isOn ? VaultIngestFixture(.midUpload) : VaultIngestLive.app())
 
-    var paused: Bool { transfer.phase == .paused }
+    /// Paused by hand, or held because the base is full: either way the button says Resume.
+    var paused: Bool {
+        if case .baseFull = transfer.phase { return true }
+        return transfer.phase == .paused
+    }
     var canPause: Bool {
         switch transfer.phase {
-        case .sending, .paused, .waitingForConnection: true
+        case .sending, .paused, .waitingForConnection, .baseFull: true
         default: false
         }
     }

@@ -322,6 +322,7 @@ import FindGoodKit
         case .waitingForBetterConnection: transfer.phase = .waitingForConnection("This connection is metered, so FindGood waits for a better one.")
         case .waitingForDrive: transfer.phase = .waitingForConnection("The trip drive isn't attached.")
         case .waitingForBase(let words): transfer.phase = .waitingForConnection(words)
+        case .baseFull(let words): transfer.phase = .baseFull(words)
         case .hashing, .sending, .checking: transfer.phase = .sending
         case .idle, .done:
             transfer.phase = snapshot.paused ? .paused : moving ? .sending : .attention(Self.attention(check))

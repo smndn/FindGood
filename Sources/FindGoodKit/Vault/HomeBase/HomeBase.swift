@@ -23,14 +23,19 @@ public struct HomeBaseSettings: Codable, Equatable, Sendable {
     /// Where the home base keeps export jobs, upload scratch, and backup state. Nil uses the default
     /// (`Application Support/FindGood/HomeBase`); set to an external SSD folder to save space on the Mac's drive.
     public var stateFolder: String?
+    /// The most room the base keeps free on each drive it writes to (the state folder's, the master's, the Overlay
+    /// library's), in bytes. Nil: 10 GB (`DiskSpace.defaultReserve`). A drive smaller than 500 GB keeps 2% of its size.
+    /// No control on the page; changed in `settings.json`.
+    public var keepFreeBytes: Int64?
 
     public init(isOn: Bool = false, port: UInt16 = 7788, listen: String = "lan", libraryFolders: [String] = [], masterRoot: String? = nil,
                 driveRemote: String? = nil, backupSchedule: BackupSchedule = .overnight, backupFolders: [String] = ["RawFootage"],
-                stateFolder: String? = nil) {
+                stateFolder: String? = nil, keepFreeBytes: Int64? = nil) {
         self.isOn = isOn; self.port = port; self.listen = listen; self.libraryFolders = libraryFolders
         self.masterRoot = masterRoot; self.driveRemote = driveRemote
         self.backupSchedule = backupSchedule; self.backupFolders = backupFolders
         self.stateFolder = stateFolder
+        self.keepFreeBytes = keepFreeBytes
     }
 
     /// The resolved state folder: `stateFolder` when set, else `Application Support/FindGood/HomeBase`.
@@ -67,7 +72,7 @@ public struct HomeBaseSettings: Codable, Equatable, Sendable {
         try FileIO.writeAtomically(try FileIO.encoder.encode(self), to: url)
     }
 
-    private enum CodingKeys: String, CodingKey { case isOn, port, listen, libraryFolders, masterRoot, driveRemote, backupSchedule, backupFolders, stateFolder }
+    private enum CodingKeys: String, CodingKey { case isOn, port, listen, libraryFolders, masterRoot, driveRemote, backupSchedule, backupFolders, stateFolder, keepFreeBytes }
 
     /// A file missing a field (from an older or newer FindGood) takes the default for it.
     public init(from decoder: Decoder) throws {
@@ -82,6 +87,7 @@ public struct HomeBaseSettings: Codable, Equatable, Sendable {
         backupSchedule = (try? c.decodeIfPresent(BackupSchedule.self, forKey: .backupSchedule)) ?? .overnight
         backupFolders = (try? c.decodeIfPresent([String].self, forKey: .backupFolders)) ?? ["RawFootage"]
         stateFolder = try c.decodeIfPresent(String.self, forKey: .stateFolder)
+        keepFreeBytes = (try? c.decodeIfPresent(Int64.self, forKey: .keepFreeBytes)).flatMap { $0 }.map { max(0, $0) }
     }
 }
 
@@ -123,6 +129,8 @@ public actor HomeBase {
     private let clock: @Sendable () -> Date
     private let backupPollInterval: TimeInterval
     private let backupRecheckInterval: TimeInterval
+    /// How full the base's drives are (tests pretend); the settings' `keepFreeBytes` sets the reserve.
+    private let space: DiskSpace
 
     private var server: VaultServer?
     private var ingest: IngestReceiver?
@@ -144,7 +152,7 @@ public actor HomeBase {
                 name: String = Host.current().localizedName ?? "FindGood base", routeSpeeds: RouteSpeeds = .shared,
                 backupSchedule: BackupSchedule? = nil, dailyBudgetBytes: Int64? = nil, rclone: (@Sendable () throws -> any RcloneRunning)? = nil,
                 calendar: Calendar = .current, clock: (@Sendable () -> Date)? = nil,
-                backupPollInterval: TimeInterval = 60, backupRecheckInterval: TimeInterval = 900) {
+                backupPollInterval: TimeInterval = 60, backupRecheckInterval: TimeInterval = 900, space: DiskSpace = .system) {
         self.stateFolder = stateFolder
         self.activeStateFolder = stateFolder
         self.tokens = tokens
@@ -157,6 +165,7 @@ public actor HomeBase {
         self.clock = clock ?? { Date() }
         self.backupPollInterval = max(0.02, backupPollInterval)
         self.backupRecheckInterval = max(0.02, backupRecheckInterval)
+        self.space = space
     }
 
     /// Starts serving (stopping first if it was running). Settings that are off just stop it. Throws, in plain words,
@@ -204,6 +213,9 @@ public actor HomeBase {
                                                       stateFolder: effectiveStateFolder, tokens: tokens)
         configuration.routeSpeeds = routeSpeeds
         configuration.baseLocationId = baseLocationId
+        var space = self.space
+        if let keep = settings.keepFreeBytes { space.reserveCap = keep }
+        configuration.space = space
 
         // Mirrors' journals: one applier per library; each paired device keeps to its own mirror drive (its token's).
         var appliers: [String: JournalApplier] = [:]
@@ -227,7 +239,7 @@ public actor HomeBase {
                 let toIndex = ArrivalIndexList(stateFolder: effectiveStateFolder)
                 let filing = ArrivalFiling(library: library, libraryId: libraryId, masterRoot: masterRoot, masterLocationId: location.id,
                                            applier: appliers[libraryId], toIndex: toIndex)
-                let receiver = IngestReceiver(masterRoot: masterRoot, libraryId: libraryId, locationId: location.id) { [weak self] filed in
+                let receiver = IngestReceiver(masterRoot: masterRoot, libraryId: libraryId, locationId: location.id, space: space) { [weak self] filed in
                     filing.handle(filed)
                     Task { await self?.nudgeBackup(byHand: false) }
                 }

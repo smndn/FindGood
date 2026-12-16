@@ -189,7 +189,9 @@ final class VaultIngestSafetyTests: XCTestCase {
     // MARK: - H3: sizes and pieces that don't add up
 
     func testSizesAndPiecesThatDontAddUpAreRefused() async throws {
-        let base = receiver()
+        // A RAID with room for the 200 GB file below (free space is VaultSpaceTests' business).
+        let roomy = DiskSpace(read: { _ in DiskSpace.Volume(name: "RAID", available: 1 << 50, total: 1 << 51) })
+        let base = IngestReceiver(masterRoot: master, libraryId: "lib_test", locationId: "loc_raid", space: roomy)
         func refused(_ bytes: Int64, _ chunkSize: Int, _ why: String) async {
             var request = request("xfr_size", dest: "MAY-26/BOM-KUL-ADL/X4/A.MOV", data: Data(), chunkSize: chunkSize)
             request.bytes = bytes
