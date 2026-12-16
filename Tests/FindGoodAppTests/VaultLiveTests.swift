@@ -203,6 +203,12 @@ final class VaultLiveTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: master.appendingPathComponent("MAY-26/BOM-KUL-ADL/iPhone/IMG_7513.AAE").path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("iPhone/IMG_7513.MOV").path), "Nothing is cleared for you")
 
+        // Dropped again: nothing is queued or filed twice.
+        model.open(folder)
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: master.appendingPathComponent("MAY-26/BOM-KUL-ADL/iPhone/IMG_7513 2.MOV").path))
+        XCTAssertEqual(model.trip?.safe, 2)
+
         let backup = VaultBackupModel(service: VaultBackupFixture(.notInstalled))
         try render("live-ingest-safe", width: 1440, height: 860) { VaultIngestPage(model: model, backup: backup) }
     }

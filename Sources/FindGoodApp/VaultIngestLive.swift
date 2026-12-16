@@ -29,6 +29,8 @@ import FindGoodKit
     private var watching: Task<Void, Never>?
     private var current: Destination?
     private var batchId: String?
+    /// The folder dropped last (standardized path), so an older trip in the queue isn't shown over it.
+    private var openedRoot: String?
     private var last: UploadQueue.Snapshot?
     private var starred: Set<String> = []
 
@@ -85,6 +87,7 @@ import FindGoodKit
     func open(folder: URL) {
         starred = []
         batchId = nil
+        openedRoot = folder.standardizedFileURL.path
         Task {
             let found = await Task.detached(priority: .userInitiated) { () -> ([CaptureBundle], TripName, String?) in
                 do {
@@ -105,6 +108,14 @@ import FindGoodKit
     private func send(folder: URL, bundles: [CaptureBundle], trip: TripName) async {
         guard let queue = await ensureQueue() else {
             model?.transfer = IngestTransfer(phase: .noBase, bytesTotal: bundles.reduce(0) { $0 + $1.bytes })
+            return
+        }
+        // The same trip dropped again carries on; it is never queued twice (the base would file a second copy).
+        let root = folder.standardizedFileURL.path
+        if let already = await queue.snapshot.batches.first(where: { URL(fileURLWithPath: $0.sourceRoot).standardizedFileURL.path == root }) {
+            batchId = already.id
+            show(await queue.snapshot)
+            await queue.start()
             return
         }
         do {
@@ -132,7 +143,8 @@ import FindGoodKit
         last = snapshot
         guard let model else { return }
         // The trip shown: the one dropped now, else the newest still in the queue.
-        let batch = snapshot.batches.first { $0.id == batchId } ?? (batchId == nil ? snapshot.batches.last : nil)
+        let batch = snapshot.batches.first { $0.id == batchId }
+            ?? (batchId == nil ? snapshot.batches.last { openedRoot == nil || URL(fileURLWithPath: $0.sourceRoot).standardizedFileURL.path == openedRoot } : nil)
         guard let batch else { return }
         batchId = batch.id
         let jobs = snapshot.jobs.filter { $0.batchId == batch.id }
