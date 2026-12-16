@@ -141,7 +141,7 @@ import FindGoodKit
         model.connection = .connecting
         Task {
             do {
-                let base = try await link.pair(address: address, code: code, deviceName: Host.current().localizedName)
+                let base = try await link.pair(address: address, code: code, deviceName: VaultDevice.current().name)
                 model.connection = .connected(name: base.name, route: VaultLink.route(base.url))
                 model.code = ""
             } catch {

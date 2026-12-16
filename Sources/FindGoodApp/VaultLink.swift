@@ -148,14 +148,6 @@ final class VaultMemorySecrets: VaultSecretStore {
 
     // MARK: This Mac
 
-    /// This Mac's device id (`dev_…`), made once and kept in FindGood's Application Support.
-    nonisolated static func device() -> VaultDevice {
-        let url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("FindGood", isDirectory: true).appendingPathComponent("device.json")
-        if let data = try? Data(contentsOf: url), let device = try? JSONDecoder().decode(VaultDevice.self, from: data) { return device }
-        let device = VaultDevice(name: Host.current().localizedName ?? "This Mac", isHomeBase: HomeBaseSettings.load().isOn)
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? JSONEncoder().encode(device).write(to: url, options: .atomic)
-        return device
-    }
+    /// This Mac's device id (`dev_…`), made once and kept in FindGood's Application Support (`VaultDevice.current()`).
+    nonisolated static func device() -> VaultDevice { VaultDevice.current() }
 }
