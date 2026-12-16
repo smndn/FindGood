@@ -372,6 +372,57 @@ final class VaultBaseLiveTests: XCTestCase {
         XCTAssertFalse(UploadQueue.hasUnfinishedWork(at: state))
     }
 
+    // MARK: Safe to clear end to end, with signed receipts
+
+    /// The app's own Ingest (`VaultIngestLive.app`) on a paired Mac (HTTP, hello against the pinned base id, receipts signed
+    /// with this Mac's token's key) and on the base itself (`LocalUploadEndpoint` into the base's receiver): each trip ends
+    /// Safe to clear, and every receipt kept checks with the key of the endpoint that sent it, and no other.
+    func testTheAppsIngestEndsSafeToClearWithSignedReceiptsOnAPairedMacAndOnTheBase() async throws {
+        let (base, _, _, client) = try await pairedBase()
+        XCTAssertNotNil(client.base?.baseId, "pairing pinned the base")
+        let token = try XCTUnwrap(client.secrets.token())
+        func trip(_ name: String) throws -> URL {
+            let folder = temp.appendingPathComponent("\(name)/MAY-26/BOM-KUL-ADL", isDirectory: true)
+            for (path, size) in ["\(name)/IMG_\(name.count)01.MOV": 220_000, "\(name)/IMG_\(name.count)01.AAE": 700] {
+                let url = folder.appendingPathComponent(path)
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data((0..<size).map { UInt8(truncatingIfNeeded: $0 &* 17 &+ path.count) }).write(to: url)
+            }
+            return folder
+        }
+
+        // Away: over HTTP to the paired base.
+        let awayReceipts = temp.appendingPathComponent("away-receipts", isDirectory: true)
+        let away = VaultIngestModel(service: VaultIngestLive.app(link: client, homeBase: homeBase("Unused"), isBase: { false },
+                                                                 stateURL: temp.appendingPathComponent("away-queue/queue.json"),
+                                                                 clearance: ClearanceBook(folder: awayReceipts), deviceId: { "dev_travel" },
+                                                                 watchConnection: false))
+        away.open(try trip("Laptop"))
+        try await wait("the paired Mac's trip to be safe", seconds: 60) { (away.trip?.count ?? 0) == 1 && away.trip?.safe == 1 }
+        let sent = ClearanceBook(folder: awayReceipts).receipts
+        XCTAssertEqual(sent.count, 1, "kept across launches")
+        for receipt in sent {
+            XCTAssertTrue(receipt.signatureChecks(key: VaultTrust.key(token: token)), "signed with this Mac's token's key")
+            XCTAssertFalse(receipt.signatureChecks(key: VaultTrust.key(token: "fgt_someoneelse")))
+        }
+
+        // At home: the base takes a trip plugged into itself.
+        let homeReceipts = temp.appendingPathComponent("home-receipts", isDirectory: true)
+        let home = VaultIngestModel(service: VaultIngestLive.app(link: link(), homeBase: base, isBase: { true },
+                                                                 stateURL: temp.appendingPathComponent("home-queue/queue.json"),
+                                                                 clearance: ClearanceBook(folder: homeReceipts), deviceId: { "dev_base" },
+                                                                 watchConnection: false))
+        home.open(try trip("Studio"))
+        try await wait("the base's own trip to be safe", seconds: 60) { (home.trip?.count ?? 0) == 1 && home.trip?.safe == 1 }
+        let filed = ClearanceBook(folder: homeReceipts).receipts
+        XCTAssertEqual(filed.count, 1)
+        XCTAssertNotNil(filed.first?.signature)
+        XCTAssertFalse(filed.first?.signatureChecks(key: VaultTrust.key(token: token)) ?? true, "the base's own receipts aren't keyed to a Mac's token")
+        for path in ["MAY-26/BOM-KUL-ADL/Laptop/IMG_601.MOV", "MAY-26/BOM-KUL-ADL/Studio/IMG_601.MOV"] {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: master.appendingPathComponent(path).path), path)
+        }
+    }
+
     // MARK: Item 2: the backup's schedule is the base's
 
     func testTheBackupScheduleIsSavedOnTheBaseAndTheRunningBackupTakesIt() async throws {
@@ -479,8 +530,8 @@ final class VaultBaseLiveTests: XCTestCase {
     }
 
     func testDevicesListShowsTravelDriveAndRebindsAdminOnly() async throws {
-        let drive1 = VaultLocation(id: "loc_travelssd1aaaaaaaaaaaaaaa", name: "Travel SSD", kind: .volume, role: .mirror, root: "/Volumes/TravelSSD/B-roll")
-        let drive2 = VaultLocation(id: "loc_backupssd2aaaaaaaaaaaaaaa", name: "Backup SSD", kind: .volume, role: .mirror, root: "/Volumes/BackupSSD/B-roll")
+        let drive1 = VaultLocation(id: "loc_travelssdoneaaaaaaaaaaaaaa", name: "Travel SSD", kind: .volume, role: .mirror, root: "/Volumes/TravelSSD/B-roll")
+        let drive2 = VaultLocation(id: "loc_backupssdtwoaaaaaaaaaaaaaa", name: "Backup SSD", kind: .volume, role: .mirror, root: "/Volumes/BackupSSD/B-roll")
         try library.saveLocations(LocationRegistry(locations: [drive1, drive2]))
 
         let (base, baseModel, _, _) = try await pairedBase()

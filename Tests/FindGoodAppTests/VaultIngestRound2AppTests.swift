@@ -305,21 +305,32 @@ final class TokenEndpoint: UploadEndpoint, @unchecked Sendable {
         self.receiver = receiver; self.owner = owner; self.uploadsAllowed = uploadsAllowed
     }
 
+    /// As the base's routes do (`VaultServer.signed`): receipts signed with the token's key. The owner stands in for
+    /// the token's text.
+    var receiptKey: Data? { VaultTrust.key(token: owner) }
+
+    private func signed(_ status: UploadStatus) -> UploadStatus {
+        guard let receipt = status.receipt, let key = receiptKey else { return status }
+        var status = status
+        status.receipt = receipt.signed(key: key)
+        return status
+    }
+
     func create(_ request: UploadCreateRequest) async throws -> UploadStatus {
         try lock.withLock {
             guard let limit = uploadsAllowed, !begun.contains(request.uploadId) else { begun.insert(request.uploadId); return }
             guard begun.count < limit else { throw UploadError.transient("The hotel Wi-Fi dropped.") }
             begun.insert(request.uploadId)
         }
-        return try await receiver.create(request, owner: owner)
+        return signed(try await receiver.create(request, owner: owner))
     }
     func putChunk(uploadId: String, index: Int, data: Data, sha256: String) async throws -> UploadStatus {
-        try await receiver.putChunk(uploadId: uploadId, index: index, data: data, sha256: sha256, owner: owner)
+        signed(try await receiver.putChunk(uploadId: uploadId, index: index, data: data, sha256: sha256, owner: owner))
     }
     func finish(uploadId: String, _ request: UploadFinishRequest) async throws -> UploadStatus {
-        try await receiver.finish(uploadId: uploadId, request, owner: owner)
+        signed(try await receiver.finish(uploadId: uploadId, request, owner: owner))
     }
-    func status(uploadId: String) async throws -> UploadStatus { try await receiver.status(uploadId: uploadId, owner: owner) }
+    func status(uploadId: String) async throws -> UploadStatus { signed(try await receiver.status(uploadId: uploadId, owner: owner)) }
 }
 
 /// Lets batches through until `hold()`; then only the batches already begun get through until `release()`.
@@ -330,6 +341,9 @@ final class HeldBatches: UploadEndpoint, @unchecked Sendable {
     private var held = false
 
     init(inner: LocalUploadEndpoint) { self.inner = inner }
+
+    /// The receipts are the inner endpoint's, signed with its key.
+    var receiptKey: Data? { inner.receiptKey }
 
     func hold() { lock.withLock { held = true } }
     func release() { lock.withLock { held = false } }

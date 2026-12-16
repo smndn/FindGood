@@ -199,9 +199,17 @@ public final class VaultBaseProof: @unchecked Sendable {
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200, let answer = try? VaultJSON.decoder.decode(VaultHelloResult.self, from: data) else {
-            throw Self.notYourBase(status == 404
-                ? "The Mac answering at \(host) didn't prove it's your home base (its FindGood may be older than this Mac's: update it). FindGood sent it nothing."
-                : "The Mac answering at \(host) didn't prove it's your home base, so FindGood sent it nothing. Away from home? Use the base's Tailscale address.")
+            switch status {
+            case 404:
+                throw Self.notYourBase("The Mac answering at \(host) didn't prove it's your home base (its FindGood may be older than this Mac's: update it). FindGood sent it nothing.")
+            // The base doesn't know this key: most often this Mac's pass was taken back (or it paired again elsewhere).
+            // Still nothing is sent; only the words point at pairing again.
+            case 401:
+                throw Self.notYourBase("The Mac answering at \(host) doesn't know this Mac's pass, so FindGood sent it nothing. If it is your home base, "
+                    + "this Mac's pass was taken back: Pair it again in Settings › Home base (at home, or over the base's Tailscale address).")
+            default:
+                throw Self.notYourBase("The Mac answering at \(host) didn't prove it's your home base, so FindGood sent it nothing. Away from home? Use the base's Tailscale address.")
+            }
         }
         guard VaultTrust.same(answer.proof, VaultTrust.proof(key: key, nonce: nonce)) else {
             throw Self.notYourBase("The Mac answering at \(host) isn't your home base: it doesn't hold this Mac's key. FindGood sent it nothing. "
