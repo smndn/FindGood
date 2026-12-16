@@ -91,13 +91,17 @@ final class VaultMemorySecrets: VaultSecretStore {
         return VaultClient(base: base.url, token: token)
     }
 
+    /// What FindGood on a Mac asks for when it pairs: everything it uses, the mirror's journal too (an app pairing with the
+    /// same code never gets `mirror`, `VaultTokens.granted`).
+    nonisolated static let wantedScopes: [VaultScope] = [.read, .preview, .original, .intake, .suggest, .mirror]
+
     /// Trades a code shown on the base for a token; keeps the address in settings and the token in the Keychain.
     func pair(address: String, code: String, deviceName: String?) async throws -> PairedBase {
         guard let url = Self.baseURL(address) else {
             throw FindGoodError.invalid("Type the home base's address first, like studio.local.")
         }
         // A wrong code comes back in the base's own plain words ("That code doesn't work. Make a new one on the base.").
-        let result = try await VaultClient.pair(base: url, code: code, deviceName: deviceName)
+        let result = try await VaultClient.pair(base: url, code: code, deviceName: deviceName, scopes: Self.wantedScopes)
         try secrets.setToken(result.token)
         let paired = PairedBase(url: url, name: result.base.isEmpty ? (url.host ?? "Home base") : result.base, tokenId: result.tokenId)
         defaults.set(try JSONEncoder().encode(paired), forKey: Self.baseKey)

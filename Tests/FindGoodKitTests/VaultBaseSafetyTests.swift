@@ -145,6 +145,60 @@ final class VaultBaseSafetyTests: XCTestCase {
         XCTAssertEqual(try base.record(clip.id)?.rating, 4)
     }
 
+    func testAMirrorTokenSpeaksForOneMacOnly() async throws {
+        let base = try library("base")
+        let libraryId = try XCTUnwrap(base.info()?.id)
+        let clip = try kept(base, "MAY-26/IMG_0006.MOV", bytes: "six", rating: 2)
+        let tokens = VaultTokens(url: root.appendingPathComponent("tokens.json"))
+        let journals = VaultJournals(appliers: [libraryId: JournalApplier(library: base)], tokens: tokens)
+        let laptop = try tokens.add(name: "Laptop", scopes: [.read, .mirror]).token
+        let other = try tokens.add(name: "Old laptop", scopes: [.read, .mirror]).token
+        func rate(_ device: String, _ rating: Int, seq: Int) -> VaultJournalBatch {
+            VaultJournalBatch(deviceId: device, entries: [entry(seq, clip.id, lib: libraryId, ms: 5_000 + Int64(seq), device: device, .setRating(rating))])
+        }
+
+        // The first journal binds the token to its Mac.
+        let first = try await journals.apply(rate("dev_laptop", 3, seq: 1), from: laptop)
+        XCTAssertEqual(first.applied, [1])
+        XCTAssertEqual(tokens.list().first { $0.id == laptop.id }?.deviceId, "dev_laptop")
+        // The same token naming another Mac: the whole batch is refused.
+        do {
+            _ = try await journals.apply(rate("dev_simons_studio", 1, seq: 2), from: laptop)
+            XCTFail("one token spoke for two Macs")
+        } catch { XCTAssertEqual(vaultError(error)?.status, 403, "\(error)") }
+        // Another token naming the laptop's Mac: refused too, in words that say whose it is.
+        do {
+            _ = try await journals.apply(rate("dev_laptop", 1, seq: 3), from: other)
+            XCTFail("a second token took the laptop's Mac")
+        } catch {
+            XCTAssertEqual(vaultError(error)?.status, 403)
+            XCTAssertTrue(vaultError(error)?.message.contains("Laptop") == true, "\(error)")
+        }
+        XCTAssertEqual(try base.record(clip.id)?.rating, 3)
+        // The laptop was paired again: an admin frees the old token's hold, and the new one takes the Mac.
+        XCTAssertEqual(try tokens.rebindDevice("Laptop", to: nil), 1)
+        let again = try await journals.apply(rate("dev_laptop", 4, seq: 4), from: other)
+        XCTAssertEqual(again.applied, [4])
+        XCTAssertEqual(tokens.list().first { $0.id == other.id }?.deviceId, "dev_laptop")
+    }
+
+    func testPairingGivesTheMirrorScopeOnlyToADeviceThatAsksForIt() throws {
+        let tokens = VaultTokens(url: root.appendingPathComponent("tokens.json"))
+        let all: [VaultScope] = [.read, .preview, .original, .intake, .suggest, .mirror]
+        // An app (CutGood) pairs with Add a Device's code and asks for nothing in particular: no mirror.
+        let app = try tokens.pair(code: try tokens.makePairCode(scopes: all), deviceName: "CutGood").token
+        XCTAssertEqual(app.scopes, [.read, .preview, .original, .intake, .suggest])
+        XCTAssertFalse(app.allows(.mirror))
+        // FindGood on a Mac asks for it by name.
+        let mac = try tokens.pair(code: try tokens.makePairCode(scopes: all), deviceName: "Laptop", asking: all).token
+        XCTAssertTrue(mac.allows(.mirror))
+        // Never more than the code allows.
+        let narrow = try tokens.pair(code: try tokens.makePairCode(scopes: [.read, .preview]), deviceName: "iPad", asking: all).token
+        XCTAssertEqual(narrow.scopes, [.read, .preview])
+        let code = try tokens.makePairCode(scopes: [.read])
+        XCTAssertThrowsError(try tokens.pair(code: code, deviceName: "x", asking: [.mirror]))
+    }
+
     // MARK: N6. Two journals from one Mac are two journals
 
     func batchJSON(device: String, journal: String, seq: Int, libraryId: String, clipId: String, rating: Int, ms: Int64) -> Data {

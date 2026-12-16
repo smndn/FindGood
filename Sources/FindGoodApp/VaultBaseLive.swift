@@ -6,8 +6,10 @@ import FindGoodKit
 /// its tokens; Add a Device makes a pairing code. On a Mac that isn't the base, a code typed here pairs it with the base
 /// (`VaultLink`).
 @MainActor final class VaultBaseLive: VaultBaseService {
-    /// What a paired device may do (Add a Device): search, previews, originals, send trips in, suggest.
-    static let pairingScopes: [VaultScope] = [.read, .preview, .original, .intake, .suggest]
+    /// What a paired device may do (Add a Device): search, previews, originals, send trips in, suggest, and sync its
+    /// mirror drive. `mirror` goes only to a device that asks for it by name (FindGood on a Mac, `VaultLink.wantedScopes`),
+    /// never to an app like CutGood pairing with the same code (`VaultTokens.granted`).
+    static let pairingScopes: [VaultScope] = [.read, .preview, .original, .intake, .suggest, .mirror]
 
     private weak var model: VaultBaseModel?
     private let link: VaultLink

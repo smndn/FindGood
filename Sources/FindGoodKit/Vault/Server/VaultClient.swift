@@ -91,9 +91,12 @@ public final class VaultClient: VaultCalls, @unchecked Sendable {
 
     public func health() async throws -> VaultHealth { try await send(request("GET", "/v1/health"), as: VaultHealth.self) }
 
-    /// Trades a pairing code (shown on the base) for a token. No token needed.
-    public static func pair(base: URL, code: String, deviceName: String?, session: URLSession = URLSession(configuration: .ephemeral)) async throws -> VaultPairResult {
-        try await VaultClient(base: base, token: nil, session: session).send("POST", "/v1/pair", json: VaultPairRequest(code: code, deviceName: deviceName), as: VaultPairResult.self)
+    /// Trades a pairing code (shown on the base) for a token. No token needed. `scopes`: what this device wants (nil: what
+    /// the code allows, never `mirror`; FindGood on a Mac that keeps a mirror asks for it).
+    public static func pair(base: URL, code: String, deviceName: String?, scopes: [VaultScope]? = nil,
+                            session: URLSession = URLSession(configuration: .ephemeral)) async throws -> VaultPairResult {
+        try await VaultClient(base: base, token: nil, session: session).send("POST", "/v1/pair", json: VaultPairRequest(code: code, deviceName: deviceName, scopes: scopes),
+                                                                             as: VaultPairResult.self)
     }
 
     public func libraries() async throws -> [VaultLibrarySummary] { try await send(request("GET", "/v1/libraries"), as: [VaultLibrarySummary].self) }

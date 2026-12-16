@@ -23,12 +23,15 @@ enum VaultCommands {
       findgood tokens add --name "CutGood on the Air" --scopes read,preview,original
       findgood tokens list
       findgood tokens revoke <id or name>
-      findgood tokens rebind <id or name> [--location <loc_…>]
-          A paired device keeps to the mirror drive it first synced with; this ties it to another (or, without
-          --location, lets it take the next one it syncs with).
-          Scopes: read, preview, original, intake, suggest, admin. The token is shown once; only its hash is kept.
+      findgood tokens rebind <id or name> [--location <loc_…>] [--device <dev_…|any>]
+          A paired device keeps to the mirror drive and the Mac id it first synced with; this ties it to another
+          drive (or, without --location, lets it take the next one it syncs with), and with --device to another Mac
+          id (any: the next one it sends a journal for).
+          Scopes: read, preview, original, intake, suggest, mirror, admin. The token is shown once; only its hash is kept.
+          mirror (a FindGood Mac syncing its mirror drive: it decides ratings, reviews and tags) is for Simon's own Macs.
       findgood pair-code [--scopes read,preview] [--name "iPad"]
           A 6-digit code, good for 10 minutes and one use, that a device trades for a token (POST /v1/pair).
+          A code with mirror gives it only to a device that asks for it (FindGood on a Mac), never to an app.
     """
 
     static func run(_ command: String, _ arguments: [String]) async -> Int32 {
@@ -119,7 +122,7 @@ enum VaultCommands {
                 case "add":
                     guard let name = option("--name") else { return fail(command, "Give the token a name: --name \"CutGood on the Air\".") }
                     guard let scopes = VaultScope.parse(option("--scopes") ?? "read") else {
-                        return fail(command, "Scopes are read, preview, original, intake, suggest and admin, with commas between.")
+                        return fail(command, "Scopes are read, preview, original, intake, suggest, mirror and admin, with commas between.")
                     }
                     let (secret, token) = try tokens.add(name: name, scopes: scopes)
                     print("\(token.id) “\(token.name)”: \(token.scopes.map(\.rawValue).joined(separator: ", "))")
@@ -132,7 +135,8 @@ enum VaultCommands {
                     for token in list {
                         print("\(token.id)  \(token.name)  [\(token.scopes.map(\.rawValue).joined(separator: ","))]  made \(formatter.string(from: token.created))"
                               + (token.lastUsed.map { "  last used \(formatter.string(from: $0))" } ?? "")
-                              + (token.locationId.map { "  drive \($0)" } ?? ""))
+                              + (token.locationId.map { "  drive \($0)" } ?? "")
+                              + (token.deviceId.map { "  Mac \($0)" } ?? ""))
                     }
                 case "revoke":
                     guard let which = args.first else { return fail(command, "Say which token: its id or name.") }
@@ -142,6 +146,12 @@ enum VaultCommands {
                 case "rebind":
                     let location = option("--location")
                     guard let which = args.first else { return fail(command, "Say which token: its id or name.") }
+                    if let device = option("--device") {
+                        let mac = device == "any" ? nil : device
+                        let changed = try tokens.rebindDevice(which, to: mac)
+                        print(changed == 0 ? "No token “\(which)”." : mac.map { "Speaks for the Mac \($0)." } ?? "Freed: it takes the next Mac id it sends a journal for.")
+                        if changed == 0 || location == nil { return changed == 0 ? 1 : 0 }
+                    }
                     let changed = try tokens.rebind(which, to: location)
                     print(changed == 0 ? "No token “\(which)”." : location.map { "Tied to \($0)." } ?? "Freed: it takes the next drive it syncs with.")
                     return changed == 0 ? 1 : 0
@@ -152,7 +162,7 @@ enum VaultCommands {
 
             case "pair-code":
                 guard let scopes = VaultScope.parse(option("--scopes") ?? "read,preview") else {
-                    return fail(command, "Scopes are read, preview, original, intake, suggest and admin, with commas between.")
+                    return fail(command, "Scopes are read, preview, original, intake, suggest, mirror and admin, with commas between.")
                 }
                 let code = try tokens.makePairCode(name: option("--name") ?? "Paired device", scopes: scopes)
                 print("\(code.prefix(3)) \(code.suffix(3))")

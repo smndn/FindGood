@@ -1143,6 +1143,14 @@ public final class VaultJournals: JournalApplying, @unchecked Sendable {
         guard batch.entries.allSatisfy({ IngestReceiver.isSafeId($0.libraryId) }), IngestReceiver.isSafeId(batch.deviceId) else {
             throw VaultError.badRequest("A journal batch needs a device id and library ids (letters, digits, _ and -).")
         }
+        // Ratings, reviews and tags are Simon's: only his own Macs' mirrors decide them, never an app that files footage in.
+        guard token.allows(.mirror) else {
+            throw VaultError.forbidden("“\(token.name)” can't send a mirror's journal: that needs the mirror scope, which only FindGood on a paired Mac has.")
+        }
+        // One token, one Mac: the device id its first journal named.
+        if let tokens, case .refused(let why) = try tokens.claimDevice(batch.deviceId, for: token.id) {
+            throw VaultError.forbidden(why)
+        }
         let (drive, notYours) = try ownDrive(claimed: batch.locationId, token: token)
         var appliedThrough = 0, rev = 0
         var needsALook: [Int] = [], applied: [Int] = [], refused: [RefusedEntry] = []

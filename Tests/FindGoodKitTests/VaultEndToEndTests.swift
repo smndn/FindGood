@@ -146,7 +146,7 @@ final class VaultEndToEndTests: XCTestCase {
         let movie = try bytes(trip.appendingPathComponent("iPhone/IMG_0042.MOV"), count: 250_000, seed: 9)
         try bytes(trip.appendingPathComponent("iPhone/IMG_0042.AAE"), count: 600, seed: 10)
         let address = try await start(settings())
-        let token = try tokens.add(name: "Travel Mac", scopes: [.intake, .read]).secret
+        let token = try tokens.add(name: "Travel Mac", scopes: [.intake, .read, .mirror]).secret
         let client = VaultClient(base: address, token: token, session: session)
 
         // The mirror met the clip first and told the base (only copy, on the mirror).
@@ -203,7 +203,7 @@ final class VaultEndToEndTests: XCTestCase {
         let file = try bytes(library.root.appendingPathComponent(relative), count: 120_000, seed: 21)
         let clip = try keptRecord(file, relativePath: relative)
         let address = try await start(settings())
-        let token = try tokens.add(name: "Travel Mac", scopes: [.read, .intake]).secret
+        let token = try tokens.add(name: "Travel Mac", scopes: [.read, .intake, .mirror]).secret
         let client = VaultClient(base: address, token: token, session: session)
 
         // The travel SSD: the same library (same id) holding this one clip.
@@ -287,8 +287,8 @@ final class VaultEndToEndTests: XCTestCase {
             ClipLocation(at: at, path: path, role: .original, sha256: hash, bytes: 120_000, verified: Date())
         }
 
-        let a = try tokens.add(name: "Laptop A", scopes: [.read, .intake])
-        let b = try tokens.add(name: "Laptop B", scopes: [.read, .intake])
+        let a = try tokens.add(name: "Laptop A", scopes: [.read, .intake, .mirror])
+        let b = try tokens.add(name: "Laptop B", scopes: [.read, .intake, .mirror])
         let laptopA = VaultClient(base: address, token: a.secret, session: session)
         let laptopB = VaultClient(base: address, token: b.secret, session: session)
 
@@ -319,9 +319,14 @@ final class VaultEndToEndTests: XCTestCase {
         XCTAssertTrue((later.refused ?? []).allSatisfy { $0.reason.contains("Laptop B") || $0.reason.contains("tied") }, "\(later.refused)")
         let unnamed = try await laptopB.sendJournal(batch("dev_laptopb", [.evictLocal(locationId: "loc_ssdazzzzzzzzzzzzzzzzzzzzzz")], clip: clip.id, from: 7, location: nil))
         XCTAssertEqual(unnamed.refused?.map(\.seq), [7])
-        // Pretending to be A's device doesn't help either.
-        let spoof = try await laptopB.sendJournal(batch("dev_laptopa", [.evictLocal(locationId: "loc_ssdazzzzzzzzzzzzzzzzzzzzzz")], clip: clip.id, from: 100, location: "loc_ssdazzzzzzzzzzzzzzzzzzzzzz"))
-        XCTAssertEqual(spoof.applied ?? [], [])
+        // Pretending to be A's device doesn't help either: B speaks for its own Mac only, so the whole batch is refused.
+        do {
+            _ = try await laptopB.sendJournal(batch("dev_laptopa", [.evictLocal(locationId: "loc_ssdazzzzzzzzzzzzzzzzzzzzzz")], clip: clip.id, from: 100,
+                                                    location: "loc_ssdazzzzzzzzzzzzzzzzzzzzzz"))
+            XCTFail("B's token sent A's journal")
+        } catch {
+            XCTAssertEqual((error as? VaultError)?.status, 403, "\(error)")
+        }
         XCTAssertNotNil(try onBase().location(at: "loc_ssdazzzzzzzzzzzzzzzzzzzzzz"))
         XCTAssertEqual(try onBase().location(at: "loc_ssdbzzzzzzzzzzzzzzzzzzzzzz")?.path, relative)
 

@@ -129,7 +129,7 @@ public final class VaultServer: @unchecked Sendable {
         }
         add("POST", "/v1/pair", nil, limit: 4096) { request in
             let body = try request.json(VaultPairRequest.self)
-            let (secret, token) = try configuration.tokens.pair(code: body.code, deviceName: body.deviceName)
+            let (secret, token) = try configuration.tokens.pair(code: body.code, deviceName: body.deviceName, asking: body.scopes)
             return .json(VaultPairResult(token: secret, tokenId: token.id, name: token.name, scopes: token.scopes, base: configuration.name), status: 201)
         }
         add("GET", "/v1/libraries", .read) { _ in .json(try await service.libraries()) }
@@ -215,7 +215,7 @@ public final class VaultServer: @unchecked Sendable {
             guard let token = request.token else { throw VaultError.unauthorized() }
             return .json(try await uploads.status(upload: request.params["id"] ?? "", from: token))
         }
-        add("POST", "/v1/journal", .intake) { request in
+        add("POST", "/v1/journal", .mirror) { request in
             guard let journal = configuration.journal else { throw VaultError.notYet() }
             guard let token = request.token else { throw VaultError.unauthorized() }
             return .json(try await journal.apply(try request.json(VaultJournalBatch.self), from: token))
