@@ -40,17 +40,41 @@ import FindGoodKit
         self.deviceId = deviceId; self.watchConnection = watchConnection
     }
 
-    /// The app's: the home base on this Mac, else the paired one.
-    static func app() -> VaultIngestLive {
+    /// The app's: the home base on this Mac, else the paired one. (Tests pass their own link, base and folders.)
+    static func app(link: VaultLink = .shared, homeBase: HomeBase = .shared, isBase: @escaping () -> Bool = { HomeBaseSettings.load().isOn },
+                    stateURL: URL = UploadQueue.defaultStateURL, clearance: ClearanceBook = ClearanceBook(),
+                    deviceId: @escaping () -> String = { VaultLink.device().id }, watchConnection: Bool = true) -> VaultIngestLive {
         VaultIngestLive(destination: {
-            if HomeBaseSettings.load().isOn, let receiver = await HomeBase.shared.receiver() {
+            if isBase(), let receiver = await homeBase.receiver() {
                 return Destination(endpoint: LocalUploadEndpoint(receiver: receiver), name: "this Mac", route: "on this Mac", client: nil)
             }
-            let link = VaultLink.shared
             guard let base = link.base, let token = link.secrets.token() else { return nil }
             return Destination(endpoint: HTTPUploadEndpoint(base: base.url, token: token), name: base.name,
                                route: VaultLink.route(base.url), client: VaultClient(base: base.url, token: token))
-        })
+        }, stateURL: stateURL, clearance: clearance, deviceId: deviceId, watchConnection: watchConnection)
+    }
+
+    /// At launch: a trip left sending (saved in the queue, not finished) carries on in the background, without
+    /// Ingest being opened, when there's somewhere to send it: this Mac is the home base (once it has started taking
+    /// trips in) or it's paired with one. Makes the Ingest model (`make`), whose queue starts with its connection
+    /// watcher. Returns the task doing it, or nil when there is nothing to carry on or nowhere to send it.
+    @discardableResult
+    static func resumeAtLaunch(stateURL: URL = UploadQueue.defaultStateURL, isBase: Bool = HomeBaseSettings.load().isOn,
+                               paired: @MainActor () -> Bool = { VaultLink.shared.client() != nil },
+                               baseTakesTrips: @escaping @MainActor () async -> Bool = { await HomeBase.shared.receiver() != nil },
+                               make: @escaping @MainActor () -> VaultIngestModel = { VaultIngestModel.shared }) -> Task<Void, Never>? {
+        guard UploadQueue.hasUnfinishedWork(at: stateURL) else { return nil }
+        guard isBase || paired() else { return nil }
+        return Task { @MainActor in
+            if isBase {
+                // The base starts with the app (Settings › Home base); give it up to a minute to take trips in.
+                for _ in 0..<120 {
+                    if await baseTakesTrips() { break }
+                    try? await Task.sleep(for: .milliseconds(500))
+                }
+            }
+            _ = make()
+        }
     }
 
     func attach(_ model: VaultIngestModel) {

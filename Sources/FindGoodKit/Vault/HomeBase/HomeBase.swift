@@ -15,11 +15,17 @@ public struct HomeBaseSettings: Codable, Equatable, Sendable {
     public var masterRoot: String?
     /// The rclone remote and folder the master is mirrored to, e.g. `gdrive:FlightFormula/RawFootage`.
     public var driveRemote: String?
+    /// When the Drive backup may upload (Settings › Backup). Default overnight, 23:00–08:00.
+    public var backupSchedule: BackupSchedule
+    /// The folders backed up, under the master (default `["RawFootage"]`). A folder named like the master itself (the
+    /// master *is* the RawFootage folder) means the whole master; see `HomeBase.backupFolders`.
+    public var backupFolders: [String]
 
     public init(isOn: Bool = false, port: UInt16 = 7788, listen: String = "lan", libraryFolders: [String] = [], masterRoot: String? = nil,
-                driveRemote: String? = nil) {
+                driveRemote: String? = nil, backupSchedule: BackupSchedule = .overnight, backupFolders: [String] = ["RawFootage"]) {
         self.isOn = isOn; self.port = port; self.listen = listen; self.libraryFolders = libraryFolders
         self.masterRoot = masterRoot; self.driveRemote = driveRemote
+        self.backupSchedule = backupSchedule; self.backupFolders = backupFolders
     }
 
     /// `Application Support/FindGood/HomeBase/settings.json`.
@@ -38,7 +44,7 @@ public struct HomeBaseSettings: Codable, Equatable, Sendable {
         try FileIO.writeAtomically(try FileIO.encoder.encode(self), to: url)
     }
 
-    private enum CodingKeys: String, CodingKey { case isOn, port, listen, libraryFolders, masterRoot, driveRemote }
+    private enum CodingKeys: String, CodingKey { case isOn, port, listen, libraryFolders, masterRoot, driveRemote, backupSchedule, backupFolders }
 
     /// A file missing a field (from an older or newer FindGood) takes the default for it.
     public init(from decoder: Decoder) throws {
@@ -49,6 +55,9 @@ public struct HomeBaseSettings: Codable, Equatable, Sendable {
         libraryFolders = try c.decodeIfPresent([String].self, forKey: .libraryFolders) ?? []
         masterRoot = try c.decodeIfPresent(String.self, forKey: .masterRoot)
         driveRemote = try c.decodeIfPresent(String.self, forKey: .driveRemote)
+        // Settings from before the backup's schedule and folders were kept here.
+        backupSchedule = (try? c.decodeIfPresent(BackupSchedule.self, forKey: .backupSchedule)) ?? .overnight
+        backupFolders = (try? c.decodeIfPresent([String].self, forKey: .backupFolders)) ?? ["RawFootage"]
     }
 }
 
@@ -81,7 +90,8 @@ public actor HomeBase {
     public nonisolated let name: String
     private let makeRclone: @Sendable () throws -> any RcloneRunning
     private let routeSpeeds: RouteSpeeds
-    private let backupSchedule: BackupSchedule
+    /// Overrides the settings' schedule when given (tests).
+    private let backupSchedule: BackupSchedule?
 
     private var server: VaultServer?
     private var ingest: IngestReceiver?
@@ -89,11 +99,11 @@ public actor HomeBase {
     private var current = HomeBaseStatus(running: false)
 
     /// `rclone` makes the Drive backup's runner (tests pass a fake; by default rclone is looked for where it's
-    /// usually installed). `routeSpeeds` orders routes (by default this Mac's measurements). `backupSchedule` is when
-    /// Drive uploads may run (overnight unless told otherwise).
+    /// usually installed). `routeSpeeds` orders routes (by default this Mac's measurements). `backupSchedule`, when
+    /// given, is when Drive uploads may run whatever the settings say; nil (the default) takes the settings'.
     public init(stateFolder: URL = VaultServer.defaultStateFolder, tokens: VaultTokens = VaultTokens(url: VaultTokens.defaultURL),
                 name: String = Host.current().localizedName ?? "FindGood base", routeSpeeds: RouteSpeeds = .shared,
-                backupSchedule: BackupSchedule = .overnight, rclone: (@Sendable () throws -> any RcloneRunning)? = nil) {
+                backupSchedule: BackupSchedule? = nil, rclone: (@Sendable () throws -> any RcloneRunning)? = nil) {
         self.stateFolder = stateFolder
         self.tokens = tokens
         self.name = name
@@ -166,8 +176,9 @@ public actor HomeBase {
         if let remote = settings.driveRemote?.trimmingCharacters(in: .whitespacesAndNewlines), !remote.isEmpty {
             if let master, let root = master.root {
                 let known = footage.lazy.compactMap { (try? $0.locations())?.locations.first { $0.kind == .googleDrive && $0.root == remote } }.first
-                let config = BackupConfig(masterRoot: URL(fileURLWithPath: root, isDirectory: true), remote: remote, folders: [""], locationId: known?.id,
-                                          schedule: backupSchedule)
+                let masterURL = URL(fileURLWithPath: root, isDirectory: true)
+                let config = BackupConfig(masterRoot: masterURL, remote: remote, folders: Self.backupFolders(settings.backupFolders, masterRoot: masterURL),
+                                          locationId: known?.id, schedule: backupSchedule ?? settings.backupSchedule)
                 let runner: any RcloneRunning
                 do { runner = try makeRclone() } catch {
                     problems.append("rclone isn't installed, so the Drive backup can't run (brew install rclone).")
@@ -229,6 +240,21 @@ public actor HomeBase {
     public func service() -> VaultService? { server?.service }
 
     // MARK: - Pieces
+
+    /// The settings' backup folders as folders under the master. The master is the RawFootage folder itself, so a
+    /// folder that isn't inside it but is named like it ("RawFootage") is the whole master (`""`). No folders: the whole
+    /// master.
+    static func backupFolders(_ folders: [String], masterRoot: URL) -> [String] {
+        var out: [String] = []
+        for raw in folders {
+            let folder = raw.trimmingCharacters(in: CharacterSet(charactersIn: "/ ").union(.whitespacesAndNewlines))
+            var isFolder: ObjCBool = false
+            let inside = !folder.isEmpty && FileManager.default.fileExists(atPath: masterRoot.appendingPathComponent(folder).path, isDirectory: &isFolder) && isFolder.boolValue
+            let mapped = folder.isEmpty || (!inside && folder.caseInsensitiveCompare(masterRoot.lastPathComponent) == .orderedSame) ? "" : folder
+            if !out.contains(mapped) { out.append(mapped) }
+        }
+        return out.isEmpty || out.contains("") ? [""] : out
+    }
 
     /// The base's own location id, kept in the state folder so every library names the base the same.
     private func baseLocationIdentity() throws -> String {

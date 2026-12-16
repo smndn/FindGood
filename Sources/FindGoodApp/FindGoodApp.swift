@@ -101,6 +101,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !VaultFixtures.isOn, !CommandLine.arguments.contains("--snapshot"), HomeBaseSettings.load().isOn {
             MainActor.assumeIsolated { _ = VaultBaseModel.shared }
         }
+        // A trip left sending carries on (to the paired base, or into this one), without opening Ingest.
+        if !VaultFixtures.isOn, !CommandLine.arguments.contains("--snapshot") {
+            MainActor.assumeIsolated { _ = VaultIngestLive.resumeAtLaunch() }
+        }
         // `--snapshot <file.png>`: draws the window into a PNG once it has settled, then quits.
         // Checks the layout without needing screen-recording permission.
         let arguments = CommandLine.arguments
