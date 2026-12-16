@@ -84,7 +84,8 @@ public struct BackupCatalogue: Sendable {
                 drive.remoteId = entry.remoteId ?? drive.remoteId
                 record.setLocation(drive)
                 guard record != before else { continue }
-                try library.write(record, sidecar: false)
+                // Only the Drive copy (and a first hash) is laid over the record as it is now.
+                try library.save(record, changedFrom: before, sidecar: false)
                 changed += 1
             }
         }

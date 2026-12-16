@@ -670,11 +670,14 @@ final class ReviewModel: ObservableObject {
                 defer { RunLock.release(library) }
                 for (id, decision, revision) in requests {
                     do {
-                        guard var record = try library.record(id) else { throw FindGoodError.invalid("The clip \(id) is no longer in the library.") }
-                        if !onlyUndecided || record.review == nil {
-                            record.review = decision.map { ClipRecord.Review(decision: $0) }
-                            try library.save(record)
+                        // Read, decided and written under the catalogue's lock: a use, a copy or a hash saved meanwhile
+                        // (by the home base, say) is never written over.
+                        let written = try library.update(id) { record in
+                            if !onlyUndecided || record.review == nil {
+                                record.review = decision.map { ClipRecord.Review(decision: $0) }
+                            }
                         }
+                        guard let record = written else { throw FindGoodError.invalid("The clip \(id) is no longer in the library.") }
                         saved.append((record, revision))
                     } catch { failures.append(error.localizedDescription) }
                 }

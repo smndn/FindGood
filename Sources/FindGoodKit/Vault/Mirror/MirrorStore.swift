@@ -106,6 +106,10 @@ public protocol MirrorRecordStore: Sendable {
     /// The base's write: the record gets the library's next revision when it changed. Returns it as saved.
     @discardableResult
     func commit(_ record: VaultClipRecord) throws -> VaultClipRecord
+    /// As `commit`, as a change to `original` (the record as the caller read it): only what the caller changed is laid
+    /// over the record as it is now (`Library.save(_:changedFrom:)`), so what another writer saved meanwhile is kept.
+    @discardableResult
+    func commit(_ record: VaultClipRecord, changedFrom original: VaultClipRecord?) throws -> VaultClipRecord
     func all() throws -> [VaultClipRecord]
     func changes(since rev: Int) throws -> [VaultClipRecord]
     /// Takes the next revision (`commit` gives one as it saves, which is better: nothing sits between the two).
@@ -118,6 +122,9 @@ public protocol MirrorRecordStore: Sendable {
 }
 
 public extension MirrorRecordStore {
+    /// A store with no other writers (in memory) just commits.
+    @discardableResult
+    func commit(_ record: VaultClipRecord, changedFrom original: VaultClipRecord?) throws -> VaultClipRecord { try commit(record) }
     func latestRev() throws -> Int { try all().map(\.rev).max() ?? 0 }
     func noteMasterLocations(_ ids: Set<String>) {}
 }
@@ -179,6 +186,17 @@ public final class FileMirrorRecordStore: MirrorRecordStore, @unchecked Sendable
         }
     }
 
+    /// The base's save as a change to `original`: under the catalogue's lock, only what differs from `original` is laid
+    /// over the record as it is now. `original` nil: a record the caller made new, laid over one that appeared meanwhile.
+    @discardableResult
+    public func commit(_ record: VaultClipRecord, changedFrom original: VaultClipRecord?) throws -> VaultClipRecord {
+        try lock.withLock {
+            try migrateLocked()
+            if library.revisionCounter() == nil { try library.claimRevisions() }
+            return try saveLocked(record, revision: .next, merging: true, original: original)
+        }
+    }
+
     public func all() throws -> [VaultClipRecord] {
         try lock.withLock {
             try migrateLocked()
@@ -199,15 +217,17 @@ public final class FileMirrorRecordStore: MirrorRecordStore, @unchecked Sendable
         }
     }
 
+    /// The newest revision whose record is written (`Library.committedRevision`): read it before the records, and a
+    /// record saved in between is never skipped.
     public func latestRev() throws -> Int {
         try lock.withLock {
             try migrateLocked()
-            return library.latestRevision()
+            return library.committedRevision()
         }
     }
 
     @discardableResult
-    private func saveLocked(_ clip: VaultClipRecord, revision: Library.RevisionRule) throws -> VaultClipRecord {
+    private func saveLocked(_ clip: VaultClipRecord, revision: Library.RevisionRule, merging: Bool = false, original: VaultClipRecord? = nil) throws -> VaultClipRecord {
         // The id names the catalogue file: one from a journal or a feed never leads out of the catalogue.
         guard MirrorPaths.isClipId(clip.id) else {
             throw FindGoodError.invalid("\"\(clip.id)\" isn't a clip id FindGood can save.")
@@ -221,7 +241,11 @@ public final class FileMirrorRecordStore: MirrorRecordStore, @unchecked Sendable
             record.classification?.tags = tags + extra.filter { !tags.contains($0) }
             extra = []
         }
-        let saved = try library.write(record, sidecar: revision == .next, revision: revision)
+        let saved = if merging {
+            try library.save(record, changedFrom: original?.record, sidecar: revision == .next, revision: revision)
+        } else {
+            try library.write(record, sidecar: revision == .next, revision: revision)
+        }
         var waiting = loadWaitingLocked()
         if waiting.tags[clip.id] != (extra.isEmpty ? nil : extra) {
             waiting.tags[clip.id] = extra.isEmpty ? nil : extra
@@ -256,12 +280,14 @@ public final class FileMirrorRecordStore: MirrorRecordStore, @unchecked Sendable
         guard let old = try? FileIO.decoder.decode(OldFile.self, from: data) else { return }
         var waiting = loadWaitingLocked()
         for (id, meta) in old.records {
-            guard let found = try? library.record(id), var record = Optional(found) else { continue }
-            if record.rev == nil { record.rev = meta.rev }
-            if record.sha256 == nil { record.sha256 = meta.sha256 }
-            for entry in meta.locations where record.location(at: entry.at, role: entry.role) == nil { record.setLocation(entry) }
-            if !meta.extraTags.isEmpty, record.classification == nil { waiting.tags[id] = meta.extraTags }
-            try library.write(record, sidecar: false, revision: .keep)
+            guard let found = try? library.record(id) else { continue }
+            if !meta.extraTags.isEmpty, found.classification == nil { waiting.tags[id] = meta.extraTags }
+            // Read, changed and written under the catalogue's lock.
+            _ = try library.update(id, sidecar: false, revision: .keep) { record in
+                if record.rev == nil { record.rev = meta.rev }
+                if record.sha256 == nil { record.sha256 = meta.sha256 }
+                for entry in meta.locations where record.location(at: entry.at, role: entry.role) == nil { record.setLocation(entry) }
+            }
         }
         try FileIO.writeIfChanged(try FileIO.encoder.encode(waiting), to: waitingTagsURL)
         if library.revisionCounter() != nil { try library.claimRevisions(floor: old.lastRev) }

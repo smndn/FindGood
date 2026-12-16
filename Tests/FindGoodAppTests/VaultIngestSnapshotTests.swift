@@ -246,9 +246,10 @@ final class VaultIngestLogicTests: XCTestCase {
             IngestBundleState.derive(bundle, jobs: jobs, clearance: book.status(for: bundle, batchId: "bat_one", sourceRoot: card.path, jobs: jobs))
         }
         XCTAssertEqual(state(), .arrived, "sent, no receipt yet")
+        let key = VaultTrust.key(token: "fgt_test")
         try book.add(ArrivalReceipt(batchId: "bat_one", libraryId: "lib", locationId: "loc", fromDevice: "dev",
                                     files: members.map { .init(sentPath: $0.relativePath, filedPath: "RawFootage/" + $0.relativePath, bytes: 100, sha256: $0.sha256!) },
-                                    verifiedAt: Date()))
+                                    verifiedAt: Date()).signed(key: key), key: key)
         XCTAssertEqual(state(), .safeToClear)
 
         // Changed on the card since it was hashed: a problem, never Safe to clear.

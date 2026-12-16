@@ -325,6 +325,15 @@ final class VaultServerTests: XCTestCase {
 
     func testResolveRefusesMismatchedSHA256() async throws {
         let right = VaultHash.data(try Data(contentsOf: clipFile))
+        // Not checked yet: the base never reads it on the request, it asks its own background check and says so.
+        do {
+            _ = try await client.resolve(VaultResolveRequest(clipId: clipId, sha256: String(repeating: "a", count: 64)))
+            XCTFail("A hash the base doesn't know yet can't be compared")
+        } catch let error as VaultError {
+            XCTAssertEqual(error.status, 409)
+            XCTAssertEqual(error.code, "not_checked_yet")
+        }
+        server.service.verifier.waitUntilIdle()
         do {
             _ = try await client.resolve(VaultResolveRequest(clipId: clipId, sha256: String(repeating: "a", count: 64)))
             XCTFail("A different sha256 should be refused")

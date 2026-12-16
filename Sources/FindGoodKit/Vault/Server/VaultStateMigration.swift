@@ -35,11 +35,12 @@ enum VaultStateMigration {
                           let attributes = try? manager.attributesOfItem(atPath: file.path),
                           (attributes[.size] as? NSNumber)?.int64Value == hash.bytes,
                           hash.modified == nil || (attributes[.modificationDate] as? Date) == hash.modified else { continue }
+                    let read = record
                     var entry = record.location(at: here.id) ?? ClipLocation(at: here.id, path: copy.relativePath == record.source.relativePath ? nil : copy.relativePath)
                     entry.sha256 = hash.sha256
                     entry.bytes = hash.bytes
                     record.setLocation(entry)
-                    _ = try? library.write(record, sidecar: false)
+                    _ = try? library.save(record, changedFrom: read, sidecar: false)
                 }
             }
         }

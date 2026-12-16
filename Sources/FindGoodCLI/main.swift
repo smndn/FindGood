@@ -480,8 +480,10 @@ case "accept":
     var accepted = 0
     for var record in library.loadRecords() where record.source.relativePath.hasPrefix(prefix) && record.review == nil {
         guard let c = record.classification, c.promptVersion == Classifier.promptVersion, tiers.contains(c.tier) else { continue }
+        let read = record
         record.review = ClipRecord.Review(decision: .keep)
-        try library.save(record)
+        // Only the keep is laid over the record as it is now (a use or a copy saved since the list was read stays).
+        try library.save(record, changedFrom: read)
         accepted += 1
     }
     print("\(accepted) clips accepted as keep.")
@@ -517,8 +519,9 @@ case "retier":
         let ruled = HouseRules.apply(c, duration: duration)
         guard ruled != c else { continue }
         print("\(pad(c.tier.rawValue, 10)) → \(pad(ruled.tier.rawValue, 9)) \(pad(size(record.source.byteSize), 9)) \(record.source.relativePath)")
+        let read = record
         record.classification = ruled
-        try library.save(record)
+        try library.save(record, changedFrom: read)
         changed += 1
     }
     _ = library.loadRecords(refreshingSnapshot: true)

@@ -96,7 +96,8 @@ public enum LinkSave {
             try? FileManager.default.removeItem(at: file)
             return existing
         }
-        var record = try library.record(id) ?? ClipRecord(id: id, source: source)
+        let read = try library.record(id)
+        var record = read ?? ClipRecord(id: id, source: source)
         record.source = source
         if record.media == nil {
             if fetched.media == .still {
@@ -124,8 +125,7 @@ public enum LinkSave {
         record.library = ClipRecord.LibraryCopy(relativePath: relative, copiedAt: Date())
         record.shelf = shelf == ClipRecord.Shelf.meme ? ClipRecord.Shelf.meme : ClipRecord.Shelf.yours
         record.problem = nil
-        try library.save(record)
-        return record
+        return try library.save(record, changedFrom: read)
     }
 }
 

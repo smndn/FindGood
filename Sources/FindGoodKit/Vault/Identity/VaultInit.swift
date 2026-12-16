@@ -213,13 +213,15 @@ public enum VaultInit {
         for id in plan.additions.keys.sorted() {
             let url = library.recordURL(id)
             guard let data = try? Data(contentsOf: url), var record = try? FileIO.decoder.decode(ClipRecord.self, from: data) else { skipped += 1; continue }
+            let read = record
             var changed = false
             for entry in plan.additions[id] ?? [] where record.location(at: entry.at, role: entry.role) == nil {
                 record.setLocation(entry)
                 changed = true
             }
             guard changed else { continue }
-            try library.save(record, sidecar: false)
+            // Only the copies added here are laid over the record as it is now.
+            try library.save(record, changedFrom: read, sidecar: false)
             written += 1
         }
         return Done(infoWritten: infoWritten, locationsWritten: locationsWritten, recordsWritten: written, recordsSkipped: skipped)

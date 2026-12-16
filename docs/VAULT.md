@@ -77,6 +77,23 @@ has it: mirrors never count. `VaultServer.start` claims every library it serves 
 A record from before the base counted has no `rev` and counts as 0. `Library.update(id)` reads, changes and writes a
 record as one step under that lock, so a use recorded by the base and one by the CLI at the same moment are both kept.
 
+A `revision.json` that is there but can't be read (cut off by a power cut) is never written over and never skipped:
+`claimRevisions` and every counting save throw in plain words, and the base won't start (`VaultError` `cant_start`)
+until it is moved aside (the base then counts on from the catalogue's highest revision). The counter is written to a
+scratch file, flushed (`F_FULLFSYNC`), renamed, and its folder flushed. `Library.committedRevision()` is the counter read
+under the catalog lock held shared: every revision up to it has its record written, which is what the change feed
+reads before the records (it never sends or promises a revision past it, so none is ever skipped).
+
+**Every writer that reads a record and writes it back** does it under that lock: `Library.update(id) { … }`, or, for one
+that works on its copy for a while (a classification, a transcript, a shot index, a journal entry),
+`Library.save(record, changedFrom: asRead)`: the record is read again under the lock and only what this writer changed
+is laid over it (`RecordMerge`: fields one by one, `locations` copy by copy, `usage` and the classification's `tags` as
+lists, the classification's other fields one by one; exactly the writer's record when nobody else changed it). So a use
+recorded through the API, an arrival's verified master copy and hash, or a mirror's rating saved during a long
+`findgood index` run is never written over. The journal applier, arrivals, the Drive backup's catalogue, `vault-init`,
+the pipeline, shot indexing and describing, copying, Music and Overlay take-in, hunts, the Good Junk worker, the CLI's
+`accept` and `retier`, and the app's review saves all write this way.
+
 ## Routes
 
 `RouteChoice` lists every way to get a clip's bytes on this Mac right now, each with an estimate from recent measured
@@ -93,9 +110,15 @@ in `~/Library/Application Support/FindGood/route-speeds.json`.
 
 The base's `POST /v1/resolve` goes through `RoutePlanner` with the base's `RouteSpeeds`: the copies on drives
 attached to the base, the base itself (asked over HTTP: its `.base` location in `locations.json`, else a stand-in with
-`HomeBase`'s `identity.json` id), and Drive when the base backs up. Local addresses are real paths. With `sha256`, the
-record's own hash decides; a record without one has the copy here read (`LocationVerifier`, the result noted on the
-record; from the clip's own source file it becomes the record's hash). A mismatch is 409 and nothing is offered.
+`HomeBase`'s `identity.json` id), and Drive when the base backs up. Local addresses are real paths. With `sha256`, only a
+hash already known decides: the record's own, or what the base's background check (`VaultVerifier`) found for the file
+as it is now (same size and date). A clip not checked yet is answered 409 `not_checked_yet` and queued for that check,
+which the base runs itself: one file at a time on a queue of its own (never Swift's shared threads), a pause between
+files, at most 64 waiting. The check reads the copy here (`LocationVerifier`) and notes the result on the record through
+the catalogue lock (from the clip's own source file it becomes the record's hash). A reader's call never reads an
+original and never writes. A mismatch is 409 `conflict` and nothing is offered. `/original` (and previews, exports)
+reads only the library's own places: its folder and the drives its `locations.json` lists that are attached here; a
+record's paths never count as places, and a source root anywhere else is refused (403).
 
 ## Mirror sync (journal)
 
@@ -141,6 +164,23 @@ The applier saves Needs a look and delete requests before the seqs it applied; t
 mirror's state (`state.json.lock`) are written under an `flock`, so the app and the CLI never lose each other's lines.
 Each copy has its own `.partial`, written and read back past the file cache, moved with `RENAME_EXCL`.
 
+Review round 2. A journal's location is only ever a location id (`loc_` and 26 letters and digits): a path is refused,
+and the base never turns one into a folder (it finds folders only through its own `locations.json`). A clip a mirror met
+on the road (`addClip`, new to the base) gets the source root `mirror:<location id>`, which is no path, so the base
+serves nothing for it until its trip arrives (`markArrived` then gives it the filed file). Journals need the `mirror`
+scope (an app's `intake` token is refused whole), and a token speaks for one Mac: the first batch binds it to its
+`deviceId` (`VaultTokens.claimDevice`, kept as the token's `deviceId`), and a batch naming another Mac, or a Mac another
+token holds, is refused (an admin moves it with `VaultTokens.rebindDevice` / `findgood tokens rebind --device`).
+
+Each mirror journal has its own id (`jnl_…`, `MirrorJournal.identity`), made when the journal is first written and kept
+in its cursor with where it was made (the folder's real path and its drive's UUID). A journal found in another folder or
+on another drive (a re-made or second mirror drive, a Migration Assistant copy, a cloned SSD) gets a new one. Batches
+carry it, the base refuses a batch without one, and the applier counts seqs per device and journal
+(`applier-state.json` v2, `journals` by `<deviceId>/<journalId>`), so a second journal from one Mac starting again at 1
+is never taken for the first. A v1 state's per-device seqs are kept and handed once to the journal that carried them
+(`continuesDevice`, set on a journal that had no id). Every change to the applier's state holds a `flock`
+(`applier-state.json.lock`), so the app's base and `findgood serve` applying at once lose nothing.
+
 A paired device keeps to its own drive (follow-up round): the base (`HomeBase` gives `VaultJournals` its tokens) binds
 each token to the mirror location the first journal batch from it names (`VaultTokens.claimLocation`, kept as the
 token's `locationId` in `vault-tokens.json`): one location per token, and never one another token already holds or a
@@ -170,7 +210,9 @@ upload's copy (and hashed again) before the call returns. An upload and its batc
 (others are told it isn't there); folders under the master are walked from its real path and a link on the way is
 refused before anything is made; a move the base was cut off in the middle of counts only once the file at its place
 reads back with the checked SHA-256. **Safe to clear** (`ClearanceBook`) is asked per batch and dropped folder, and needs
-each trip file still at the size and date it had when it was hashed. When a batch's receipt is written, `ArrivalFiling` (the
+each trip file still at the size and date it had when it was hashed, and keeps only receipts the base signed (HMAC-SHA256
+over the receipt's canonical JSON with the uploading token's key, `ArrivalReceipt.signed`; the base signs every receipt
+it sends, a `LocalUploadEndpoint` with a key of its own). When a batch's receipt is written, `ArrivalFiling` (the
 receiver's `onFiled`): a clip the library already has (by the filed file's `fg1-` fingerprint) gets its verified master
 `ClipLocation` and, the first time, its `sha256` from the receipt (through `JournalApplier.markArrived`, so a clip a
 mirror added on the road stops being the only copy and takes the filed file as its source); a 360 bundle's other files
@@ -207,11 +249,20 @@ master (`HomeBase.backupFolders`).
 
 `findgood serve` (and the app's home base mode, which runs the same `VaultServer`): HTTP on the Mac's LAN and
 Tailscale addresses, default port 7788. Bearer tokens per device/app with scopes `read`, `preview`, `original`,
-`intake`, `suggest`, `admin`. The open-source default listens only on 127.0.0.1.
+`intake`, `suggest`, `mirror` (a FindGood Mac's journal; a pairing gives it only to a device that asks for it, never to
+an app), `admin`. The open-source default listens only on 127.0.0.1.
+
+Trust (docs/API.md, "Trust"): pairing returns the base's id (its location id from `identity.json`), which the app keeps
+with the address. Before a client sends its token it proves the base: `POST /v1/hello {nonce, keyId}` →
+`{baseId, proof}`, the proof being HMAC-SHA256 of the nonce under SHA-256(token), which only the base (it keeps that
+digest) can make; a wrong proof or another base id stops the call in plain words with nothing sent. Proved for two
+minutes at most, and again after any call that couldn't reach it. Receipts are signed the same way. Pairing with an
+address off the local network, link-local and the tailnet shows a warning under the connection.
 
 | Endpoint | Purpose |
 |---|---|
 | `GET /v1/health` | Base name, version, libraries, locations online, queue sizes |
+| `POST /v1/hello` | `{nonce, keyId}` → `{baseId, proof}`: the base proves it holds the token's key before the token is sent |
 | `GET /v1/libraries` | Libraries with id, kind, name, org, counts, sizes, locations |
 | `POST /v1/search` | `{text, mode: hybrid\|visual\|spoken\|facets, filters, libraries, limit, cursor}` → shot-level hits `{clipId, shotId, startSec, endSec, score, why, thumbUrl, sheetUrl, previewUrl}` |
 | `GET /v1/facets?library=` | Filter values and counts from that library's brief |
@@ -226,7 +277,7 @@ Tailscale addresses, default port 7788. Bearer tokens per device/app with scopes
 | `POST /v1/clips/{id}/usage` | Append a use |
 | `POST /v1/clips/{id}/suggest` | Tags / review / rating suggestions into FindGood's review list |
 | `GET /v1/changes?since=` | Change feed (mirrors, app caches) |
-| `POST /v1/journal` | A mirror's journal entries |
+| `POST /v1/journal` | A mirror's journal entries (scope `mirror`; `journalId` required) |
 | `POST /v1/uploads`, `PUT /v1/uploads/{id}/chunks/{n}`, `POST /v1/uploads/{id}/finish`, `GET /v1/uploads/{id}` | Resumable trip upload → `ArrivalReceipt` |
 | `GET /v1/jobs/{id}` | Job state |
 | `POST /mcp` | MCP over streamable HTTP; `findgood mcp` gives the same over stdio |
@@ -243,7 +294,7 @@ As built (`Vault/HomeBase/HomeBase.swift`): `HomeBase` is the one switch. `HomeB
 `libraryFolders`, `masterRoot`, `driveRemote`, `backupSchedule`, `backupFolders`) live in `Application Support/FindGood/HomeBase/settings.json`.
 `HomeBase.start` gives each library its id, registers the master (add-only) in the footage library's `locations.json`
 when it has none (a different master is refused), and starts `VaultServer` with `IngestReceiver` (+ `ArrivalFiling`),
-`VaultJournals` (a `JournalApplier` per library, and the base's tokens so each device keeps to its own drive), `DriveBackup` (+ `BackupCatalogue`) and no preview maker. Its status
+`VaultJournals` (a `JournalApplier` per library, and the base's tokens so each device keeps to its own Mac id and drive), `DriveBackup` (+ `BackupCatalogue`) and no preview maker. Its status
 lists the addresses: 127.0.0.1 for `local`; else the Mac's LAN addresses, Tailscale's 100.64/10 address and its MagicDNS
 name (`tailscale status --json`, when installed). Those addresses go into each library's `locations.json` as the base's
 `.base` location, so mirrors learn them with the next sync. `findgood serve` runs the same `HomeBase`
@@ -300,3 +351,6 @@ The vault pages run on the real kit; made-up data only with `--vault-fixture` an
   `org.cutgood.findgood.base`).
 - **Settings › Backup** (`VaultBackupLive`): `HomeBase.shared.backup()` on the base; the paired base's `GET /v1/backup`,
   read only, elsewhere. FindGood never runs `rclone config`: Open Terminal copies the command.
+- **Pairing** (`VaultLink`): FindGood asks for the `mirror` scope by name (`VaultLink.wantedScopes`); the base's id comes
+  back and is kept with the address (`PairedBase.baseId`), and every client the app makes for the base (`VaultClient`,
+  the trip uploads' `HTTPUploadEndpoint`) proves it before sending the token.

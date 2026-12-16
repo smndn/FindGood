@@ -6,13 +6,15 @@ extension ShotDescriber {
     public static func run(_ record: inout ClipRecord, url: URL, library: Library, ai: AIClient, own: Bool,
                            step: (String) -> Void = { _ in }) async throws -> AIClient.Usage {
         guard let index = record.shotIndex else { return .init() }
-        var current = record
+        var current = record, read = record
         defer { record = current }
         return try await run(index, url: url, source: source(record),
             talking: record.classification?.kind == .talkingToCamera || record.skipped != nil,
             names: names(library), ai: ai, own: own, save: { index in
                 current.shotIndex = index
-                try library.save(current)
+                // Only the shot index is this pass's: anything else saved meanwhile is kept.
+                current = try library.save(current, changedFrom: read)
+                read = current
             }, remember: { remember($0, in: library) }, step: step)
     }
     public static func needsAI(_ record: ClipRecord) -> Bool { record.shotIndex.map { needsAI($0) } ?? false }

@@ -9,10 +9,13 @@ public enum VaultScope: String, Codable, CaseIterable, Comparable, Sendable {
     case preview
     /// Original files and exports of them.
     case original
-    /// File new footage in (intake, trip uploads, a mirror's journal).
+    /// File new footage in (intake, trip uploads).
     case intake
     /// Suggest tags, review and rating, and record a use. Never decides anything.
     case suggest
+    /// Sync a mirror drive's journal (`POST /v1/journal`): Simon's own ratings, reviews and tags made on another Mac, and
+    /// that Mac's own drive's copies. Only FindGood on Simon's Macs: a pairing gives it only when the device asks for it.
+    case mirror
     /// Tokens, pairing codes, backup and everything else.
     case admin
 
@@ -41,6 +44,9 @@ public final class VaultTokens: @unchecked Sendable {
         /// The mirror drive (`VaultLocation.id`) this token's device keeps: set the first time it syncs a journal naming
         /// one, then the only drive its journals may rename, evict or add on, until an admin rebinds it (docs/VAULT.md).
         public var locationId: String?
+        /// The Mac (`VaultDevice.id`, `dev_…`) this token speaks for: set by the first journal it sends, then the only device
+        /// id its journals may name, until an admin rebinds it.
+        public var deviceId: String?
         public func allows(_ scope: VaultScope) -> Bool { scopes.contains(.admin) || scopes.contains(scope) }
     }
 
@@ -179,11 +185,55 @@ public final class VaultTokens: @unchecked Sendable {
         return claim
     }
 
+    /// The first journal a token sends binds it to that batch's device id; after that it speaks for that Mac only. A device
+    /// id another token holds is never taken (an admin can `rebindDevice`, say after this Mac was paired again).
+    public func claimDevice(_ deviceId: String, for tokenId: String) throws -> LocationClaim {
+        if let token = list().first(where: { $0.id == tokenId }), token.deviceId == deviceId { return .bound(deviceId) }
+        var claim = LocationClaim.refused("That token was revoked.")
+        try change { file in
+            guard let at = file.tokens.firstIndex(where: { $0.id == tokenId }) else { return }
+            let token = file.tokens[at]
+            if let held = token.deviceId {
+                claim = held == deviceId ? .bound(held)
+                    : .refused("“\(token.name)” speaks for the Mac \(held) only, so it can't send the journal of \(deviceId). Pair that Mac on its own on the base.")
+                return
+            }
+            if let other = file.tokens.first(where: { $0.id != tokenId && $0.deviceId == deviceId }) {
+                claim = .refused("The Mac \(deviceId) is paired as “\(other.name)”, so “\(token.name)” can't send its journal. If this Mac was paired again, remove “\(other.name)” on the base.")
+                return
+            }
+            file.tokens[at].deviceId = deviceId
+            claim = .bound(deviceId)
+        }
+        return claim
+    }
+
+    /// An admin's choice: ties the token (by id or name) to `deviceId`, or frees it (nil) to take the next device id it
+    /// sends a journal for. Another token holding that device id lets it go. Returns how many tokens were rebound.
+    @discardableResult
+    public func rebindDevice(_ idOrName: String, to deviceId: String?) throws -> Int {
+        if let deviceId, !IngestReceiver.isSafeId(deviceId) { throw VaultError.badRequest("\(deviceId) isn't a device id (dev_…).") }
+        var changed = 0
+        try change { file in
+            let targets = Set(file.tokens.filter { $0.id == idOrName || $0.name == idOrName }.map(\.id))
+            guard !targets.isEmpty else { return }
+            for i in file.tokens.indices {
+                if targets.contains(file.tokens[i].id) {
+                    file.tokens[i].deviceId = deviceId
+                    changed += 1
+                } else if let deviceId, file.tokens[i].deviceId == deviceId {
+                    file.tokens[i].deviceId = nil
+                }
+            }
+        }
+        return changed
+    }
+
     /// An admin's choice: ties the token (by id or name) to `locationId`, or frees it (nil) to take the next drive it
     /// syncs with. Another token holding that drive lets it go. Returns how many tokens were rebound.
     @discardableResult
     public func rebind(_ idOrName: String, to locationId: String?) throws -> Int {
-        if let locationId, !IngestReceiver.isSafeId(locationId) { throw VaultError.badRequest("\(locationId) isn't a drive id (loc_…).") }
+        if let locationId, !VaultID.isValid(locationId, prefix: "loc") { throw VaultError.badRequest("\(locationId) isn't a drive id (loc_…).") }
         var changed = 0
         try change { file in
             let targets = Set(file.tokens.filter { $0.id == idOrName || $0.name == idOrName }.map(\.id))
@@ -238,8 +288,19 @@ public final class VaultTokens: @unchecked Sendable {
         return removed
     }
 
+    /// What a pairing grants: the scopes asked for (`asking`) that the code allows, or, when the device asks for nothing in
+    /// particular, everything the code allows but `mirror`. A mirror's scope decides Simon's ratings and reviews, so only
+    /// FindGood on his own Macs, which asks for it by name, ever gets it; an app like CutGood pairing with the same code
+    /// doesn't.
+    public static func granted(code: [VaultScope], asking: [VaultScope]?) -> [VaultScope] {
+        let allowed = Set(code)
+        let wanted = asking.map(Set.init) ?? allowed.subtracting([.mirror])
+        return Array(allowed.intersection(wanted)).sorted()
+    }
+
     /// Trades a code for a new token, once. Wrong codes count: after `maxWrongCodes` every waiting code is dropped.
-    public func pair(code: String, deviceName: String?, now: Date = Date()) throws -> (secret: String, token: Token) {
+    /// `asking`: the scopes the device wants (`granted`).
+    public func pair(code: String, deviceName: String?, asking: [VaultScope]? = nil, now: Date = Date()) throws -> (secret: String, token: Token) {
         let digits = code.filter(\.isNumber)
         var result: Result<(String, Token), VaultError> = .failure(.forbidden("That code doesn't work. Make a new one on the base."))
         try change { file in
@@ -253,11 +314,17 @@ public final class VaultTokens: @unchecked Sendable {
                 }
                 return
             }
-            let pairing = file.pairCodes.remove(at: at)
+            let pairing = file.pairCodes[at]
+            let scopes = Self.granted(code: pairing.scopes, asking: asking)
+            guard !scopes.isEmpty else {
+                result = .failure(.forbidden("That code doesn't let a device do what this one asked for. Make a new one on the base."))
+                return
+            }
+            file.pairCodes.remove(at: at)
             file.wrongCodes = 0
             let secret = Self.makeSecret()
             let name = deviceName?.trimmingCharacters(in: .whitespacesAndNewlines).vaultNonEmpty ?? pairing.name
-            let token = Token(id: VaultID.make("tok"), name: name, scopes: pairing.scopes, hash: Self.hash(secret), created: now)
+            let token = Token(id: VaultID.make("tok"), name: name, scopes: scopes, hash: Self.hash(secret), created: now)
             file.tokens.append(token)
             result = .success((secret, token))
         }

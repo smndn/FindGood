@@ -220,8 +220,7 @@ public enum MusicTracks {
         }
         record.music = music
         try library.prepare()
-        try library.save(record)
-        return record
+        return try library.save(record, changedFrom: existing)
     }
 
     /// A sound file's length and codec ("mp3", "aac", "pcm"…). Throws when it has no sound that plays.

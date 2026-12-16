@@ -79,17 +79,33 @@ public final class VaultClock: @unchecked Sendable {
     }
 }
 
-/// Tracks what sequence number the home base has confirmed for one mirror journal.
+/// Tracks what sequence number the home base has confirmed for one mirror journal, and the journal's own id.
 public struct JournalCursor: Codable, Equatable, Sendable {
     public var deviceId: String
     public var acknowledgedSeq: Int
     public var updatedAt: Date
+    /// The journal's own id (`jnl_…`), made when the journal is, and made again when the journal turns up somewhere else
+    /// (another drive, or another folder: a copy is a new journal).
+    public var journalId: String?
+    /// Where the id was made: the journal folder's real path, and its drive's UUID.
+    public var madeAt: String?
+    public var volumeUUID: String?
+    /// Kept before journals had ids: the base lets it carry on from the device's old seqs.
+    public var continuesDevice: Bool?
 
     public init(deviceId: String, acknowledgedSeq: Int = 0, updatedAt: Date = Date()) {
         self.deviceId = deviceId
         self.acknowledgedSeq = acknowledgedSeq
         self.updatedAt = updatedAt
     }
+}
+
+/// A mirror journal as the base tells it apart from every other (`VaultJournalBatch.journalId`).
+public struct JournalIdentity: Codable, Equatable, Sendable {
+    public var id: String
+    /// The journal was kept before journals had ids (`VaultJournalBatch.continuesDevice`).
+    public var continuesDevice: Bool
+    public init(id: String, continuesDevice: Bool = false) { self.id = id; self.continuesDevice = continuesDevice }
 }
 
 /// A corrupted or half-written journal line skipped during reading (for example after a crash mid-write).
@@ -163,6 +179,45 @@ public final class MirrorJournal: @unchecked Sendable {
         self.clock = clock ?? VaultClock(deviceId: deviceId)
     }
 
+    /// The journal's own id, sent with every batch: made (and kept in the cursor) when the journal is first written, and
+    /// made again when the journal turns up in another folder or on another drive (a re-made or second mirror drive, a
+    /// copy Migration Assistant made), so the base never takes one journal's seqs for another's. A journal from before
+    /// ids gets one here, marked `continuesDevice`.
+    public func identity() throws -> JournalIdentity {
+        try lock.withLock { try MirrorFileLock.withLock(lockURL) { try identityLocked() } }
+    }
+
+    private func identityLocked() throws -> JournalIdentity {
+        var cursor = try loadCursorLocked()
+        let folder = journalURL.deletingLastPathComponent()
+        if let id = cursor.journalId, VaultID.isValid(id, prefix: "jnl"), isMadeHere(cursor, folder: folder) {
+            return JournalIdentity(id: id, continuesDevice: cursor.continuesDevice ?? false)
+        }
+        let fm = FileManager.default
+        let fromBeforeIds = cursor.journalId == nil && (fm.fileExists(atPath: cursorURL.path) || fm.fileExists(atPath: journalURL.path))
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let place = Self.realPath(folder)
+        cursor.journalId = VaultID.make("jnl")
+        cursor.madeAt = place
+        cursor.volumeUUID = VolumeLookup.system.uuidOfVolume(place)
+        cursor.continuesDevice = fromBeforeIds ? true : nil
+        try FileIO.writeAtomically(try FileIO.encoder.encode(cursor), to: cursorURL)
+        return JournalIdentity(id: cursor.journalId!, continuesDevice: fromBeforeIds)
+    }
+
+    /// The id was made for the journal in this very folder: the same real path (on the same drive, when both can say), or
+    /// the same drive with the folder at the same place on it (a drive mounted under another name).
+    private func isMadeHere(_ cursor: JournalCursor, folder: URL) -> Bool {
+        guard let made = cursor.madeAt else { return true }
+        let here = Self.realPath(folder)
+        let uuid = VolumeLookup.system.uuidOfVolume(here)
+        if here == made { return cursor.volumeUUID == nil || uuid == nil || cursor.volumeUUID?.caseInsensitiveCompare(uuid!) == .orderedSame }
+        guard let wanted = cursor.volumeUUID, let uuid, wanted.caseInsensitiveCompare(uuid) == .orderedSame else { return false }
+        return LocationRegistry.onVolume(here) == LocationRegistry.onVolume(made)
+    }
+
+    static func realPath(_ url: URL) -> String { url.resolvingSymlinksInPath().standardizedFileURL.path }
+
     /// Appends one entry with the next monotonic `seq` and hybrid logical clock stamp, fsynced to disk.
     @discardableResult
     public func append(
@@ -173,6 +228,8 @@ public final class MirrorJournal: @unchecked Sendable {
     ) throws -> JournalEntry {
         try lock.withLock {
             try MirrorFileLock.withLock(lockURL) {
+                // The journal's id is made as it is first written.
+                _ = try identityLocked()
                 try refreshFromDiskLocked()
                 let seq = lastSeq + 1
                 let stamp = clock.tick()

@@ -268,6 +268,8 @@ public enum OwnMedia {
                                wordsRead: inout Bool, step: (String) -> Void) async throws -> ClipRecord {
         let file = item.file
         var record = existing ?? ClipRecord(id: id, source: file.source)
+        // Each save is this take-in's change to the record as it last read or saved it: what others saved meanwhile stays.
+        var read = existing
         if case .moved(let old) = item.why, old != file.source.relativePath {
             // The sidecar stayed behind when the file was moved in Finder.
             let oldSidecar = library.root.appendingPathComponent(old + ".findgood.json")
@@ -279,7 +281,7 @@ public enum OwnMedia {
         record.library = ClipRecord.LibraryCopy(relativePath: file.source.relativePath, copiedAt: copiedAt ?? Date())
         record.shelf = item.shelf
         try library.prepare()
-        try library.save(record)
+        record = try library.save(record, changedFrom: read); read = record
         if item.why == .reshelved, record.classification != nil { return record }
 
         let brief = library.savedBrief()
@@ -289,7 +291,7 @@ public enum OwnMedia {
                 step("Drawing its picture")
                 record.media = try FoundCheck.stillSheet(file.url, to: library.sheetURL(id))
                 record.sheet = FoundCheck.stillLayout()
-                try library.save(record)
+                record = try library.save(record, changedFrom: read); read = record
             }
         } else {
             var options = Pipeline.Options()
@@ -298,6 +300,7 @@ public enum OwnMedia {
             options.sheetPlan = .paged
             options.transcribe = locale != nil
             (record, _) = try await Pipeline(library: library, options: options).process(file, brief: brief, ai: nil, locale: locale, knownId: id, step: step)
+            read = record
             // The folder is a shelf, not a camera.
             record.facts?.camera = ""
             record.shelf = item.shelf
@@ -307,14 +310,14 @@ public enum OwnMedia {
             record.screenText = screenText(library.sheetURLs(record))
             wordsRead = true
         }
-        try library.save(record)
+        record = try library.save(record, changedFrom: read); read = record
         guard let ask, record.classification == nil else { return record }
         step("Describing it")
         var classification = try await ask(record, library.sheetURLs(record), brief)
         if let duration = record.media?.durationSeconds, duration > 0 { classification = HouseRules.apply(classification, duration: duration) }
         record.classification = classification
         record.problem = nil
-        try library.save(record)
+        record = try library.save(record, changedFrom: read); read = record
         return record
     }
 

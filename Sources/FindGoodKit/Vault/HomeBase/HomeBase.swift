@@ -199,6 +199,8 @@ public actor HomeBase {
         do { port = try await server.start() } catch {
             ingest = nil
             drive = nil
+            // A library it can't count in says so in its own words, not as a port problem.
+            if let error = error as? VaultError, error.code == "cant_start" { throw error }
             throw VaultError.unavailable("The home base couldn't start on port \(settings.port): \((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)")
         }
         self.server = server

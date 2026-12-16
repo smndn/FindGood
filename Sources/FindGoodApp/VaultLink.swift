@@ -11,6 +11,8 @@ struct PairedBase: Codable, Equatable {
     /// "Studio", as the base calls itself.
     var name: String
     var tokenId: String?
+    /// The base's own id, said at pairing: the token goes only to a base that proves it is this one (`VaultTrust`).
+    var baseId: String?
 }
 
 /// Where the base's token is kept. The app's is the Keychain; tests keep it in memory.
@@ -85,11 +87,21 @@ final class VaultMemorySecrets: VaultSecretStore {
         base = defaults.data(forKey: Self.baseKey).flatMap { try? JSONDecoder().decode(PairedBase.self, from: $0) }
     }
 
-    /// A client for the paired base, when there is one with a token.
+    /// Plain words when the address paired with isn't on this network, link-local or the tailnet (`VaultTrust.addressWarning`).
+    @Published private(set) var addressWarning: String?
+
+    /// A client for the paired base, when there is one with a token. It proves the base before it sends the token.
     func client() -> VaultClient? {
         guard let base, let token = secrets.token() else { return nil }
-        return VaultClient(base: base.url, token: token)
+        return VaultClient(base: base.url, token: token, pinnedBaseId: base.baseId)
     }
+
+    /// Plain words when `typed` isn't an address on this network, link-local or the tailnet; nil when it is.
+    nonisolated static func addressWarning(_ typed: String) -> String? { baseURL(typed).flatMap(VaultTrust.addressWarning) }
+
+    /// What FindGood on a Mac asks for when it pairs: everything it uses, the mirror's journal too (an app pairing with the
+    /// same code never gets `mirror`, `VaultTokens.granted`).
+    nonisolated static let wantedScopes: [VaultScope] = [.read, .preview, .original, .intake, .suggest, .mirror]
 
     /// Trades a code shown on the base for a token; keeps the address in settings and the token in the Keychain.
     func pair(address: String, code: String, deviceName: String?) async throws -> PairedBase {
@@ -97,12 +109,13 @@ final class VaultMemorySecrets: VaultSecretStore {
             throw FindGoodError.invalid("Type the home base's address first, like studio.local.")
         }
         // A wrong code comes back in the base's own plain words ("That code doesn't work. Make a new one on the base.").
-        let result = try await VaultClient.pair(base: url, code: code, deviceName: deviceName)
+        let result = try await VaultClient.pair(base: url, code: code, deviceName: deviceName, scopes: Self.wantedScopes)
         try secrets.setToken(result.token)
-        let paired = PairedBase(url: url, name: result.base.isEmpty ? (url.host ?? "Home base") : result.base, tokenId: result.tokenId)
+        let paired = PairedBase(url: url, name: result.base.isEmpty ? (url.host ?? "Home base") : result.base, tokenId: result.tokenId, baseId: result.baseId)
         defaults.set(try JSONEncoder().encode(paired), forKey: Self.baseKey)
         base = paired
         reachable = true
+        addressWarning = VaultTrust.addressWarning(url)
         return paired
     }
 
@@ -112,6 +125,7 @@ final class VaultMemorySecrets: VaultSecretStore {
         defaults.removeObject(forKey: Self.baseKey)
         base = nil
         reachable = nil
+        addressWarning = nil
     }
 
     /// Asks the base whether it's there (a short health call).

@@ -320,7 +320,10 @@ public struct VaultIntakeResult: Codable, Equatable, Sendable {
 public struct VaultPairRequest: Codable, Equatable, Sendable {
     public var code: String
     public var deviceName: String?
-    public init(code: String, deviceName: String? = nil) { self.code = code; self.deviceName = deviceName }
+    /// The scopes the device wants (`VaultTokens.granted`): nil takes what the code allows, but never `mirror`, which
+    /// only a device that asks for it by name gets.
+    public var scopes: [VaultScope]?
+    public init(code: String, deviceName: String? = nil, scopes: [VaultScope]? = nil) { self.code = code; self.deviceName = deviceName; self.scopes = scopes }
 }
 
 public struct VaultPairResult: Codable, Equatable, Sendable {
@@ -329,6 +332,8 @@ public struct VaultPairResult: Codable, Equatable, Sendable {
     public var name: String
     public var scopes: [VaultScope]
     public var base: String
+    /// The base's own id (`POST /v1/hello` says it again): the client keeps it and trusts no other base with its token.
+    public var baseId: String?
 }
 
 // MARK: - Handlers other parts provide
@@ -360,8 +365,13 @@ public struct VaultJournalBatch: Codable, Equatable, Sendable {
     public var entries: [JournalEntry]
     /// The mirror's own location (`VaultLocation.id`), so a rename on it changes only its path.
     public var locationId: String?
-    public init(deviceId: String, entries: [JournalEntry], locationId: String? = nil) {
-        self.deviceId = deviceId; self.entries = entries; self.locationId = locationId
+    /// The journal's own id (`jnl_…`, `MirrorJournal.identity`): the base takes a seq as a duplicate only of the same
+    /// journal's. Required by the base: a batch without one is refused (FindGood on that Mac is older than the base's).
+    public var journalId: String?
+    /// The journal was kept before journals had ids: on its first batch the base takes the device's old seqs as its own.
+    public var continuesDevice: Bool?
+    public init(deviceId: String, entries: [JournalEntry], locationId: String? = nil, journalId: String? = nil, continuesDevice: Bool? = nil) {
+        self.deviceId = deviceId; self.entries = entries; self.locationId = locationId; self.journalId = journalId; self.continuesDevice = continuesDevice
     }
 }
 

@@ -45,13 +45,14 @@ public final class ClearanceBook: @unchecked Sendable {
             .appendingPathComponent("receipts", isDirectory: true)
     }
 
-    /// Receipts are kept in `folder` (`<batchId>.json`) and read back at start.
+    /// Receipts are kept in `folder` (`<batchId>.json`) and read back at start: only signed ones (each was checked when
+    /// it was added).
     public init(folder: URL = ClearanceBook.defaultFolder) {
         self.folder = folder
         let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
         for name in names where name.hasSuffix(".json") && !name.hasPrefix(".") {
             if let data = try? Data(contentsOf: folder.appendingPathComponent(name)),
-               let receipt = try? IngestWire.decoder.decode(ArrivalReceipt.self, from: data) {
+               let receipt = try? IngestWire.decoder.decode(ArrivalReceipt.self, from: data), receipt.signature != nil {
                 byBatch[receipt.batchId] = receipt
             }
         }
@@ -61,8 +62,12 @@ public final class ClearanceBook: @unchecked Sendable {
 
     public func receipt(batchId: String) -> ArrivalReceipt? { lock.withLock { byBatch[batchId] } }
 
-    /// Keeps a receipt (a newer one for the same batch replaces the older).
-    public func add(_ receipt: ArrivalReceipt) throws {
+    /// Keeps a receipt (a newer one for the same batch replaces the older), only when the base signed it with `key` (the
+    /// uploading token's, `UploadEndpoint.receiptKey`): nothing but the base can say footage arrived.
+    public func add(_ receipt: ArrivalReceipt, key: Data) throws {
+        guard receipt.signatureChecks(key: key) else {
+            throw FindGoodError.invalid("That receipt isn't signed by the home base this Mac is paired with, so it doesn't count.")
+        }
         guard IngestReceiver.isSafeId(receipt.batchId) else { throw FindGoodError.invalid("That receipt has no proper batch id.") }
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try IngestWire.encoder.encode(receipt).write(to: folder.appendingPathComponent(receipt.batchId + ".json"), options: .atomic)

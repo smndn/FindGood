@@ -38,13 +38,14 @@ extension Library {
 
     /// Makes this folder the one whose saves count revisions: the home base does this for each library it serves when
     /// it starts. The counter starts above every revision the catalogue holds and `floor`, and never goes back. Writes
-    /// only `revision.json` (and only when it changed).
+    /// only `revision.json` (and only when it changed). A `revision.json` that is there but can't be read (cut off by a
+    /// power cut, say) is never written over: it throws, in plain words, so the base doesn't start counting from a guess.
     @discardableResult
     public func claimRevisions(floor: Int = 0) throws -> LibraryRevision {
         try FileManager.default.createDirectory(at: catalog, withIntermediateDirectories: true)
         let highest = loadRecords().compactMap(\.rev).max() ?? 0
         return try withCatalogLock {
-            let saved = readRevision()
+            let saved = try readRevisionChecked()
             let here = Self.realPath(root)
             var claim = LibraryRevision(rev: max(saved?.rev ?? 0, highest, floor), root: here, volumeUUID: VolumeLookup.system.uuidOfVolume(here),
                                         claimed: saved?.claimed ?? Date())
@@ -60,7 +61,7 @@ extension Library {
     public func takeRevision() throws -> Int {
         if revisionCounter() == nil { try claimRevisions() }
         return try withCatalogLock {
-            guard var counter = readRevision(), isClaimedHere(counter) else {
+            guard var counter = try readRevisionChecked(), isClaimedHere(counter) else {
                 throw FindGoodError.invalid("\(root.path) isn't where the home base counts this library's changes.")
             }
             counter.rev += 1
@@ -69,9 +70,10 @@ extension Library {
         }
     }
 
-    /// The counter, when this folder is where the base counts (nil on a mirror, a copy, or before a base claimed it).
+    /// The counter, when this folder is where the base counts (nil on a mirror, a copy, before a base claimed it, or when
+    /// `revision.json` can't be read: then every save here throws, see `write`).
     public func revisionCounter() -> LibraryRevision? {
-        guard let saved = readRevision(), isClaimedHere(saved) else { return nil }
+        guard let saved = (try? readRevisionChecked()) ?? nil, isClaimedHere(saved) else { return nil }
         return saved
     }
 
@@ -80,6 +82,19 @@ extension Library {
         if let counter = revisionCounter() { return counter.rev }
         return loadRecords().compactMap(\.rev).max() ?? 0
     }
+
+    /// The newest revision whose record is already written. On the base it is the counter read under the catalog's lock
+    /// (shared): a save takes its number and writes its record under that lock (exclusive), so one that has taken a number
+    /// but not yet written its record is waited for. A reader that asks this *before* reading the records, and never goes
+    /// past it, never skips a revision (the change feed). Elsewhere, as `latestRevision`.
+    public func committedRevision() -> Int {
+        guard revisionCounter() != nil,
+              let rev = try? withCatalogLock(shared: true, { revisionCounter()?.rev }) else { return latestRevision() }
+        return rev
+    }
+
+    /// Tests: runs inside a counting save, after the counter is written and before the record is.
+    nonisolated(unsafe) static var counterWritten: ((Library, Int) -> Void)?
 
     /// Records changed after revision `since`, oldest change first. `since` 0 (or less) gives every record: one from
     /// before the base started counting has no revision and counts as 0.
@@ -109,10 +124,24 @@ extension Library {
     @discardableResult
     public func update(_ id: String, sidecar: Bool = true, revision: RevisionRule = .next,
                        _ change: (inout ClipRecord) throws -> Void) throws -> ClipRecord? {
+        try update(id, orCreate: nil, sidecar: sidecar, revision: revision, change)
+    }
+
+    /// As `update`; when there is no record yet, `fresh` is written as it is (`change` isn't run). Nil only when there is
+    /// neither.
+    func update(_ id: String, orCreate fresh: ClipRecord?, sidecar: Bool = true, revision: RevisionRule = .next,
+                _ change: (inout ClipRecord) throws -> Void) throws -> ClipRecord? {
         try FileManager.default.createDirectory(at: catalog, withIntermediateDirectories: true)
         return try withCatalogLock {
-            guard var record = try self.record(id) else { return nil }
-            try change(&record)
+            var record: ClipRecord
+            if let current = try self.record(id) {
+                record = current
+                try change(&record)
+            } else if let fresh {
+                record = fresh
+            } else {
+                return nil
+            }
             let written = revision == .next && FileManager.default.fileExists(atPath: revisionURL.path)
                 ? try writeCounting(record) : try writeAsIs(record, to: recordURL(record.id))
             if sidecar { try writeSidecar(written) }
@@ -121,10 +150,11 @@ extension Library {
     }
 
     /// With the catalog lock held: on the base's own folder, a record whose catalogue entry changed gets the next
-    /// revision; anywhere else it is written as it is.
+    /// revision; anywhere else it is written as it is. A `revision.json` that is there but can't be read throws: a save
+    /// that went on without counting would never reach a mirror.
     private func writeCounting(_ record: ClipRecord) throws -> ClipRecord {
         let url = recordURL(record.id)
-        guard var counter = readRevision(), isClaimedHere(counter) else { return try writeAsIs(record, to: url) }
+        guard var counter = try readRevisionChecked(), isClaimedHere(counter) else { return try writeAsIs(record, to: url) }
         let old = try? Data(contentsOf: url)
         var candidate = record
         candidate.rev = old.flatMap { try? FileIO.decoder.decode(RevisionOnly.self, from: $0) }?.rev
@@ -132,6 +162,7 @@ extension Library {
         // The counter goes down first: a stop between the two skips a number, never gives one twice.
         counter.rev += 1
         try writeRevision(counter)
+        Self.counterWritten?(self, counter.rev)
         candidate.rev = counter.rev
         let data = try FileIO.encoder.encode(candidate)
         try FileIO.writeAtomically(data, to: url)
@@ -152,14 +183,28 @@ extension Library {
 
     private struct RevisionOnly: Decodable { var rev: Int? }
 
-    private func readRevision() -> LibraryRevision? {
+    /// The counter as saved: nil when there is none; throws when `revision.json` is there but can't be read.
+    func readRevisionChecked() throws -> LibraryRevision? {
+        var info = stat()
+        guard lstat(revisionURL.path, &info) == 0 else { return nil }
         guard let data = try? Data(contentsOf: revisionURL), let saved = try? FileIO.decoder.decode(LibraryRevision.self, from: data),
-              saved.schema == LibraryRevision.currentSchema else { return nil }
+              saved.schema == LibraryRevision.currentSchema else {
+            throw FindGoodError.invalid(Self.unreadableCounter(revisionURL))
+        }
         return saved
     }
 
+    /// Plain words for a counter that can't be read.
+    static func unreadableCounter(_ url: URL) -> String {
+        "FindGood can't read \(url.path), the counter that tells mirrors what changed (it may have been cut off when the power "
+            + "went). Nothing was saved, so no change is missed. Move that file aside and start the home base again: it counts on "
+            + "from the highest revision in the catalogue."
+    }
+
+    /// Written to a scratch file, flushed to the disk, then moved into place: a power cut leaves the old counter or the
+    /// new one, never half of one.
     private func writeRevision(_ revision: LibraryRevision) throws {
-        try FileIO.writeAtomically(try FileIO.encoder.encode(revision), to: revisionURL)
+        try FileIO.writeDurably(try FileIO.encoder.encode(revision), to: revisionURL)
     }
 
     /// The claim is this folder's: the same real path, or the same drive with the folder at the same place on it.
@@ -176,12 +221,16 @@ extension Library {
     }
 
     /// `body` while holding an exclusive `flock` on the catalog folder (no lock file is made): saves that count
-    /// revisions, in this process or another, one at a time.
-    func withCatalogLock<T>(_ body: () throws -> T) throws -> T {
+    /// revisions, in this process or another, one at a time. `shared`: readers that must not see a save half done (the
+    /// change feed's counter) hold it together, and wait for any save.
+    ///
+    /// Never call it again inside `body` (an `update`'s change, say): a second `flock` from this process on a new
+    /// descriptor waits for the first for ever.
+    func withCatalogLock<T>(shared: Bool = false, _ body: () throws -> T) throws -> T {
         let fd = Darwin.open(catalog.path, O_RDONLY | O_CLOEXEC)
         guard fd >= 0 else { throw FindGoodError.unreadable(catalog.path) }
         defer { Darwin.close(fd) }
-        while flock(fd, LOCK_EX) != 0 {
+        while flock(fd, shared ? LOCK_SH : LOCK_EX) != 0 {
             guard errno == EINTR else { throw FindGoodError.invalid("FindGood couldn't lock \(catalog.path).") }
         }
         defer { flock(fd, LOCK_UN) }

@@ -353,7 +353,8 @@ enum VaultWords {
         let set = Set(scopes)
         if set.contains("admin") { return "Everything, settings too" }
         let ordered: [(String, String)] = [("read", "searches"), ("preview", "watches previews"), ("original", "takes originals"),
-                                           ("intake", "sends footage in"), ("suggest", "suggests tags and picks")]
+                                           ("intake", "sends footage in"), ("suggest", "suggests tags and picks"),
+                                           ("mirror", "syncs its mirror drive")]
         let parts = ordered.filter { set.contains($0.0) }.map(\.1)
         guard let first = parts.first else { return "Nothing yet" }
         let joined = parts.count == 1 ? first : parts.dropLast().joined(separator: ", ") + " and " + parts.last!

@@ -545,10 +545,14 @@ public actor UploadQueue {
         }
     }
 
+    /// Keeps a receipt only when the base signed it with this endpoint's key (`ClearanceBook.add`): anything else (a
+    /// device that merely answered at the base's address, echoing the hashes back) is ignored, and the receipt is asked
+    /// for again.
     private func keep(_ receipt: ArrivalReceipt) {
-        guard let b = batches.firstIndex(where: { $0.id == receipt.batchId }) else { return }
+        guard let b = batches.firstIndex(where: { $0.id == receipt.batchId }), let key = endpoint.receiptKey,
+              receipt.signatureChecks(key: key) else { return }
         batches[b].receipt = receipt
-        try? clearance?.add(receipt)
+        try? clearance?.add(receipt, key: key)
     }
 
     private func fail(_ jobId: String, _ why: String) {

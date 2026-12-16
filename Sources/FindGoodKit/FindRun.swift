@@ -1357,8 +1357,11 @@ public struct FindRun: Sendable {
                                            modified: values.contentModificationDate ?? Date())
             let id = try Fingerprint.id(of: fetched.file, byteSize: source.byteSize)
             var record: ClipRecord
+            // The record as read (or as the free pass saved it): the save below lays only this step's changes over it.
+            var read: ClipRecord?
             if fetched.media == .still {
-                record = try library.record(id) ?? ClipRecord(id: id, source: source)
+                read = try library.record(id)
+                record = read ?? ClipRecord(id: id, source: source)
                 record.source = source
                 record.media = try FoundCheck.stillSheet(fetched.file, to: library.sheetURL(id))
                 record.sheet = FoundCheck.stillLayout()
@@ -1368,6 +1371,7 @@ public struct FindRun: Sendable {
                 options.sheetPlan = .paged
                 options.transcribe = run.options.transcribe || (run.options.transcribeVoices && Quotes.wantsVoice(candidate, sheet: project.sheet))
                 (record, _) = try await Pipeline(library: library, options: options).process(SourceFile(url: fetched.file, source: source), brief: brief, ai: nil, locale: locale, knownId: id)
+                read = record
                 // The folder is the project, not a camera; found footage has no camera of ours.
                 record.facts?.camera = ""
                 // Split into its shots at once (docs/SHOT_LANGUAGE.md), so its options start and end on real cuts,
@@ -1404,8 +1408,7 @@ public struct FindRun: Sendable {
             record.origin = origin
             record.library = ClipRecord.LibraryCopy(relativePath: relative, copiedAt: Date())
             record.problem = nil
-            try library.save(record)
-            return record
+            return try library.save(record, changedFrom: read)
         }
 
         func check(_ candidate: Candidate) async throws {
@@ -1420,6 +1423,7 @@ public struct FindRun: Sendable {
                 await book.put(candidate)
                 return
             }
+            let checkedFrom = record
             let project = await book.project
             guard let sheet = project.sheet else { return }
             // The last door (`FoundCheck`): a vertical video is never looked at for a landscape video.
@@ -1454,7 +1458,8 @@ public struct FindRun: Sendable {
                 if let kind = reply.videoKind, record.origin != nil, kind != .photo { record.origin?.videoKind = kind }
                 candidate.videoKind = reply.videoKind ?? candidate.videoKind
                 record.problem = nil
-                try library.save(record)
+                // The check took a while: only its verdict is laid over the record as it is now.
+                record = try library.save(record, changedFrom: checkedFrom)
                 if reply.hasStockWatermark {
                     // Thrown out, whatever the AI's tier: no beats, never offered, and its uploader blocked.
                     var who = candidate.identity

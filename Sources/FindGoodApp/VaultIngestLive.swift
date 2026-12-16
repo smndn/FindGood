@@ -49,8 +49,8 @@ import FindGoodKit
                 return Destination(endpoint: LocalUploadEndpoint(receiver: receiver), name: "this Mac", route: "on this Mac", client: nil)
             }
             guard let base = link.base, let token = link.secrets.token() else { return nil }
-            return Destination(endpoint: HTTPUploadEndpoint(base: base.url, token: token), name: base.name,
-                               route: VaultLink.route(base.url), client: VaultClient(base: base.url, token: token))
+            return Destination(endpoint: HTTPUploadEndpoint(base: base.url, token: token, pinnedBaseId: base.baseId), name: base.name,
+                               route: VaultLink.route(base.url), client: VaultClient(base: base.url, token: token, pinnedBaseId: base.baseId))
         }, stateURL: stateURL, clearance: clearance, deviceId: deviceId, watchConnection: watchConnection)
     }
 
