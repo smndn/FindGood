@@ -14,8 +14,9 @@ trip uploads into `--master`, mirrors' journals, the `--drive` backup. `--settin
 
 - Without `--library`, it serves the B-roll and Overlay libraries chosen in FindGood.
 - `--listen local` (the default) answers only on 127.0.0.1. `lan` listens on every interface but lets in only this Mac,
-  the local network (10/8, 172.16/12, 192.168/16, link-local) and Tailscale (100.64/10, `fd7a:…`). `all` lets anyone
-  who can reach it try (every call still needs a token).
+  the local network (10/8, 172.16/12, 192.168/16, link-local 169.254/16 and fe80::/10, unique-local fc00::/7) and
+  Tailscale (100.64/10, `fd7a:115c:a1e0::/48`), judged by the address's bytes; everything else is turned away. `all` lets
+  anyone who can reach it try (every call still needs a token).
 - Its own state (jobs and their files, upload scratch, the Drive backup's ledger in `backup/<location id>/`, the
   to-index list of arrived videos, `identity.json` with the base's location id, `settings.json`) lives in
   `~/Library/Application Support/FindGood/HomeBase/` (`--state` to move it). In a library it writes only what's below
@@ -37,7 +38,8 @@ Every call except `GET /v1/health` (short answer) and `POST /v1/pair` needs `Aut
 | `admin` | Everything |
 
 Tokens live in `~/Library/Application Support/FindGood/vault-tokens.json`, which keeps only each token's SHA-256: the
-token itself is shown once, when it's made.
+token itself is shown once, when it's made. The file is yours alone (0600) from the moment it's written, and every
+change holds a lock (`vault-tokens.json.lock`), so `findgood tokens` beside a running base never loses a change.
 
 ```
 findgood tokens add --name "CutGood on the Air" --scopes read,preview,original
@@ -92,7 +94,8 @@ filter's values with counts). `libraries` takes ids, names or kinds; all footage
 
 → `{hits: [{clipId, libraryId, shotId, startSec, endSec, score, why, description, path, thumbUrl, sheetUrl, previewUrl}], total, nextCursor, facets}`.
 `shotId` is the shot index's (`s7`, `s7w2`) when the clip has one, else the classifier's shot by number (`c3`).
-`score` only orders hits within one answer.
+`score` only orders hits within one answer. `cursor` is the last answer's `nextCursor` (a whole number, 0 or more):
+anything else is a `400`; one past the end gives no hits.
 
 ```
 curl -s $B/v1/search -H "Authorization: Bearer $T" -d '{"text":"wing sunrise","limit":5}'
@@ -131,6 +134,9 @@ The file, sent from disk a megabyte at a time, with `Range` (`206` and `Content-
 `bytes=-1000`; `416` outside the file; several ranges at once get the whole file). Read from the library copy, else the
 source; only a regular media file whose real path (every symlink followed) is inside its folder. A path that leads
 outside is refused with 403. The preview is the original for now (a browse-copy maker plugs in as `PreviewMaking`).
+`/original` names the file in `Content-Disposition`: `filename` in plain ASCII and `filename*=UTF-8''…` exactly (no
+character of a file's name can reach the headers raw). A contact sheet (`/sheet/{page}.jpg`) is sent only from the
+library's own `.findgood/sheets` (a sheet linked elsewhere is a 403).
 
 ```
 curl -s $B/v1/clips/fg1-…/original -H "Authorization: Bearer $T" -H "Range: bytes=0-1048575" -o first-mb.mov
@@ -184,8 +190,10 @@ page). Ask again with `since` set to the answer's `rev`; when `more`, add `after
 
 ### `POST /v1/intake` (`intake`)
 
-Files found footage into the Overlay library under `Found/intake/`, never over anything (a taken name gets " 2"), read
-back and checked by SHA-256, with a minimal record (source, library copy, origin) that FindGood's own pipeline reads
+Files found footage into the Overlay library under `Found/intake/`, never over anything (a taken name gets " 2"): copied
+to a hidden `.partial` there, flushed to the disk, read back and checked by SHA-256, and only then given its name (an
+atomic rename that never replaces a file). `Found` and `Found/intake` must be real folders, not links (403). It makes a
+minimal record (source, library copy, origin, `sha256`, a verified copy here) that FindGood's own pipeline reads
 later. The same bytes (same `fg1` id and SHA-256) give back the clip already there with `existed: true`, and nothing is
 written. Videos and pictures only. Two ways to send it:
 
