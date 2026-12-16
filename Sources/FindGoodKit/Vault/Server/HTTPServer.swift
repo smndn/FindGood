@@ -415,7 +415,7 @@ final class HTTPConnection: @unchecked Sendable {
     private func send(_ response: HTTPResponse, method: String, keepAlive: Bool, spooled: URL?, drain: Int64 = 0) {
         var head = "HTTP/1.1 \(response.status) \(HTTPResponse.reason(response.status))\r\n"
         for (name, value) in response.headers where !["content-length", "connection"].contains(name.lowercased()) {
-            head += "\(name): \(value)\r\n"
+            head += "\(Self.headerSafe(name)): \(Self.headerSafe(value))\r\n"
         }
         head += "Content-Length: \(response.bodyLength)\r\n"
         head += "Connection: \(keepAlive ? "keep-alive" : "close")\r\n\r\n"
@@ -436,6 +436,13 @@ final class HTTPConnection: @unchecked Sendable {
                 }
             }
         })
+    }
+
+    /// A header name or value as it may go on the wire: control characters (CR and LF above all, which would end the
+    /// header and start another) are dropped. Tabs stay.
+    static func headerSafe(_ text: String) -> String {
+        guard text.unicodeScalars.contains(where: { ($0.value < 0x20 && $0 != "\t") || $0.value == 0x7f }) else { return text }
+        return String(String.UnicodeScalarView(text.unicodeScalars.filter { !(($0.value < 0x20 && $0 != "\t") || $0.value == 0x7f) }))
     }
 
     /// The file a megabyte at a time, the next read only once the last was handed to the network.

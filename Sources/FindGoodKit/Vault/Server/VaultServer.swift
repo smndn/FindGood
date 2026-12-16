@@ -140,7 +140,7 @@ public final class VaultServer: @unchecked Sendable {
         add("GET", "/v1/clips/{id}/original", .original) { request in
             let file = try service.original(clipId(request))
             return .file(file, type: VaultService.contentType(file), range: request.header("range"),
-                         extraHeaders: [("Content-Disposition", "inline; filename=\"\(file.lastPathComponent.replacingOccurrences(of: "\"", with: ""))\"")])
+                         extraHeaders: [("Content-Disposition", Self.contentDisposition(file.lastPathComponent))])
         }
         add("GET", "/v1/clips/{id}/preview", .preview) { request in
             let file = try await service.preview(clipId(request))
@@ -252,6 +252,19 @@ public final class VaultServer: @unchecked Sendable {
         }
         let provenance = try decodeProvenance(Data(header.utf8))
         return .json(try service.intake(file: body, sha256: request.bodySHA256, provenance: provenance, from: from), status: 201)
+    }
+
+    /// `Content-Disposition` for a file sent inline (RFC 6266): `filename` is the name in plain printable ASCII (anything
+    /// else, `"` and `\` become `_`), and `filename*` (RFC 5987) the exact name, UTF-8 and percent-encoded. Nothing in a
+    /// file's name (APFS allows CR and LF) can end the header or start another.
+    static func contentDisposition(_ name: String) -> String {
+        let plain = String(String.UnicodeScalarView(name.unicodeScalars.map { scalar -> Unicode.Scalar in
+            (0x20..<0x7f).contains(scalar.value) && scalar != "\"" && scalar != "\\" ? scalar : "_"
+        }))
+        // RFC 5987 attr-char: letters, digits and !#$&+-.^_`|~; every other byte is %XX.
+        let attr = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$&+-.^_`|~")
+        let exact = name.addingPercentEncoding(withAllowedCharacters: attr) ?? plain.addingPercentEncoding(withAllowedCharacters: attr) ?? "file"
+        return "inline; filename=\"\(plain)\"; filename*=UTF-8''\(exact)"
     }
 
     static func decodeProvenance(_ data: Data) throws -> VaultIntakeProvenance {

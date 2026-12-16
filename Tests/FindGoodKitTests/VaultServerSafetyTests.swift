@@ -224,6 +224,20 @@ final class VaultServerSafetyTests: XCTestCase {
 
     // MARK: M3: a file's name can't add a header
 
+    func testAFileNameCantAddHeaders() async throws {
+        let id = try clip("MAY-26/evil\r\nX-Evil: 1\r\n\r\n<html>.mov")
+        let (status, _, response) = try await call("GET", "/v1/clips/\(id)/original", token: admin)
+        XCTAssertEqual(status, 200)
+        XCTAssertNil(response.value(forHTTPHeaderField: "X-Evil"))
+        let disposition = try XCTUnwrap(response.value(forHTTPHeaderField: "Content-Disposition"))
+        XCTAssertFalse(disposition.contains("\r") || disposition.contains("\n"), disposition)
+        XCTAssertTrue(disposition.contains("filename*=UTF-8''evil%0D%0AX-Evil%3A%201%0D%0A%0D%0A%3Chtml%3E.mov"), disposition)
+
+        XCTAssertEqual(VaultServer.contentDisposition("Qantas – “747”.mov"),
+                       "inline; filename=\"Qantas _ _747_.mov\"; filename*=UTF-8''Qantas%20%E2%80%93%20%E2%80%9C747%E2%80%9D.mov")
+        XCTAssertEqual(VaultServer.contentDisposition("a\"b\\c;d%e.mov"), "inline; filename=\"a_b_c;d%e.mov\"; filename*=UTF-8''a%22b%5Cc%3Bd%25e.mov")
+    }
+
     // MARK: M8: sheets only from the sheets folder
 
     // MARK: H7: intake stages, checks and files without overwriting
