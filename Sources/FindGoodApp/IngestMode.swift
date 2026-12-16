@@ -10,7 +10,8 @@ struct IngestMode: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 18) {
-                CapsuleSwitch(options: [.init(title: "Trips", value: ReviewModel.IngestPage.trips, help: "What's on the RAID and how far each trip has got"),
+                CapsuleSwitch(options: [.init(title: "Send home", value: ReviewModel.IngestPage.send, help: "Drop a trip folder: it goes to the home base and comes back safe to clear"),
+                                        .init(title: "Trips", value: .trips, help: "What's on the RAID and how far each trip has got"),
                                         .init(title: "Review", value: .review, help: "Keep or reject clips before they're copied")],
                               selection: $model.ingestPage)
                 Spacer()
@@ -25,6 +26,7 @@ struct IngestMode: View {
             .padding(.horizontal, 20).padding(.vertical, 12)
             Rule()
             switch model.ingestPage {
+            case .send: VaultIngestPage()
             case .trips: TripsPage()
             case .review: ReviewPage()
             }
