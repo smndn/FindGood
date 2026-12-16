@@ -293,9 +293,10 @@ final class VaultBaseSafetyTests: XCTestCase {
             return VaultJournalBatch(deviceId: "dev_m", entries: [entry(seq, clip.id, lib: libraryId, ms: clock, .setRating(rating))],
                                      journalId: journal, continuesDevice: continues)
         }
-        // The old journal, now with an id, sends seq 2 again (its answer was lost) and then 3.
+        // The old journal, now with an id, sends seq 2 again (its answer was lost) and then 3. The old per-device
+        // numbers may have been another drive's, so 2 is applied again (harmless: the merges are stamped).
         let resent = try await journals.apply(rate(2, 2, journal: legacy, continues: true), from: me)
-        XCTAssertEqual(resent.applied ?? [], [])
+        XCTAssertEqual(resent.applied ?? [], [2])
         XCTAssertEqual(resent.appliedThrough, 2)
         let next = try await journals.apply(rate(3, 3, journal: legacy, continues: true), from: me)
         XCTAssertEqual(next.applied, [3])

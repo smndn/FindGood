@@ -375,13 +375,20 @@ public final class JournalApplier: @unchecked Sendable {
             var pendingDeletesList = try loadPendingDeletesLocked()
             var stateDirty = false
             var progress: JournalProgress
+            /// The device's seqs from before journals had ids. They may have been another of the device's journals'
+            /// (two mirror drives each counted from 1), so this journal doesn't take them as its own (its later entries
+            /// under those numbers would be skipped for ever). It starts its own count, and an entry it sends again
+            /// under one of those numbers is applied again (the merges are stamped, so that is harmless), all but a
+            /// delete request (one lost is safe; one brought back after it was resolved is not).
+            var inherited: Set<Int> = []
             if let journal {
                 let key = ApplierState.key(device: deviceId, journal: journal)
                 if let known = state.journals[key] {
                     progress = known
                 } else if continuesDevice, let old = state.appliedSeqs[deviceId] {
                     // The journal the device kept before journals had ids: it carries on from the seqs it had then, once.
-                    progress = JournalProgress(deviceId: deviceId, appliedSeqs: old, acknowledgedSeq: state.acknowledgedSeq[deviceId] ?? 0)
+                    inherited = Set(old)
+                    progress = JournalProgress(deviceId: deviceId)
                     state.appliedSeqs[deviceId] = nil
                     state.acknowledgedSeq[deviceId] = nil
                     stateDirty = true
@@ -401,6 +408,13 @@ public final class JournalApplier: @unchecked Sendable {
             let ordered = entries.sorted { ($0.seq, $0.stamp) < ($1.seq, $1.stamp) }
 
             for entry in ordered {
+                if inherited.contains(entry.seq), !seenSet.contains(entry.seq), case .requestDelete = entry.op {
+                    result.skippedDuplicates.append(entry.seq)
+                    seenSet.insert(entry.seq)
+                    ackSeq = max(ackSeq, entry.seq)
+                    stateDirty = true
+                    continue
+                }
                 if seenSet.contains(entry.seq) {
                     result.skippedDuplicates.append(entry.seq)
                     ackSeq = max(ackSeq, entry.seq)

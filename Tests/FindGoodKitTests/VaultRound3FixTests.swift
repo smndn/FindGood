@@ -433,6 +433,42 @@ final class VaultRound3FixTests: XCTestCase {
         XCTAssertEqual(kept.capture360?.bundle.members.map(\.sha256), [String(repeating: "1", count: 64), String(repeating: "2", count: 64), nil])
     }
 
+    // MARK: F12. Seqs from before journal ids are never reason to skip a journal's own later entries
+
+    func testF12_AJournalThatCarriesOnDoesntSkipItsLaterEntriesUnderTheOldNumbers() throws {
+        let library = Library(root: root.appendingPathComponent("Base", isDirectory: true))
+        let libraryId = try XCTUnwrap(try library.label(.broll, name: "Base").id)
+        let rel = "MAY-26/IMG_0007.MOV"
+        let file = library.root.appendingPathComponent(rel)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("seven".utf8).write(to: file)
+        let record = ClipRecord(id: try Fingerprint.id(of: file, byteSize: 5), source: .init(root: library.root.path, relativePath: rel, byteSize: 5, modified: Date()))
+        try library.save(record, sidecar: false)
+        // Before ids: the Mac's two drives counted 1… alike, and the base saw 1–4 between them.
+        try FileManager.default.createDirectory(at: library.workspace.appendingPathComponent("mirror"), withIntermediateDirectories: true)
+        try Data(#"{"schema":"findgood.applier-state.v1","appliedSeqs":{"dev_m":[1,2,3,4]},"acknowledgedSeq":{"dev_m":4},"clips":{}}"#.utf8)
+            .write(to: library.workspace.appendingPathComponent("mirror/applier-state.json"))
+        let applier = JournalApplier(library: library)
+        let journal = VaultID.make("jnl")
+        var ms: Int64 = 10_000
+        func entry(_ seq: Int, _ op: JournalEntry.Op) -> JournalEntry {
+            ms += 1_000
+            return JournalEntry(seq: seq, stamp: VaultStamp(ms: ms, counter: 0, device: "dev_m"), libraryId: libraryId, clipId: record.id, baseRev: nil, op: op)
+        }
+        // This drive had sent only 1 and 2; its first batch since resends 2 and a delete request under 1.
+        let first = try applier.apply(entries: [entry(1, .requestDelete(reason: "dup")), entry(2, .setRating(2))], from: "dev_m", journal: journal, continuesDevice: true)
+        XCTAssertEqual(first.applied, [2], "applied again: the old numbers may have been the other drive's")
+        XCTAssertEqual(first.skippedDuplicates, [1])
+        XCTAssertTrue(try applier.loadPendingDeletes().isEmpty, "a delete request under an old number came back")
+        // Its later entries 3 and 4 (numbers the other drive used before): taken.
+        let later = try applier.apply(entries: [entry(3, .setRating(3)), entry(4, .setRating(4))], from: "dev_m", journal: journal, continuesDevice: true)
+        XCTAssertEqual(later.applied, [3, 4], "the journal's own later entries were skipped for ever")
+        XCTAssertEqual(try library.record(record.id)?.rating, 4)
+        // Sent again, they are duplicates now.
+        let again = try applier.apply(entries: [entry(4, .setRating(1))], from: "dev_m", journal: journal, continuesDevice: true)
+        XCTAssertEqual(again.skippedDuplicates, [4])
+    }
+
     // MARK: F13. The status probe never makes a run say "already running"
 
     func testF13_ARunWaitsOutAStatusProbe() throws {
