@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Settings for backing up master folders to a plain Google Drive mirror via rclone.
 public struct BackupConfig: Codable, Equatable, Sendable {
@@ -627,14 +628,23 @@ public final class DriveBackup: @unchecked Sendable {
             let totalBatchBytes = max(Int64(1), batchBytes)
             for item in batch {
                 let verifyNow = clock()
-                let localURL = config.masterRoot.appendingPathComponent(item.relativePath)
+                let localURL: URL
+                let currentBytes: Int64
                 let localSha: String
                 do {
+                    localURL = try VaultPath.file(item.relativePath, under: config.masterRoot)
+                    let current = try Self.statRegularFile(at: localURL)
+                    currentBytes = current.bytes
+                    let metadataChanged = current.bytes != item.bytes
+                        || abs(current.modified.timeIntervalSince1970 - item.modified.timeIntervalSince1970) >= 0.001
+                    if metadataChanged {
+                        ledger.localHashes.removeValue(forKey: item.relativePath)
+                    }
                     localSha = try ledger.cachedOrComputeHash(
                         relativePath: item.relativePath,
                         fileURL: localURL,
-                        byteSize: item.bytes,
-                        modified: item.modified
+                        byteSize: current.bytes,
+                        modified: current.modified
                     )
                 } catch {
                     let msg = "Couldn't read local file to verify checksum: \(item.relativePath)"
@@ -678,7 +688,7 @@ public final class DriveBackup: @unchecked Sendable {
                     ledger.lastProblem = msg
                     ledger.entries[item.relativePath] = BackupLedgerEntry(
                         relativePath: item.relativePath,
-                        bytes: item.bytes,
+                        bytes: currentBytes,
                         localSha256: localSha,
                         state: .failed,
                         problem: msg,
@@ -694,7 +704,7 @@ public final class DriveBackup: @unchecked Sendable {
                     ledger.lastProblem = msg
                     ledger.entries[item.relativePath] = BackupLedgerEntry(
                         relativePath: item.relativePath,
-                        bytes: item.bytes,
+                        bytes: currentBytes,
                         localSha256: localSha,
                         state: .failed,
                         problem: msg,
@@ -710,7 +720,7 @@ public final class DriveBackup: @unchecked Sendable {
                     ledger.lastProblem = msg
                     ledger.entries[item.relativePath] = BackupLedgerEntry(
                         relativePath: item.relativePath,
-                        bytes: item.bytes,
+                        bytes: currentBytes,
                         localSha256: localSha,
                         remoteSha256: nil,
                         remoteId: remoteItem.id,
@@ -725,6 +735,7 @@ public final class DriveBackup: @unchecked Sendable {
                 if remoteSha.lowercased() != localSha.lowercased() {
                     let msg = "File on Google Drive doesn't match the master copy (different checksum): \(item.relativePath)"
                     var mismatchItem = item
+                    mismatchItem.bytes = currentBytes
                     mismatchItem.reason = .hashMismatch
                     mismatchItem.remoteSha256 = remoteSha
                     mismatchItem.remoteBytes = remoteItem.size
@@ -736,7 +747,7 @@ public final class DriveBackup: @unchecked Sendable {
                     ledger.lastProblem = msg
                     ledger.entries[item.relativePath] = BackupLedgerEntry(
                         relativePath: item.relativePath,
-                        bytes: item.bytes,
+                        bytes: currentBytes,
                         localSha256: localSha,
                         remoteSha256: remoteSha,
                         remoteId: remoteItem.id,
@@ -760,7 +771,7 @@ public final class DriveBackup: @unchecked Sendable {
                         path: nil,
                         role: .original,
                         sha256: localSha,
-                        bytes: item.bytes,
+                        bytes: currentBytes,
                         verified: verifyNow,
                         remoteId: remoteItem.id
                     )
@@ -772,7 +783,7 @@ public final class DriveBackup: @unchecked Sendable {
 
                 ledger.entries[item.relativePath] = BackupLedgerEntry(
                     relativePath: item.relativePath,
-                    bytes: item.bytes,
+                    bytes: currentBytes,
                     localSha256: localSha,
                     remoteSha256: remoteSha,
                     remoteId: remoteItem.id,
@@ -785,16 +796,16 @@ public final class DriveBackup: @unchecked Sendable {
                 )
 
                 // Record transfer for rolling 24h budget and measured speed.
-                let share = Double(item.bytes) / Double(totalBatchBytes)
+                let share = Double(currentBytes) / Double(totalBatchBytes)
                 let itemDuration: Double
-                if let rcloneSpeed = copyResult.lastProgress?.bytesPerSecond, rcloneSpeed > 0, item.bytes > 0 {
-                    itemDuration = Double(item.bytes) / rcloneSpeed
+                if let rcloneSpeed = copyResult.lastProgress?.bytesPerSecond, rcloneSpeed > 0, currentBytes > 0 {
+                    itemDuration = Double(currentBytes) / rcloneSpeed
                 } else {
                     itemDuration = max(0.001, batchDuration * share)
                 }
-                ledger.recordTransfer(bytes: item.bytes, durationSeconds: itemDuration, at: verifyNow)
+                ledger.recordTransfer(bytes: currentBytes, durationSeconds: itemDuration, at: verifyNow)
                 verifiedFiles.append(item.relativePath)
-                onEvent?(.verified(relativePath: item.relativePath, bytes: item.bytes, clipId: clip?.id))
+                onEvent?(.verified(relativePath: item.relativePath, bytes: currentBytes, clipId: clip?.id))
             }
 
             if mismatches.isEmpty && failedFiles.isEmpty && skippedOverwrites.isEmpty {
@@ -848,6 +859,9 @@ public final class DriveBackup: @unchecked Sendable {
             "--use-json-log",
             "--stats", "5s"
         ]
+        if !config.allowOverwrite {
+            args.append("--ignore-existing")
+        }
         if let bwlimit = config.bandwidthLimit?.trimmingCharacters(in: .whitespacesAndNewlines), !bwlimit.isEmpty {
             args.append(contentsOf: ["--bwlimit", bwlimit])
         }
@@ -940,6 +954,20 @@ public final class DriveBackup: @unchecked Sendable {
         lock.lock()
         liveBytesPerSecond = nil
         lock.unlock()
+    }
+
+    private static func statRegularFile(at url: URL) throws -> (bytes: Int64, modified: Date) {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else {
+            throw FindGoodError.unreadable(url.path)
+        }
+        guard (info.st_mode & S_IFMT) == S_IFREG else {
+            throw FindGoodError.invalid("File at \(url.path) is not a regular file.")
+        }
+        let modified = Date(
+            timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1_000_000_000.0
+        )
+        return (Int64(info.st_size), modified)
     }
 
     private func isPaused(ledger: BackupLedger) -> Bool {

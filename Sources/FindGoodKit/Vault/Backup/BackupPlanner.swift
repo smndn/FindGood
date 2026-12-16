@@ -246,8 +246,19 @@ public struct BackupPlanner: Sendable {
                         requiresOverwriteApproval: true
                     ))
                 }
-            } else if let existing = ledger.entries[file.relativePath], existing.isVerified, existing.bytes == file.bytes {
-                // Previously verified by SHA-256 in the ledger.
+            } else if let existing = ledger.entries[file.relativePath],
+                      existing.isVerified,
+                      existing.bytes == file.bytes,
+                      let remoteId = remoteItem.id, !remoteId.isEmpty,
+                      existing.remoteId == remoteId,
+                      let verifiedSha = existing.localSha256,
+                      (try? ledger.cachedOrComputeHash(
+                          relativePath: file.relativePath,
+                          fileURL: file.url,
+                          byteSize: file.bytes,
+                          modified: file.modified
+                      ))?.lowercased() == verifiedSha.lowercased() {
+                // Previously verified by SHA-256 for this exact remote object and matching current local file.
                 backedUpFiles += 1
                 backedUpBytes += file.bytes
             } else {
