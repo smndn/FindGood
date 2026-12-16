@@ -138,13 +138,13 @@ public actor HomeBase {
         configuration.routeSpeeds = routeSpeeds
         configuration.baseLocationId = baseLocationId
 
-        // Mirrors' journals: one applier per library.
+        // Mirrors' journals: one applier per library; each paired device keeps to its own mirror drive (its token's).
         var appliers: [String: JournalApplier] = [:]
         for library in libraries {
             guard let id = library.info()?.id else { continue }
             appliers[id] = JournalApplier(library: library)
         }
-        configuration.journal = VaultJournals(appliers: appliers)
+        configuration.journal = VaultJournals(appliers: appliers, tokens: tokens)
 
         // Trip uploads, filed into the master for the B-roll library.
         var ingestLibrary: Library?

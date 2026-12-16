@@ -1111,16 +1111,23 @@ extension JournalApplier: JournalApplying {
 
 /// The base's journal endpoint for every library it serves: a batch's entries go to the applier for their library
 /// (`JournalEntry.libraryId`). Entries for a library this base doesn't have are refused, never applied elsewhere.
+///
+/// With `tokens` (the home base's), each paired device keeps to its own mirror drive: the first batch a token sends
+/// naming a drive binds the token to it (`VaultTokens.claimLocation`), and from then on its batches rename, evict and
+/// add only there, whatever drive or device id they name; a drive another token holds is never taken. An admin moves a
+/// token to another drive with `VaultTokens.rebind`.
 public final class VaultJournals: JournalApplying, @unchecked Sendable {
     public let appliers: [String: JournalApplier]
+    public let tokens: VaultTokens?
 
     /// One applier per library, by `LibraryInfo.id`.
-    public init(appliers: [String: JournalApplier]) { self.appliers = appliers }
+    public init(appliers: [String: JournalApplier], tokens: VaultTokens? = nil) { self.appliers = appliers; self.tokens = tokens }
 
     public func apply(_ batch: VaultJournalBatch, from token: VaultTokens.Token) async throws -> VaultJournalResult {
         guard batch.entries.allSatisfy({ IngestReceiver.isSafeId($0.libraryId) }), IngestReceiver.isSafeId(batch.deviceId) else {
             throw VaultError.badRequest("A journal batch needs a device id and library ids (letters, digits, _ and -).")
         }
+        let (drive, notYours) = try ownDrive(claimed: batch.locationId, token: token)
         var appliedThrough = 0, rev = 0
         var needsALook: [Int] = [], applied: [Int] = [], refused: [RefusedEntry] = []
         for (libraryId, entries) in Dictionary(grouping: batch.entries, by: \.libraryId).sorted(by: { $0.key < $1.key }) {
@@ -1129,13 +1136,43 @@ public final class VaultJournals: JournalApplying, @unchecked Sendable {
                 appliedThrough = max(appliedThrough, entries.map(\.seq).max() ?? 0)
                 continue
             }
-            let result = try applier.apply(entries: entries, from: batch.deviceId, mirrorLocationId: batch.locationId)
+            let result = try applier.apply(entries: entries, from: batch.deviceId, mirrorLocationId: drive)
             appliedThrough = max(appliedThrough, result.acknowledgedSeq)
             rev = max(rev, result.newRev)
             needsALook += result.needsALook.map(\.entrySeq)
             applied += result.applied
-            refused += result.refused
+            // A drive change refused because the drive isn't this device's: say so, not "can't tell which drive".
+            let touchesADrive = Set(entries.filter { Self.touchesADrive($0.op) }.map(\.seq))
+            refused += result.refused.map { entry in
+                guard let notYours, touchesADrive.contains(entry.seq) else { return entry }
+                return RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: notYours)
+            }
         }
         return VaultJournalResult(appliedThrough: appliedThrough, needsALook: needsALook.sorted(), rev: rev, applied: applied.sorted(), refused: refused)
+    }
+
+    /// The drive a batch speaks for, and why not when it names one that isn't the token's. Without `tokens`, the one it
+    /// names. A master, backup or base location is never bound (the applier refuses it anyway).
+    private func ownDrive(claimed: String?, token: VaultTokens.Token) throws -> (String?, String?) {
+        guard let tokens else { return (claimed, nil) }
+        let wanted = claimed?.trimmingCharacters(in: .whitespacesAndNewlines).vaultNonEmpty
+        guard let wanted else {
+            // Named none: the token's own drive, when it has one.
+            return (tokens.list().first { $0.id == token.id }?.locationId, nil)
+        }
+        guard IngestReceiver.isSafeId(wanted) else { return (nil, "\(wanted) isn't a drive id.") }
+        if appliers.values.contains(where: { $0.protectedLocationIds.contains(wanted) }) { return (wanted, nil) }
+        switch try tokens.claimLocation(wanted, for: token.id) {
+        case .bound(let drive): return (drive, nil)
+        case .refused(let why): return (nil, why)
+        }
+    }
+
+    /// Entries that change what a mirror drive holds: only ever on the device's own drive.
+    static func touchesADrive(_ op: JournalEntry.Op) -> Bool {
+        switch op {
+        case .renameLocal, .evictLocal, .addClip: true
+        default: false
+        }
     }
 }

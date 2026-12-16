@@ -23,6 +23,9 @@ enum VaultCommands {
       findgood tokens add --name "CutGood on the Air" --scopes read,preview,original
       findgood tokens list
       findgood tokens revoke <id or name>
+      findgood tokens rebind <id or name> [--location <loc_…>]
+          A paired device keeps to the mirror drive it first synced with; this ties it to another (or, without
+          --location, lets it take the next one it syncs with).
           Scopes: read, preview, original, intake, suggest, admin. The token is shown once; only its hash is kept.
       findgood pair-code [--scopes read,preview] [--name "iPad"]
           A 6-digit code, good for 10 minutes and one use, that a device trades for a token (POST /v1/pair).
@@ -128,13 +131,20 @@ enum VaultCommands {
                     let formatter = ISO8601DateFormatter()
                     for token in list {
                         print("\(token.id)  \(token.name)  [\(token.scopes.map(\.rawValue).joined(separator: ","))]  made \(formatter.string(from: token.created))"
-                              + (token.lastUsed.map { "  last used \(formatter.string(from: $0))" } ?? ""))
+                              + (token.lastUsed.map { "  last used \(formatter.string(from: $0))" } ?? "")
+                              + (token.locationId.map { "  drive \($0)" } ?? ""))
                     }
                 case "revoke":
                     guard let which = args.first else { return fail(command, "Say which token: its id or name.") }
                     let removed = try tokens.revoke(which)
                     print(removed == 0 ? "No token “\(which)”." : "Revoked \(removed) token\(removed == 1 ? "" : "s").")
                     return removed == 0 ? 1 : 0
+                case "rebind":
+                    let location = option("--location")
+                    guard let which = args.first else { return fail(command, "Say which token: its id or name.") }
+                    let changed = try tokens.rebind(which, to: location)
+                    print(changed == 0 ? "No token “\(which)”." : location.map { "Tied to \($0)." } ?? "Freed: it takes the next drive it syncs with.")
+                    return changed == 0 ? 1 : 0
                 default:
                     print(usage); return 1
                 }
