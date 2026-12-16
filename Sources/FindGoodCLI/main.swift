@@ -261,7 +261,7 @@ if command == "backup" {
             if !result.verifiedClipLocations.isEmpty {
                 print("Verified \(result.verifiedClipLocations.count) FindGood clip location\(result.verifiedClipLocations.count == 1 ? "" : "s").")
             }
-            exit(result.stopReason == .cancelled ? 130 : 0)
+            exit(result.stopReason == .cancelled ? 130 : result.stopReason == .alreadyRunning ? 1 : 0)
 
         default:
             print(usage)

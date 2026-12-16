@@ -288,6 +288,8 @@ public struct BackupStatus: Codable, Equatable, Sendable {
     /// Bytes sent in the last 24 hours (Google allows 750 GB a day).
     public var bytesToday: Int64
     public var paused: Bool
+    /// True only while a backup run is actually in progress for this Drive location.
+    public var running: Bool
     public var lastProblem: String?
     public var updated: Date
     /// Recent measured upload speed in bytes per second; nil before any upload has been timed.
@@ -295,10 +297,31 @@ public struct BackupStatus: Codable, Equatable, Sendable {
     /// Rough seconds left at the measured speed; nil when speed is unknown, 0 when caught up.
     public var estimatedSecondsRemaining: Double?
     public init(locationId: String, filesTotal: Int = 0, filesBackedUp: Int = 0, bytesTotal: Int64 = 0, bytesBackedUp: Int64 = 0,
-                bytesToday: Int64 = 0, paused: Bool = false, lastProblem: String? = nil, updated: Date = Date(),
+                bytesToday: Int64 = 0, paused: Bool = false, running: Bool = false, lastProblem: String? = nil, updated: Date = Date(),
                 bytesPerSecond: Double? = nil, estimatedSecondsRemaining: Double? = nil) {
         self.locationId = locationId; self.filesTotal = filesTotal; self.filesBackedUp = filesBackedUp; self.bytesTotal = bytesTotal
-        self.bytesBackedUp = bytesBackedUp; self.bytesToday = bytesToday; self.paused = paused; self.lastProblem = lastProblem; self.updated = updated
+        self.bytesBackedUp = bytesBackedUp; self.bytesToday = bytesToday; self.paused = paused; self.running = running
+        self.lastProblem = lastProblem; self.updated = updated
         self.bytesPerSecond = bytesPerSecond; self.estimatedSecondsRemaining = estimatedSecondsRemaining
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case locationId, filesTotal, filesBackedUp, bytesTotal, bytesBackedUp, bytesToday, paused, running, lastProblem, updated, bytesPerSecond, estimatedSecondsRemaining
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        locationId = try c.decode(String.self, forKey: .locationId)
+        filesTotal = try c.decodeIfPresent(Int.self, forKey: .filesTotal) ?? 0
+        filesBackedUp = try c.decodeIfPresent(Int.self, forKey: .filesBackedUp) ?? 0
+        bytesTotal = try c.decodeIfPresent(Int64.self, forKey: .bytesTotal) ?? 0
+        bytesBackedUp = try c.decodeIfPresent(Int64.self, forKey: .bytesBackedUp) ?? 0
+        bytesToday = try c.decodeIfPresent(Int64.self, forKey: .bytesToday) ?? 0
+        paused = try c.decodeIfPresent(Bool.self, forKey: .paused) ?? false
+        running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
+        lastProblem = try c.decodeIfPresent(String.self, forKey: .lastProblem)
+        updated = try c.decodeIfPresent(Date.self, forKey: .updated) ?? Date()
+        bytesPerSecond = try c.decodeIfPresent(Double.self, forKey: .bytesPerSecond)
+        estimatedSecondsRemaining = try c.decodeIfPresent(Double.self, forKey: .estimatedSecondsRemaining)
     }
 }

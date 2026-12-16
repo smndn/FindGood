@@ -260,6 +260,60 @@ public struct BackupLedgerStore: Sendable {
     public var ledgerURL: URL { backupDirectory.appendingPathComponent("ledger.json") }
     public var planURL: URL { backupDirectory.appendingPathComponent("plan.json") }
     public var statusURL: URL { backupDirectory.appendingPathComponent("status.json") }
+    public var runLockURL: URL { backupDirectory.appendingPathComponent("run.lock") }
+
+    /// Exclusive cross-process run lock held for the duration of a single `DriveBackup.run(...)`.
+    public final class RunLock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var fd: Int32
+
+        fileprivate init(fd: Int32) { self.fd = fd }
+
+        public func release() {
+            lock.lock()
+            let current = fd
+            fd = -1
+            lock.unlock()
+            if current >= 0 {
+                _ = flock(current, LOCK_UN)
+                Darwin.close(current)
+            }
+        }
+
+        deinit { release() }
+    }
+
+    /// Tries to acquire the non-blocking exclusive `flock` for a backup run on this Drive location.
+    /// Returns `nil` when another run (in this process or another, e.g. app + CLI) already holds it.
+    public func tryAcquireRunLock() throws -> RunLock? {
+        try FileManager.default.createDirectory(at: backupDirectory, withIntermediateDirectories: true)
+        let fd = Darwin.open(runLockURL.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw FindGoodError.invalid("FindGood couldn't open \(runLockURL.path) to lock the backup.")
+        }
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            if errno == EINTR { continue }
+            let err = errno
+            Darwin.close(fd)
+            if err == EWOULDBLOCK || err == EAGAIN { return nil }
+            throw FindGoodError.invalid("FindGood couldn't lock \(runLockURL.path).")
+        }
+        return RunLock(fd: fd)
+    }
+
+    /// True when any process currently holds the backup run lock for this Drive location.
+    public func isRunLockHeld() -> Bool {
+        guard FileManager.default.fileExists(atPath: runLockURL.path) else { return false }
+        let fd = Darwin.open(runLockURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            if errno == EINTR { continue }
+            return errno == EWOULDBLOCK || errno == EAGAIN
+        }
+        _ = flock(fd, LOCK_UN)
+        return false
+    }
 
     public func loadLedger() -> BackupLedger? {
         guard let data = try? Data(contentsOf: ledgerURL) else { return nil }
