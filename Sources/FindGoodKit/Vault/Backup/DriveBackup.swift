@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Settings for backing up master folders to a plain Google Drive mirror via rclone.
 public struct BackupConfig: Codable, Equatable, Sendable {
@@ -216,40 +217,38 @@ public final class DriveBackup: @unchecked Sendable {
     /// Pauses backup, persists the paused state, and cancels any in-flight rclone transfer cleanly.
     public func pause() throws {
         let now = clock()
-        var ledger = loadOrCreateLedger(now: now)
-        ledger.paused = true
-        ledger.updatedAt = now
-        try store.saveLedger(ledger)
+        let updated = try store.withLock { () -> BackupStatus in
+            var ledger = loadOrCreateLedger(now: now)
+            ledger.paused = true
+            ledger.updatedAt = now
+            try store.saveLedger(ledger)
+            return rebuildAndSaveStatus(ledger: ledger, plan: store.loadPlan(), now: now, alreadyLocked: true)
+        }
 
         lock.lock()
         pauseRequested = true
+        cachedStatus = updated
         let running = activeTask
         lock.unlock()
         running?.cancel()
-
-        let updated = rebuildAndSaveStatus(ledger: ledger, plan: store.loadPlan(), now: now)
-        lock.lock()
-        cachedStatus = updated
-        lock.unlock()
     }
 
     /// Resumes backup after a pause, keeping all progress recorded in the ledger.
     public func resume() throws {
         let now = clock()
-        var ledger = loadOrCreateLedger(now: now)
-        ledger.paused = false
-        if ledger.lastProblem == "Paused" {
-            ledger.lastProblem = nil
+        let updated = try store.withLock { () -> BackupStatus in
+            var ledger = loadOrCreateLedger(now: now)
+            ledger.paused = false
+            if ledger.lastProblem == "Paused" {
+                ledger.lastProblem = nil
+            }
+            ledger.updatedAt = now
+            try store.saveLedger(ledger)
+            return rebuildAndSaveStatus(ledger: ledger, plan: store.loadPlan(), now: now, alreadyLocked: true)
         }
-        ledger.updatedAt = now
-        try store.saveLedger(ledger)
 
         lock.lock()
         pauseRequested = false
-        lock.unlock()
-
-        let updated = rebuildAndSaveStatus(ledger: ledger, plan: store.loadPlan(), now: now)
-        lock.lock()
         cachedStatus = updated
         lock.unlock()
     }
@@ -380,9 +379,7 @@ public final class DriveBackup: @unchecked Sendable {
         while index < queue.count {
             let now = clock()
             // Reload paused flag from disk so an external `findgood backup pause` takes effect between batches.
-            if let onDisk = store.loadLedger(), onDisk.paused {
-                ledger.paused = true
-            }
+            syncPauseFromDisk(&ledger)
             if isPaused(ledger: ledger) {
                 let st = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: now)
                 onEvent?(.stopped(.paused, "Paused"))
@@ -420,7 +417,7 @@ public final class DriveBackup: @unchecked Sendable {
                 if now < until {
                     let msg = "Google's daily limit reached, carrying on tomorrow"
                     ledger.lastProblem = msg
-                    try store.saveLedger(ledger)
+                    try saveLedgerPreservingPause(&ledger)
                     let st = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: now)
                     onEvent?(.stopped(.uploadLimitReached, msg))
                     return BackupRunResult(
@@ -472,6 +469,24 @@ public final class DriveBackup: @unchecked Sendable {
                 continue
             }
 
+            // Reject filenames containing line breaks that would split `--files-from-raw` entries.
+            if nextItem.relativePath.contains("\n") || nextItem.relativePath.contains("\r") {
+                let msg = "File name contains a line break and can't be sent in a batch list: \(nextItem.relativePath)"
+                failedFiles.append((nextItem.relativePath, msg))
+                ledger.lastProblem = msg
+                ledger.entries[nextItem.relativePath] = BackupLedgerEntry(
+                    relativePath: nextItem.relativePath,
+                    bytes: nextItem.bytes,
+                    state: .failed,
+                    problem: msg,
+                    updatedAt: now
+                )
+                try saveLedgerPreservingPause(&ledger)
+                onEvent?(.failed(relativePath: nextItem.relativePath, message: msg))
+                index += 1
+                continue
+            }
+
             if nextItem.bytes > remainingBudget {
                 if bytesToday == 0 && nextItem.bytes > config.dailyBudgetBytes {
                     let msg = "File is larger than the daily backup budget: \(nextItem.relativePath)"
@@ -484,7 +499,7 @@ public final class DriveBackup: @unchecked Sendable {
                         problem: msg,
                         updatedAt: now
                     )
-                    try store.saveLedger(ledger)
+                    try saveLedgerPreservingPause(&ledger)
                     onEvent?(.failed(relativePath: nextItem.relativePath, message: msg))
                     index += 1
                     continue
@@ -515,6 +530,9 @@ public final class DriveBackup: @unchecked Sendable {
                     index += 1
                     continue
                 }
+                if candidate.relativePath.contains("\n") || candidate.relativePath.contains("\r") {
+                    break
+                }
                 if !batch.isEmpty && batchBytes + candidate.bytes > remainingBudget {
                     break
                 }
@@ -526,11 +544,21 @@ public final class DriveBackup: @unchecked Sendable {
 
             onEvent?(.batchStarted(files: batch.map(\.relativePath), bytes: batchBytes))
             let batchStart = clock()
+            let progressBox = ProgressBox()
             let copyResult: RcloneRunResult
             do {
-                copyResult = try await copyBatch(batch, onEvent: onEvent)
+                copyResult = try await copyBatch(batch, progressBox: progressBox, onEvent: onEvent)
             } catch is CancellationError {
                 let nowCancel = clock()
+                clearLiveSpeed()
+                let cancelDuration = max(0.001, nowCancel.timeIntervalSince(batchStart))
+                if let p = progressBox.latest, p.bytesTransferred > 0 {
+                    let duration = p.bytesPerSecond > 0 ? Double(p.bytesTransferred) / p.bytesPerSecond : cancelDuration
+                    ledger.recordTransfer(bytes: p.bytesTransferred, durationSeconds: duration, at: nowCancel)
+                    try? saveLedgerPreservingPause(&ledger)
+                } else {
+                    syncPauseFromDisk(&ledger)
+                }
                 if isPaused(ledger: ledger) {
                     let st = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: nowCancel)
                     onEvent?(.stopped(.paused, "Paused"))
@@ -565,11 +593,20 @@ public final class DriveBackup: @unchecked Sendable {
             let batchDuration = max(0.001, batchEnd.timeIntervalSince(batchStart))
             clearLiveSpeed()
 
+            let reportedProgress = Self.bestProgress(result: copyResult.lastProgress, streamed: progressBox.latest)
+            let reportedBytes = max(Int64(0), reportedProgress?.bytesTransferred ?? 0)
+
             if copyResult.uploadLimitHit {
                 let msg = "Google's daily limit reached, carrying on tomorrow"
+                if reportedBytes > 0 {
+                    let duration = (reportedProgress?.bytesPerSecond ?? 0) > 0
+                        ? Double(reportedBytes) / (reportedProgress!.bytesPerSecond)
+                        : batchDuration
+                    ledger.recordTransfer(bytes: reportedBytes, durationSeconds: duration, at: batchEnd)
+                }
                 ledger.limitCooldownUntil = batchEnd.addingTimeInterval(24 * 3600)
                 ledger.lastProblem = msg
-                try store.saveLedger(ledger)
+                try saveLedgerPreservingPause(&ledger)
                 let st = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: batchEnd)
                 onEvent?(.stopped(.uploadLimitReached, msg))
                 return BackupRunResult(
@@ -585,38 +622,37 @@ public final class DriveBackup: @unchecked Sendable {
                 )
             }
 
+            let copyFailureMessage: String?
             if copyResult.exitStatus != 0 {
                 let detail = RcloneRunner.summarizeError(stderr: copyResult.stderr)
-                let msg = detail.isEmpty ? "rclone copy failed (exit \(copyResult.exitStatus))." : detail
-                ledger.lastProblem = msg
-                for item in batch {
-                    failedFiles.append((item.relativePath, msg))
-                    ledger.entries[item.relativePath] = BackupLedgerEntry(
-                        relativePath: item.relativePath,
-                        bytes: item.bytes,
-                        state: .failed,
-                        problem: msg,
-                        updatedAt: batchEnd
-                    )
-                    onEvent?(.failed(relativePath: item.relativePath, message: msg))
-                }
-                try store.saveLedger(ledger)
-                _ = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: batchEnd)
-                continue
+                copyFailureMessage = detail.isEmpty ? "rclone copy failed (exit \(copyResult.exitStatus))." : detail
+            } else {
+                copyFailureMessage = nil
             }
 
-            // Verify every file in the batch against Drive's own SHA-256.
+            // Verify every file in the batch against Drive's own SHA-256 (even on non-zero copy exit,
+            // so files that already landed on Drive are verified and kept instead of discarded).
             let totalBatchBytes = max(Int64(1), batchBytes)
+            var verifiedBytesInBatch: Int64 = 0
             for item in batch {
                 let verifyNow = clock()
-                let localURL = config.masterRoot.appendingPathComponent(item.relativePath)
+                let localURL: URL
+                let currentBytes: Int64
                 let localSha: String
                 do {
+                    localURL = try VaultPath.file(item.relativePath, under: config.masterRoot)
+                    let current = try Self.statRegularFile(at: localURL)
+                    currentBytes = current.bytes
+                    let metadataChanged = current.bytes != item.bytes
+                        || abs(current.modified.timeIntervalSince1970 - item.modified.timeIntervalSince1970) >= 0.001
+                    if metadataChanged {
+                        ledger.localHashes.removeValue(forKey: item.relativePath)
+                    }
                     localSha = try ledger.cachedOrComputeHash(
                         relativePath: item.relativePath,
                         fileURL: localURL,
-                        byteSize: item.bytes,
-                        modified: item.modified
+                        byteSize: current.bytes,
+                        modified: current.modified
                     )
                 } catch {
                     let msg = "Couldn't read local file to verify checksum: \(item.relativePath)"
@@ -638,9 +674,16 @@ public final class DriveBackup: @unchecked Sendable {
                     remoteItem = try await runner.listFile(remote: config.remote, relativePath: item.relativePath)
                 } catch BackupError.uploadLimitReached {
                     let msg = "Google's daily limit reached, carrying on tomorrow"
+                    let uncounted = max(Int64(0), reportedBytes - verifiedBytesInBatch)
+                    if uncounted > 0 {
+                        let duration = (reportedProgress?.bytesPerSecond ?? 0) > 0
+                            ? Double(uncounted) / (reportedProgress!.bytesPerSecond)
+                            : batchDuration
+                        ledger.recordTransfer(bytes: uncounted, durationSeconds: duration, at: verifyNow)
+                    }
                     ledger.limitCooldownUntil = verifyNow.addingTimeInterval(24 * 3600)
                     ledger.lastProblem = msg
-                    try store.saveLedger(ledger)
+                    try saveLedgerPreservingPause(&ledger)
                     let st = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: verifyNow)
                     onEvent?(.stopped(.uploadLimitReached, msg))
                     return BackupRunResult(
@@ -655,12 +698,12 @@ public final class DriveBackup: @unchecked Sendable {
                         failedFiles: failedFiles
                     )
                 } catch {
-                    let msg = "Couldn't check \(item.relativePath) on Google Drive after upload: \(error.localizedDescription)"
+                    let msg = copyFailureMessage ?? "Couldn't check \(item.relativePath) on Google Drive after upload: \(error.localizedDescription)"
                     failedFiles.append((item.relativePath, msg))
                     ledger.lastProblem = msg
                     ledger.entries[item.relativePath] = BackupLedgerEntry(
                         relativePath: item.relativePath,
-                        bytes: item.bytes,
+                        bytes: currentBytes,
                         localSha256: localSha,
                         state: .failed,
                         problem: msg,
@@ -671,12 +714,12 @@ public final class DriveBackup: @unchecked Sendable {
                 }
 
                 guard let remoteItem else {
-                    let msg = "File wasn't found on Google Drive after upload: \(item.relativePath)"
+                    let msg = copyFailureMessage ?? "File wasn't found on Google Drive after upload: \(item.relativePath)"
                     failedFiles.append((item.relativePath, msg))
                     ledger.lastProblem = msg
                     ledger.entries[item.relativePath] = BackupLedgerEntry(
                         relativePath: item.relativePath,
-                        bytes: item.bytes,
+                        bytes: currentBytes,
                         localSha256: localSha,
                         state: .failed,
                         problem: msg,
@@ -692,7 +735,7 @@ public final class DriveBackup: @unchecked Sendable {
                     ledger.lastProblem = msg
                     ledger.entries[item.relativePath] = BackupLedgerEntry(
                         relativePath: item.relativePath,
-                        bytes: item.bytes,
+                        bytes: currentBytes,
                         localSha256: localSha,
                         remoteSha256: nil,
                         remoteId: remoteItem.id,
@@ -707,6 +750,7 @@ public final class DriveBackup: @unchecked Sendable {
                 if remoteSha.lowercased() != localSha.lowercased() {
                     let msg = "File on Google Drive doesn't match the master copy (different checksum): \(item.relativePath)"
                     var mismatchItem = item
+                    mismatchItem.bytes = currentBytes
                     mismatchItem.reason = .hashMismatch
                     mismatchItem.remoteSha256 = remoteSha
                     mismatchItem.remoteBytes = remoteItem.size
@@ -718,7 +762,7 @@ public final class DriveBackup: @unchecked Sendable {
                     ledger.lastProblem = msg
                     ledger.entries[item.relativePath] = BackupLedgerEntry(
                         relativePath: item.relativePath,
-                        bytes: item.bytes,
+                        bytes: currentBytes,
                         localSha256: localSha,
                         remoteSha256: remoteSha,
                         remoteId: remoteItem.id,
@@ -742,7 +786,7 @@ public final class DriveBackup: @unchecked Sendable {
                         path: nil,
                         role: .original,
                         sha256: localSha,
-                        bytes: item.bytes,
+                        bytes: currentBytes,
                         verified: verifyNow,
                         remoteId: remoteItem.id
                     )
@@ -754,7 +798,7 @@ public final class DriveBackup: @unchecked Sendable {
 
                 ledger.entries[item.relativePath] = BackupLedgerEntry(
                     relativePath: item.relativePath,
-                    bytes: item.bytes,
+                    bytes: currentBytes,
                     localSha256: localSha,
                     remoteSha256: remoteSha,
                     remoteId: remoteItem.id,
@@ -767,32 +811,44 @@ public final class DriveBackup: @unchecked Sendable {
                 )
 
                 // Record transfer for rolling 24h budget and measured speed.
-                let share = Double(item.bytes) / Double(totalBatchBytes)
+                let share = Double(currentBytes) / Double(totalBatchBytes)
                 let itemDuration: Double
-                if let rcloneSpeed = copyResult.lastProgress?.bytesPerSecond, rcloneSpeed > 0, item.bytes > 0 {
-                    itemDuration = Double(item.bytes) / rcloneSpeed
+                if let rcloneSpeed = reportedProgress?.bytesPerSecond, rcloneSpeed > 0, currentBytes > 0 {
+                    itemDuration = Double(currentBytes) / rcloneSpeed
                 } else {
                     itemDuration = max(0.001, batchDuration * share)
                 }
-                ledger.recordTransfer(bytes: item.bytes, durationSeconds: itemDuration, at: verifyNow)
+                ledger.recordTransfer(bytes: currentBytes, durationSeconds: itemDuration, at: verifyNow)
+                verifiedBytesInBatch += currentBytes
                 verifiedFiles.append(item.relativePath)
-                onEvent?(.verified(relativePath: item.relativePath, bytes: item.bytes, clipId: clip?.id))
+                onEvent?(.verified(relativePath: item.relativePath, bytes: currentBytes, clipId: clip?.id))
+            }
+
+            // Account for any additional bytes rclone actually sent (e.g. partial upload before failure or unverified file).
+            let uncountedBytes = max(Int64(0), reportedBytes - verifiedBytesInBatch)
+            if uncountedBytes > 0 {
+                let extraDuration: Double
+                if let rcloneSpeed = reportedProgress?.bytesPerSecond, rcloneSpeed > 0 {
+                    extraDuration = Double(uncountedBytes) / rcloneSpeed
+                } else {
+                    extraDuration = batchDuration
+                }
+                ledger.recordTransfer(bytes: uncountedBytes, durationSeconds: extraDuration, at: clock())
             }
 
             if mismatches.isEmpty && failedFiles.isEmpty && skippedOverwrites.isEmpty {
                 ledger.lastProblem = nil
             }
-            ledger.paused = isPaused(ledger: ledger)
-            try store.saveLedger(ledger)
+            try saveLedgerPreservingPause(&ledger)
             _ = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: clock())
         }
 
         let endNow = clock()
         let hasProblems = !mismatches.isEmpty || !failedFiles.isEmpty || !skippedOverwrites.isEmpty
-        ledger.paused = isPaused(ledger: ledger)
+        syncPauseFromDisk(&ledger)
         if !hasProblems {
             ledger.lastProblem = nil
-            try store.saveLedger(ledger)
+            try saveLedgerPreservingPause(&ledger)
         }
         let finalStatus = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: endNow)
         let stopReason: BackupRunResult.StopReason = hasProblems ? .completedWithProblems : .completed
@@ -823,9 +879,7 @@ public final class DriveBackup: @unchecked Sendable {
     public func copyArguments(filesFromPath: String) -> [String] {
         var args = [
             "copy",
-            config.masterRoot.path,
-            config.remote,
-            "--files-from", filesFromPath,
+            "--files-from-raw", filesFromPath,
             "--drive-stop-on-upload-limit",
             "--transfers", "2",
             "--drive-chunk-size", "256M",
@@ -833,16 +887,26 @@ public final class DriveBackup: @unchecked Sendable {
             "--use-json-log",
             "--stats", "5s"
         ]
+        if !config.allowOverwrite {
+            args.append("--ignore-existing")
+        }
         if let bwlimit = config.bandwidthLimit?.trimmingCharacters(in: .whitespacesAndNewlines), !bwlimit.isEmpty {
             args.append(contentsOf: ["--bwlimit", bwlimit])
         }
+        args.append(contentsOf: ["--", config.masterRoot.path, config.remote])
         return args
     }
 
     private func copyBatch(
         _ batch: [BackupPlanItem],
+        progressBox: ProgressBox,
         onEvent: (@Sendable (BackupEvent) -> Void)?
     ) async throws -> RcloneRunResult {
+        for item in batch {
+            if item.relativePath.contains("\n") || item.relativePath.contains("\r") {
+                throw BackupError.invalidPlan("File name contains a line break and can't be sent in a batch list: \(item.relativePath)")
+            }
+        }
         let scratchDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("findgood-backup-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: scratchDir, withIntermediateDirectories: true)
@@ -858,6 +922,7 @@ public final class DriveBackup: @unchecked Sendable {
         let task = Task {
             do {
                 let res = try await self.runner.run(arguments: args) { progress in
+                    progressBox.update(progress)
                     if progress.bytesPerSecond > 0 {
                         self.setLiveSpeed(progress.bytesPerSecond)
                     }
@@ -878,6 +943,39 @@ public final class DriveBackup: @unchecked Sendable {
         }
 
         return try resultBox.get()
+    }
+
+    private final class ProgressBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var progress: RcloneProgress?
+        func update(_ next: RcloneProgress) {
+            lock.lock()
+            if let existing = progress {
+                if next.bytesTransferred >= existing.bytesTransferred {
+                    progress = next
+                }
+            } else {
+                progress = next
+            }
+            lock.unlock()
+        }
+        var latest: RcloneProgress? {
+            lock.lock(); defer { lock.unlock() }
+            return progress
+        }
+    }
+
+    private static func bestProgress(result: RcloneProgress?, streamed: RcloneProgress?) -> RcloneProgress? {
+        switch (result, streamed) {
+        case let (a?, b?):
+            return a.bytesTransferred >= b.bytesTransferred ? a : b
+        case let (a?, nil):
+            return a
+        case let (nil, b?):
+            return b
+        case (nil, nil):
+            return nil
+        }
     }
 
     private final class ResultBox: @unchecked Sendable {
@@ -921,11 +1019,38 @@ public final class DriveBackup: @unchecked Sendable {
         lock.unlock()
     }
 
+    private static func statRegularFile(at url: URL) throws -> (bytes: Int64, modified: Date) {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else {
+            throw FindGoodError.unreadable(url.path)
+        }
+        guard (info.st_mode & S_IFMT) == S_IFREG else {
+            throw FindGoodError.invalid("File at \(url.path) is not a regular file.")
+        }
+        let modified = Date(
+            timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1_000_000_000.0
+        )
+        return (Int64(info.st_size), modified)
+    }
+
     private func isPaused(ledger: BackupLedger) -> Bool {
         lock.lock()
         let mem = pauseRequested
         lock.unlock()
         return mem || ledger.paused
+    }
+
+    private func syncPauseFromDisk(_ ledger: inout BackupLedger) {
+        if let onDisk = store.loadLedger(), onDisk.paused {
+            ledger.paused = true
+        }
+    }
+
+    private func saveLedgerPreservingPause(_ ledger: inout BackupLedger) throws {
+        if isPaused(ledger: ledger) {
+            ledger.paused = true
+        }
+        try store.saveLedgerPreservingPause(&ledger)
     }
 
     private func loadOrCreateLedger(now: Date) -> BackupLedger {
@@ -946,7 +1071,7 @@ public final class DriveBackup: @unchecked Sendable {
         return ledger
     }
 
-    private func rebuildAndSaveStatus(ledger: BackupLedger, plan: BackupPlan?, now: Date) -> BackupStatus {
+    private func buildStatus(ledger: BackupLedger, plan: BackupPlan?, now: Date) -> BackupStatus {
         let filesTotal: Int
         let bytesTotal: Int64
         let filesBackedUp: Int
@@ -980,7 +1105,7 @@ public final class DriveBackup: @unchecked Sendable {
             eta = nil
         }
 
-        let status = BackupStatus(
+        return BackupStatus(
             locationId: ledger.locationId,
             filesTotal: filesTotal,
             filesBackedUp: filesBackedUp,
@@ -993,7 +1118,26 @@ public final class DriveBackup: @unchecked Sendable {
             bytesPerSecond: speed,
             estimatedSecondsRemaining: eta
         )
-        try? store.saveStatus(status)
+    }
+
+    private func rebuildAndSaveStatus(ledger: BackupLedger, plan: BackupPlan?, now: Date, alreadyLocked: Bool = false) -> BackupStatus {
+        if alreadyLocked {
+            let status = buildStatus(ledger: ledger, plan: plan, now: now)
+            try? store.saveStatus(status)
+            lock.lock()
+            cachedStatus = status
+            lock.unlock()
+            return status
+        }
+        let status: BackupStatus = (try? store.withLock {
+            var effective = ledger
+            if let onDisk = store.loadLedger(), onDisk.paused {
+                effective.paused = true
+            }
+            let st = buildStatus(ledger: effective, plan: plan, now: now)
+            try? store.saveStatus(st)
+            return st
+        }) ?? buildStatus(ledger: ledger, plan: plan, now: now)
         lock.lock()
         cachedStatus = status
         lock.unlock()

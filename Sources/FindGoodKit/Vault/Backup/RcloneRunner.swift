@@ -163,23 +163,25 @@ public protocol RcloneRunning: Sendable {
 }
 
 public extension RcloneRunning {
-    /// Subcommands FindGood's Google Drive backup will never invoke.
-    static var forbiddenVerbs: Set<String> {
-        ["sync", "move", "moveto", "delete", "deletefile", "purge", "rmdir", "rmdirs", "cleanup", "dedupe"]
+    /// Subcommands FindGood's rclone runner is ever permitted to invoke (strict allowlist).
+    static var allowedVerbs: Set<String> {
+        ["copy", "copyto", "lsjson", "version", "about", "listremotes"]
     }
 
-    /// Rejects any forbidden rclone verb before a command runs.
+    /// Requires the first argument to be an allowlisted read/copy verb (no leading flags before the verb).
     static func validateSafeCommand(_ arguments: [String]) throws {
-        guard let verb = arguments.first(where: { !$0.hasPrefix("-") })?.lowercased() else { return }
-        if forbiddenVerbs.contains(verb) {
-            throw BackupError.forbiddenCommand(verb)
+        guard let first = arguments.first, !first.isEmpty else {
+            throw BackupError.forbiddenCommand("")
+        }
+        guard !first.hasPrefix("-"), allowedVerbs.contains(first) else {
+            throw BackupError.forbiddenCommand(first)
         }
     }
 
     /// Lists every file recursively under `remote` with SHA-256 hashes.
     /// Returns an empty list if the remote folder doesn't exist yet (first backup).
     func listRemote(remote: String) async throws -> [RcloneListItem] {
-        let args = ["lsjson", "-R", "--hash", "--hash-type", "sha256", "--files-only", remote]
+        let args = ["lsjson", "-R", "--hash", "--hash-type", "sha256", "--files-only", "--", remote]
         try Self.validateSafeCommand(args)
         let result = try await run(arguments: args, onProgress: nil)
         if result.uploadLimitHit {
@@ -198,7 +200,7 @@ public extension RcloneRunning {
     /// Lists one specific file on `remote` to verify its SHA-256 and read its Drive file ID.
     func listFile(remote: String, relativePath: String) async throws -> RcloneListItem? {
         let target = RclonePath.join(remote: remote, relativePath: relativePath)
-        let args = ["lsjson", "--hash", "--hash-type", "sha256", "--files-only", target]
+        let args = ["lsjson", "--hash", "--hash-type", "sha256", "--files-only", "--", target]
         try Self.validateSafeCommand(args)
         let result = try await run(arguments: args, onProgress: nil)
         if result.uploadLimitHit {

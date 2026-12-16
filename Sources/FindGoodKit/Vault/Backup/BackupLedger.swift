@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Cached full-file SHA-256 of a local file, keyed by path + size + modified timestamp.
 public struct CachedLocalHash: Codable, Equatable, Sendable {
@@ -268,6 +269,31 @@ public struct BackupLedgerStore: Sendable {
     public func saveLedger(_ ledger: BackupLedger) throws {
         let data = try Self.encoder.encode(ledger)
         try Self.writeAtomically(data, to: ledgerURL)
+    }
+
+    /// Runs `body` while holding an exclusive cross-process `flock` on `backupDirectory`.
+    public func withLock<T>(_ body: () throws -> T) throws -> T {
+        try FileManager.default.createDirectory(at: backupDirectory, withIntermediateDirectories: true)
+        let fd = Darwin.open(backupDirectory.path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { throw FindGoodError.unreadable(backupDirectory.path) }
+        defer { Darwin.close(fd) }
+        while flock(fd, LOCK_EX) != 0 {
+            guard errno == EINTR else {
+                throw FindGoodError.invalid("FindGood couldn't lock \(backupDirectory.path).")
+            }
+        }
+        defer { flock(fd, LOCK_UN) }
+        return try body()
+    }
+
+    /// Saves `ledger` under the directory lock, preserving `paused = true` if another process paused concurrently.
+    public func saveLedgerPreservingPause(_ ledger: inout BackupLedger) throws {
+        try withLock {
+            if let onDisk = loadLedger(), onDisk.paused {
+                ledger.paused = true
+            }
+            try saveLedger(ledger)
+        }
     }
 
     public func loadPlan() -> BackupPlan? {

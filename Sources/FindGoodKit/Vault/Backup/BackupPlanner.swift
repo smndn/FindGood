@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// One file that needs attention in a Google Drive backup plan.
 public struct BackupPlanItem: Codable, Equatable, Sendable {
@@ -133,10 +134,12 @@ public struct BackupPlanner: Sendable {
     /// Walks local folders, fetches remote SHA-256 listings, compares them, and persists the plan and ledger.
     public func buildPlan(locationId: String? = nil) async throws -> BackupPlan {
         let now = clock()
-        let localFiles = try scanLocalFiles()
+        let folderEntries = try validatedFolderEntries()
+        let cleanFolders = folderEntries.map(\.relative)
+        let localFiles = try scanLocalFiles(validatedFolders: folderEntries)
         var remoteByPath: [String: RcloneListItem] = [:]
 
-        for folder in normalizedFolders() {
+        for folder in cleanFolders {
             let target = folder.isEmpty ? remote : RclonePath.join(remote: remote, relativePath: folder)
             let remoteItems = try await runner.listRemote(remote: target)
             for item in remoteItems where !item.isDir {
@@ -149,13 +152,13 @@ public struct BackupPlanner: Sendable {
         var ledger = store.loadLedger() ?? BackupLedger(
             locationId: locationId ?? store.locationId ?? VaultID.make("loc"),
             remote: remote,
-            folders: normalizedFolders(),
+            folders: cleanFolders,
             updatedAt: now
         )
         if let locationId, !locationId.isEmpty { ledger.locationId = locationId }
         ledger.remote = remote
         ledger.masterRoot = masterRoot.path
-        ledger.folders = normalizedFolders()
+        ledger.folders = cleanFolders
 
         var totalBytes: Int64 = 0
         var backedUpFiles = 0
@@ -246,8 +249,19 @@ public struct BackupPlanner: Sendable {
                         requiresOverwriteApproval: true
                     ))
                 }
-            } else if let existing = ledger.entries[file.relativePath], existing.isVerified, existing.bytes == file.bytes {
-                // Previously verified by SHA-256 in the ledger.
+            } else if let existing = ledger.entries[file.relativePath],
+                      existing.isVerified,
+                      existing.bytes == file.bytes,
+                      let remoteId = remoteItem.id, !remoteId.isEmpty,
+                      existing.remoteId == remoteId,
+                      let verifiedSha = existing.localSha256,
+                      (try? ledger.cachedOrComputeHash(
+                          relativePath: file.relativePath,
+                          fileURL: file.url,
+                          byteSize: file.bytes,
+                          modified: file.modified
+                      ))?.lowercased() == verifiedSha.lowercased() {
+                // Previously verified by SHA-256 for this exact remote object and matching current local file.
                 backedUpFiles += 1
                 backedUpBytes += file.bytes
             } else {
@@ -273,7 +287,7 @@ public struct BackupPlanner: Sendable {
             createdAt: planTime,
             masterRoot: masterRoot.path,
             remote: remote,
-            folders: normalizedFolders(),
+            folders: cleanFolders,
             totalFiles: localFiles.count,
             totalBytes: totalBytes,
             alreadyBackedUpFiles: backedUpFiles,
@@ -285,7 +299,7 @@ public struct BackupPlanner: Sendable {
             ledger.lastProblem = "File on Google Drive doesn't match the master copy (different checksum): \(firstMismatch.relativePath)"
         }
         ledger.updatedAt = now
-        try store.saveLedger(ledger)
+        try store.saveLedgerPreservingPause(&ledger)
         try store.savePlan(plan)
 
         let bytesRemaining = max(Int64(0), totalBytes - backedUpBytes)
@@ -318,21 +332,15 @@ public struct BackupPlanner: Sendable {
 
     /// Walks the chosen folders under `masterRoot`, skipping excluded folders and hidden files.
     public func scanLocalFiles() throws -> [LocalFile] {
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: masterRoot.path, isDirectory: &isDir), isDir.boolValue else {
-            throw BackupError.masterNotFound(masterRoot.path)
-        }
+        try scanLocalFiles(validatedFolders: try validatedFolderEntries())
+    }
 
+    private func scanLocalFiles(validatedFolders: [(relative: String, url: URL)]) throws -> [LocalFile] {
         let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
         var seenPaths = Set<String>()
         var files: [LocalFile] = []
 
-        for folder in normalizedFolders() {
-            let walkRoot = folder.isEmpty ? masterRoot : masterRoot.appendingPathComponent(folder, isDirectory: true)
-            var folderIsDir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: walkRoot.path, isDirectory: &folderIsDir), folderIsDir.boolValue else {
-                throw BackupError.folderNotFound(folder.isEmpty ? masterRoot.path : folder)
-            }
+        for (folder, walkRoot) in validatedFolders {
             guard let walker = FileManager.default.enumerator(
                 at: walkRoot,
                 includingPropertiesForKeys: keys,
@@ -349,7 +357,7 @@ public struct BackupPlanner: Sendable {
                 }
                 guard let values = try? url.resourceValues(forKeys: Set(keys)) else { continue }
                 if values.isSymbolicLink == true {
-                    if values.isDirectory == true { walker.skipDescendants() }
+                    walker.skipDescendants()
                     continue
                 }
                 if values.isDirectory == true { continue }
@@ -461,18 +469,81 @@ public struct BackupPlanner: Sendable {
         return nil
     }
 
-    private func normalizedFolders() -> [String] {
-        folders.map { raw in
-            let cleaned = RclonePath.normalize(raw)
-            return cleaned == "." ? "" : cleaned
+    private func validatedFolderEntries() throws -> [(relative: String, url: URL)] {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: masterRoot.path, isDirectory: &isDir), isDir.boolValue else {
+            throw BackupError.masterNotFound(masterRoot.path)
         }
+        guard let realMaster = Self.realPath(of: masterRoot) else {
+            throw BackupError.masterNotFound(masterRoot.path)
+        }
+        let realMasterPrefix = realMaster.hasSuffix("/") ? realMaster : realMaster + "/"
+
+        var result: [(relative: String, url: URL)] = []
+        for raw in folders {
+            if raw.isEmpty || raw == "." {
+                result.append(("", masterRoot))
+                continue
+            }
+            if raw.hasPrefix("/") || raw.hasPrefix("\\") || raw.hasPrefix("~") || raw.contains("\0") {
+                throw BackupError.invalidPlan("Backup refuses folder \"\(raw)\": folders must be relative paths inside the master root.")
+            }
+            let slashNormalized = raw.replacingOccurrences(of: "\\", with: "/")
+            guard VaultPath.isSafe(slashNormalized) else {
+                throw BackupError.invalidPlan("Backup refuses folder \"\(raw)\": folders must stay inside the master root.")
+            }
+            let cleaned = RclonePath.normalize(slashNormalized)
+            let parts = cleaned.split(separator: "/").map(String.init)
+            guard !cleaned.isEmpty, !parts.contains(".."), !parts.contains(".") else {
+                throw BackupError.invalidPlan("Backup refuses folder \"\(raw)\": folders must stay inside the master root.")
+            }
+            let walkRoot: URL
+            do {
+                walkRoot = try VaultPath.file(cleaned, under: masterRoot)
+            } catch {
+                throw BackupError.invalidPlan("Backup refuses folder \"\(raw)\": folders must stay inside the master root.")
+            }
+
+            // Walk every component below masterRoot with lstat so neither the folder nor any parent inside masterRoot can be a symlink.
+            var cursor = masterRoot
+            for part in parts {
+                cursor = cursor.appendingPathComponent(part, isDirectory: true)
+                var info = stat()
+                guard lstat(cursor.path, &info) == 0 else {
+                    throw BackupError.folderNotFound(raw)
+                }
+                let mode = info.st_mode & S_IFMT
+                if mode == S_IFLNK {
+                    throw BackupError.invalidPlan("Backup refuses symlinked folder \"\(raw)\".")
+                }
+                guard mode == S_IFDIR else {
+                    throw BackupError.folderNotFound(raw)
+                }
+            }
+
+            guard let realWalk = Self.realPath(of: walkRoot) else {
+                throw BackupError.folderNotFound(raw)
+            }
+            guard realWalk.hasPrefix(realMasterPrefix) else {
+                throw BackupError.invalidPlan("Backup refuses folder \"\(raw)\": it leads outside the master root.")
+            }
+            result.append((cleaned, walkRoot))
+        }
+        return result
     }
 
-    private static func relativePath(of url: URL, under root: URL) -> String {
+    private static func realPath(of url: URL) -> String? {
+        guard let resolved = Darwin.realpath(url.path, nil) else { return nil }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+
+    static func relativePath(of url: URL, under root: URL) -> String {
         let rootPath = root.standardizedFileURL.path
+        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
         let filePath = url.standardizedFileURL.path
-        guard filePath.hasPrefix(rootPath) else { return "" }
-        let suffix = String(filePath.dropFirst(rootPath.count))
+        guard filePath.hasPrefix(prefix) else { return "" }
+        let suffix = String(filePath.dropFirst(prefix.count))
         return RclonePath.normalize(suffix)
     }
 }
