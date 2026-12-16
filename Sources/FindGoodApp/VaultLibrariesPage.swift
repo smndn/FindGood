@@ -84,7 +84,7 @@ struct VaultLibrariesPage: View {
         let off = Set(model.libraries.flatMap(\.locations).filter { !$0.online && $0.holds != .notSetUp }.map(\.location.name))
         let n = model.libraries.count
         if n == 0 { return "Nothing set up yet" }
-        var parts = ["\(n) \(n == 1 ? "library" : "libraries")", "\(LibraryWords.count(clips)) clips"]
+        var parts = ["\(n) \(n == 1 ? "library" : "libraries")", "\(LibraryWords.count(clips)) \(clips == 1 ? "clip" : "clips")"]
         parts.append(off.isEmpty ? "Every drive connected" : off.sorted().joined(separator: " and ") + (off.count == 1 ? " is off" : " are off"))
         return parts.joined(separator: "  ·  ")
     }

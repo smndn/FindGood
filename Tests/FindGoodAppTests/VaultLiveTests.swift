@@ -1,0 +1,256 @@
+import XCTest
+import SwiftUI
+import AppKit
+@testable import FindGoodKit
+@testable import FindGoodApp
+
+/// The real vault services driving the pages, on temporary folders only: a library made and set up for the vault, a
+/// trip sent into an `IngestReceiver` through `LocalUploadEndpoint` until every recording is Safe to clear, and the
+/// empty, no-base states. Never a real drive, the network, Google Drive or Good Junk. With `FINDGOOD_SNAPSHOT_DIR` set,
+/// the pages are drawn too.
+@MainActor
+final class VaultLiveTests: XCTestCase {
+    private var temp: URL!
+    private var defaults: UserDefaults!
+    private var suite: String!
+
+    override func setUp() async throws {
+        temp = FileManager.default.temporaryDirectory.appendingPathComponent("findgood-vault-live-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        suite = "findgood.vault-live-tests.\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: suite)
+    }
+
+    override func tearDown() async throws {
+        try? FileManager.default.removeItem(at: temp)
+        defaults.removePersistentDomain(forName: suite)
+    }
+
+    // MARK: Drawing
+
+    private func render<V: View>(_ name: String, width: CGFloat, height: CGFloat, @ViewBuilder _ view: () -> V) throws {
+        guard let path = ProcessInfo.processInfo.environment["FINDGOOD_SNAPSHOT_DIR"], !path.isEmpty else { return }
+        let out = URL(fileURLWithPath: path, isDirectory: true)
+        try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        let root = view().frame(width: width, height: height).background(Tone.paper).environment(\.colorScheme, .light).tint(Tone.blue)
+        let host = NSHostingView(rootView: root)
+        let size = NSSize(width: width, height: height)
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: .aqua)
+        window.contentView = host
+        host.frame = NSRect(origin: .zero, size: size)
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(1.0))
+        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: out.appendingPathComponent("\(name)-light.png"))
+    }
+
+    private func wait(_ seconds: Double = 30, until done: () -> Bool) async throws {
+        let end = Date().addingTimeInterval(seconds)
+        while !done() {
+            guard Date() < end else { XCTFail("Timed out"); return }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+    }
+
+    // MARK: Libraries
+
+    private func live(_ folders: [VaultLibraryFolder]) -> (VaultLibrariesModel, VaultLibrariesLive) {
+        var inputs = VaultLibrariesInputs()
+        inputs.folders = { folders }
+        inputs.defaults = defaults
+        inputs.fetched = temp.appendingPathComponent("Fetched", isDirectory: true)
+        let source = VaultLibrariesLive(inputs: inputs)
+        return (VaultLibrariesModel(source: source), source)
+    }
+
+    /// A B-roll library from before the vault: one clip in its catalog, no `library.json`.
+    private func oldLibrary() throws -> (Library, ClipRecord) {
+        let root = temp.appendingPathComponent("B-Roll", isDirectory: true)
+        let library = Library(root: root)
+        try library.prepare()
+        let record = ClipRecord(id: "fg1-0123456789abcdef01234567",
+                                source: .init(root: temp.appendingPathComponent("Archive").path, relativePath: "MAY-26/BOM-KUL-ADL/X4/VID_0001.mp4",
+                                              byteSize: 2_100_000_000, modified: Date(timeIntervalSince1970: 1_778_000_000)))
+        try library.save(record, sidecar: false)
+        return (library, record)
+    }
+
+    func testLibrariesReadWithoutWritingThenSetUpAndRename() async throws {
+        let (library, _) = try oldLibrary()
+        let (model, source) = live([VaultLibraryFolder(root: library.root, kind: .broll, records: nil, chosen: true)])
+        await source.settle()
+
+        let card = try XCTUnwrap(model.libraries.first)
+        XCTAssertEqual(card.kind, .ownFootage)
+        XCTAssertEqual(card.total?.count, 1)
+        XCTAssertTrue(card.needsSetUp, "A library from before the vault offers Set Up for the Vault")
+        XCTAssertEqual(card.locations.first?.pillText, "\(card.locations.first!.location.name) · master")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: library.infoURL.path), "Reading a library never writes to it")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: library.locationsURL.path))
+
+        await model.setUp(card.id)
+        await source.settle()
+        XCTAssertNil(model.problem)
+        let info = try XCTUnwrap(library.info())
+        XCTAssertNotNil(info.id)
+        XCTAssertFalse(try library.locations().locations.isEmpty)
+        let set = try XCTUnwrap(model.libraries.first)
+        XCTAssertEqual(set.id, info.id)
+        XCTAssertFalse(set.needsSetUp)
+        XCTAssertEqual(try library.locations().master?.root, library.root.path, "A library without a known archive is its own master")
+
+        await model.rename(set.id, to: "Flight Formula B-roll")
+        await source.settle()
+        let renamed = try XCTUnwrap(model.libraries.first)
+        XCTAssertEqual(renamed.name, "Flight Formula B-roll")
+        XCTAssertEqual(renamed.formerNames, ["B-Roll"])
+        XCTAssertEqual(library.info()?.id, info.id, "Renaming keeps the permanent id")
+
+        try render("live-libraries", width: 1100, height: 700) { VaultLibrariesPage(model: model) }
+    }
+
+    func testNewLibraryWritesIdentityBriefAndLocations() async throws {
+        let (model, source) = live([])
+        await source.settle()
+        XCTAssertTrue(model.libraries.isEmpty)
+        try render("live-libraries-empty", width: 1100, height: 560) { VaultLibrariesPage(model: model) }
+
+        var draft = NewLibraryDraft()
+        draft.kind = .foundOnline
+        draft.name = "Tech Overlay"
+        draft.org = "Simon Dean (Tech)"
+        draft.masterPath = temp.appendingPathComponent("Tech Overlay").path
+        draft.brief = BriefDrafter.draft(words: BriefPresets.tech.words, preset: .tech)
+        await model.create(draft)
+        await source.settle()
+        XCTAssertNil(model.problem)
+
+        let library = Library(root: URL(fileURLWithPath: draft.masterPath))
+        let info = try XCTUnwrap(library.info())
+        XCTAssertEqual(info.kind, .overlay)
+        XCTAssertEqual(info.org?.name, "Simon Dean (Tech)")
+        XCTAssertTrue(VaultID.isValid(info.id ?? "", prefix: "lib"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: library.briefURL.path))
+        XCTAssertEqual(try library.locations().master?.root, library.root.standardizedFileURL.path)
+        XCTAssertEqual(defaults.stringArray(forKey: VaultLibrariesLive.foldersKey), [library.root.standardizedFileURL.path])
+        XCTAssertEqual(source.suggestedOrganisation, "Simon Dean (Tech)")
+        let card = try XCTUnwrap(model.libraries.first)
+        XCTAssertEqual(card.name, "Tech Overlay")
+        XCTAssertEqual(card.kind, .foundOnline)
+        XCTAssertFalse(card.needsSetUp)
+    }
+
+    func testWhereIsFromTheClipsLocations() async throws {
+        let (library, record) = try oldLibrary()
+        let (model, source) = live([VaultLibraryFolder(root: library.root, kind: .broll, records: nil, chosen: true)])
+        await source.settle()
+        // A clip from before the vault has no locations: no panel.
+        XCTAssertNil(source.whereIs(record, section: nil))
+
+        await model.setUp(try XCTUnwrap(model.libraries.first).id)
+        await source.settle()
+        let here = try XCTUnwrap(try library.locations().locations.first)
+        let file = library.root.appendingPathComponent(record.source.relativePath)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("not really a video".utf8).write(to: file)
+        var located = record
+        located.locations = [ClipLocation(at: here.id, role: .original)]
+        let found = try XCTUnwrap(source.whereIs(located, section: 2...4))
+        XCTAssertTrue(found.isHere)
+        XCTAssertEqual(found.routes.routes.first?.kind, .local)
+        XCTAssertEqual(found.routes.routes.first?.address, file.path)
+        try render("live-where-here", width: 380, height: 120) { VaultClipWhere(record: located, model: model) }
+    }
+
+    // MARK: Ingest
+
+    /// A trip folder: an Insta360 recording (lens file + preview) and an iPhone video with its edits.
+    private func trip() throws -> URL {
+        let root = temp.appendingPathComponent("Trip SSD/MAY-26/BOM-KUL-ADL", isDirectory: true)
+        let files = ["X4/VID_20260512_101233_00_004.insv": 300_000, "X4/LRV_20260512_101233_01_004.lrv": 40_000,
+                     "iPhone/IMG_7513.MOV": 250_000, "iPhone/IMG_7513.AAE": 900]
+        for (path, size) in files {
+            let url = root.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data((0..<size).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ path.count) }).write(to: url)
+        }
+        return root
+    }
+
+    func testTripSentToALocalBaseIsSafeToClear() async throws {
+        let folder = try trip()
+        let master = temp.appendingPathComponent("RAID/RawFootage", isDirectory: true)
+        try FileManager.default.createDirectory(at: master, withIntermediateDirectories: true)
+        let receiver = IngestReceiver(masterRoot: master, libraryId: "lib_test", locationId: "loc_test")
+        let service = VaultIngestLive(
+            destination: { .init(endpoint: LocalUploadEndpoint(receiver: receiver), name: "Studio", route: "on this network", client: nil) },
+            stateURL: temp.appendingPathComponent("queue/queue.json"),
+            clearance: ClearanceBook(folder: temp.appendingPathComponent("receipts", isDirectory: true)),
+            deviceId: { "dev_test" }, watchConnection: false)
+        let model = VaultIngestModel(service: service)
+        model.open(folder)
+        try await wait { (model.trip?.count ?? 0) > 0 && model.trip?.safe == model.trip?.count }
+
+        let trip = try XCTUnwrap(model.trip)
+        XCTAssertEqual(trip.name, "MAY-26 · BOM-KUL-ADL")
+        XCTAssertEqual(trip.count, 2)
+        XCTAssertEqual(Set(trip.cameras.map(\.name)), ["Insta360 X4", "iPhone"])
+        XCTAssertEqual(model.transfer.phase, .done)
+        XCTAssertNotNil(trip.bundles.first?.receipt)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: master.appendingPathComponent("MAY-26/BOM-KUL-ADL/X4/VID_20260512_101233_00_004.insv").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: master.appendingPathComponent("MAY-26/BOM-KUL-ADL/iPhone/IMG_7513.AAE").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("iPhone/IMG_7513.MOV").path), "Nothing is cleared for you")
+
+        let backup = VaultBackupModel(service: VaultBackupFixture(.notInstalled))
+        try render("live-ingest-safe", width: 1440, height: 860) { VaultIngestPage(model: model, backup: backup) }
+    }
+
+    func testNoBaseListsTheTripAndSendsNothing() async throws {
+        let folder = try trip()
+        let state = temp.appendingPathComponent("queue/queue.json")
+        let service = VaultIngestLive(destination: { nil }, stateURL: state,
+                                      clearance: ClearanceBook(folder: temp.appendingPathComponent("receipts", isDirectory: true)),
+                                      deviceId: { "dev_test" }, watchConnection: false)
+        let model = VaultIngestModel(service: service)
+        XCTAssertEqual(model.transfer.phase, .idle)
+        model.open(folder)
+        try await wait { model.transfer.phase == .noBase }
+        XCTAssertEqual(model.trip?.count, 2)
+        XCTAssertTrue(model.trip?.bundles.allSatisfy { $0.state == .waiting } ?? false)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: state.path), "Nothing queued without a base")
+        try render("live-ingest-no-base", width: 1440, height: 860) {
+            VaultIngestPage(model: model, backup: VaultBackupModel(service: VaultBackupFixture(.notInstalled)))
+        }
+    }
+
+    // MARK: Words
+
+    func testTripAndCameraWords() {
+        XCTAssertEqual(VaultIngestLive.trip("may-26 · mel-mle"), TripName(month: "MAY-26", route: "MEL-MLE"))
+        XCTAssertEqual(VaultIngestLive.trip("MAY-26 / BOM KUL ADL"), TripName(month: "MAY-26", route: "BOM-KUL-ADL"))
+        XCTAssertNil(VaultIngestLive.trip("holiday"))
+        XCTAssertEqual(VaultIngestLive.cameraName(folder: "X4", kind: .insta360), "Insta360 X4")
+        XCTAssertEqual(VaultIngestLive.cameraName(folder: "DJI_Mini", kind: .dji), "DJI_Mini")
+        XCTAssertEqual(VaultIngestLive.cameraName(folder: "", kind: .iphone), "iPhone")
+        XCTAssertEqual(VaultLink.baseURL("studio.local")?.absoluteString, "http://studio.local:7788")
+        XCTAssertEqual(VaultLink.baseURL("https://studio.tail2b4c.ts.net:9000/x")?.absoluteString, "https://studio.tail2b4c.ts.net:9000")
+        XCTAssertEqual(VaultLink.route(URL(string: "http://100.101.2.3:7788")!), "over Tailscale")
+        XCTAssertEqual(VaultLink.route(URL(string: "http://192.168.1.20:7788")!), "on this network")
+        XCTAssertEqual(VaultBaseLive.label("simons-mac-studio.tail2b4c.ts.net"), "Over Tailscale")
+    }
+
+    func testBackupProgressPhases() {
+        let night = Calendar.current.date(bySettingHour: 2, minute: 0, second: 0, of: Date())!
+        let noon = Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: Date())!
+        let status = BackupStatus(locationId: "loc_x", filesTotal: 10, filesBackedUp: 3, bytesTotal: 1_000, bytesBackedUp: 300)
+        XCTAssertEqual(VaultBackupLive.progress(status, schedule: .overnight, kitSchedule: .overnight, remote: "r", folders: ["RawFootage"], now: night).phase, .running)
+        XCTAssertEqual(VaultBackupLive.progress(status, schedule: .overnight, kitSchedule: .overnight, remote: "r", folders: ["RawFootage"], now: noon).phase,
+                       .waitingForWindow("11 pm"))
+        var paused = status; paused.paused = true
+        XCTAssertEqual(VaultBackupLive.progress(paused, schedule: .anyTime, kitSchedule: nil, remote: "r", folders: [], now: noon).phase, .paused)
+        var done = status; done.bytesBackedUp = 1_000
+        XCTAssertEqual(VaultBackupLive.progress(done, schedule: .anyTime, kitSchedule: nil, remote: "r", folders: [], now: noon).phase, .caughtUp)
+    }
+}

@@ -67,6 +67,8 @@ struct VaultLibraryFolder: Sendable {
         var attached: [AttachedLocation]
     }
     private var places: [Place] = []
+    /// Whether the home base answered at the last reading (Where It Is asks while drawing, so it isn't asked then).
+    private var baseUp = false
     private var speeds = RouteSpeeds.Table()
     private var asked: [String: (record: ClipRecord, section: ClosedRange<Double>?)] = [:]
     /// Counts for libraries added on the page (their records aren't loaded by the app), by folder.
@@ -110,6 +112,7 @@ struct VaultLibraryFolder: Sendable {
             let table = await Task.detached(priority: .utility) { speedsFile?.table ?? RouteSpeeds.Table() }.value
             guard !Task.isCancelled else { return }
             googleDriveReady = ready
+            self.baseUp = baseUp
             speeds = table
             places = built.map(\.place)
             for item in built where item.read != nil { tallies[item.place.root.standardizedFileURL.path] = item.read }
@@ -326,7 +329,7 @@ struct VaultLibraryFolder: Sendable {
             names[home.id] = home.name
         }
         let routes = RoutePlanner.routes(for: record, section: section, locations: locations, attached: place.attached,
-                                         baseReachable: inputs.baseReachable(), driveAvailable: googleDriveReady, speeds: speeds)
+                                         baseReachable: baseUp, driveAvailable: googleDriveReady, speeds: speeds)
         let attachedIds = Set(place.attached.map(\.location.id))
         let verified = record.verifiedCopies
         var spots: [VaultClipWhereabouts.Place] = []
@@ -482,7 +485,7 @@ struct VaultLibraryFolder: Sendable {
         inputs.baseReachable = { [weak link] in link?.reachable == true || HomeBaseSettings.load().isOn }
         inputs.client = { [weak link] in link?.client() }
         inputs.driveReady = {
-            guard RcloneRunner.locate() != nil else { return false }
+            guard VaultRclone.found else { return false }
             return HomeBaseSettings.load().driveRemote?.isEmpty == false
         }
         inputs.changed = { [weak review] root in
@@ -501,6 +504,7 @@ struct VaultLibraryFolder: Sendable {
             review.publicDomain.$status.map { _ in () }.eraseToAnyPublisher(),
             backup.$progress.map { $0?.status.locationId }.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             link.$base.map { _ in () }.eraseToAnyPublisher(),
+            link.$reachable.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
         ]
         Publishers.MergeMany(triggers)
             .debounce(for: .seconds(1), scheduler: RunLoop.main)
@@ -508,4 +512,9 @@ struct VaultLibraryFolder: Sendable {
             .store(in: &watching)
         Task { await link.check() }
     }
+}
+
+/// Whether rclone is on this Mac, looked for once (finding it can ask the login shell, which takes a moment).
+enum VaultRclone {
+    static let found: Bool = RcloneRunner.locate() != nil
 }

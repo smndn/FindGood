@@ -158,3 +158,26 @@ it already has.
 Signed in to Good Junk (the existing Clerk sign-in), the org list comes from the account and a mirror can find its
 base. Without an account everything works on one Mac; a device is paired to a base with a code shown in Settings ›
 Home base.
+
+## The app's pages (as built)
+
+The vault pages run on the real kit; made-up data only with `--vault-fixture` and in snapshot tests.
+
+- **Libraries** (`VaultLibrariesLive`): the B-roll, Overlay and Music folders chosen in FindGood plus any made on the
+  page (kept in the setting `vault.libraryFolders`), read from `library.json`, `brief.json` and `locations.json`; counts
+  from the records the app already has. Reading never writes. A library is written only by New Library, Rename, What to
+  Look For, and **Set Up for the Vault** (a card button with a one-line OK, shown on a library from before the vault;
+  it runs `VaultInit` with the B-roll's archive as the master). Public Domain shows when its tab is on. Organisations are
+  typed (the last one is remembered) until Good Junk lists them.
+- **Where it is / Get it**: the clip's `locations` + `RoutePlanner` (`RouteSpeeds.shared`). A clip with no locations
+  shows nothing. Local opens the file; the base sends a section (an export job) or the original into
+  `~/Movies/FindGood Fetched/`, checked by SHA-256, and records the speed; Drive is `rclone copyto` (copy only).
+- **Ingest › Send home** (`VaultIngestLive`): `CaptureBundler` → `IngestPlanner` → `UploadQueue` (HTTP to the paired
+  base, or `LocalUploadEndpoint` into `HomeBase.shared.receiver()` on the base) → `ClearanceBook`; each recording's state
+  is `IngestBundleState.derive`. No base: the trip is listed and nothing is sent.
+- **Settings › Home base** (`VaultBaseLive`): the switch saves `HomeBaseSettings` and starts or stops `HomeBase.shared`
+  (at launch only when left on); devices are its tokens; Add a Device makes a pairing code. Another Mac pairs with the
+  base's address and a code (`VaultLink`: address in the setting `vault.base`, token in the Keychain, service
+  `org.cutgood.findgood.base`).
+- **Settings › Backup** (`VaultBackupLive`): `HomeBase.shared.backup()` on the base; the paired base's `GET /v1/backup`,
+  read only, elsewhere. FindGood never runs `rclone config`: Open Terminal copies the command.
