@@ -131,7 +131,7 @@ struct VaultBaseSettings: View {
         } header: {
             Text("Reachable at")
         } footer: {
-            VaultHint("Other Macs use the home network address when they're home, and Tailscale when they're away.")
+            VaultHint("Other Macs pair over Tailscale. Once paired, they reach it at home or away; everything they send is signed.")
         }
     }
 
@@ -181,18 +181,31 @@ struct VaultBaseSettings: View {
 
     @ViewBuilder private var addDevice: some View {
         Section {
-            if let pairing = model.pairing {
+            switch model.addDevice {
+            case .showing(let pairing):
                 VaultPairingCode(pairing: pairing) { model.service.cancelPairing() }
-            } else {
+            case .needsTailscale:
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "network.badge.shield.half.filled").font(.system(size: 15)).foregroundStyle(Tone.amber)
+                        .frame(width: 20)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(VaultBaseModel.turnOnTailscale).font(.system(size: 13, weight: .semibold))
+                        Text(VaultBaseModel.turnOnTailscaleWhy)
+                            .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.vertical, 3)
+                .accessibilityElement(children: .combine)
+            case .ready(let address):
                 VStack(alignment: .leading, spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Add a device").font(.system(size: 13, weight: .semibold))
-                        Text("Shows a 6-digit code. Say what it's for: only another Mac with FindGood can sync its travel drive's ratings and reviews.")
+                        Text("Shows a 6-digit code to type with this Mac's Tailscale address (\(address)). Say what it's for: only another Mac with FindGood can sync its travel drive's ratings and reviews.")
                             .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                     HStack(spacing: 8) {
                         Button("This is another Mac with FindGood") { model.service.startPairing(for: .device) }
-                            .help("A code to type on the other Mac, in Settings › Home base")
+                            .help("A code to type on the other Mac, in Settings › Home base, with this Mac's Tailscale address")
                         Button("This is an app: CutGood, PilotGood, an agent") { model.service.startPairing(for: .app) }
                             .help("A code for an app or agent. It never gets to change ratings, reviews or tags")
                     }
@@ -246,11 +259,16 @@ struct VaultBaseSettings: View {
             Section {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(model.accountBases == nil ? "Connect to your home base" : "Or type its code").font(.system(size: 13, weight: .semibold))
-                    Text("On the home base, open Settings › Home base and click Show a Code. Type its address and the 6 digits here.")
+                    Text("On the home base, open Settings › Home base and choose Add a device. Type the Tailscale address and the 6 digits it shows.")
                         .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    TextField("Address", text: $model.address, prompt: Text("studio.local"))
-                        .frame(maxWidth: 280)
-                        .help("Its name on the network, or its Tailscale name. FindGood adds the port (7788).")
+                    TextField("Tailscale address", text: $model.address, prompt: Text(VaultPairingRoute.exampleAddress))
+                        .frame(maxWidth: 320)
+                        .help("The home base's Tailscale name (….ts.net) or address (100.x.x.x), as Add a device shows it. FindGood adds the port (7788).")
+                    Text(VaultBaseModel.connectWhy)
+                        .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    if let problem = model.addressProblem {
+                        Text(problem).font(.system(size: 11)).foregroundStyle(Tone.danger).fixedSize(horizontal: false, vertical: true)
+                    }
                     HStack(spacing: 12) {
                         TextField("Pairing code", text: $model.code, prompt: Text("000 000"))
                             .labelsHidden()
@@ -264,7 +282,7 @@ struct VaultBaseSettings: View {
                             .accessibilityLabel("Pairing code")
                         Button("Connect") { connectWithCode() }
                             .buttonStyle(.borderedProminent)
-                            .disabled(digits.count != 6 || model.address.trimmingCharacters(in: .whitespaces).isEmpty || model.connection == .connecting)
+                            .disabled(!model.canConnect)
                         if model.connection == .connecting { ProgressView().controlSize(.small) }
                     }
                     if case .failed(let why) = model.connection {
@@ -301,7 +319,7 @@ struct VaultBaseSettings: View {
 
     private var digits: String { model.code.filter(\.isNumber) }
     private var isFailed: Bool { if case .failed = model.connection { true } else { false } }
-    private func connectWithCode() { if digits.count == 6 { model.service.connect(code: digits) } }
+    private func connectWithCode() { if model.canConnect { model.service.connect(code: digits) } }
 }
 
 /// Admin sheet to move a paired device's token to another travel drive (`VaultTokens.rebind`).
@@ -373,6 +391,26 @@ struct VaultPairingCode: View {
                 .frame(maxWidth: .infinity)
                 .accessibilityElement()
                 .accessibilityLabel("Pairing code \(pairing.code.map(String.init).joined(separator: " "))")
+                if let address = pairing.address {
+                    // Pairing goes only over Tailscale: the address to type with the code.
+                    HStack(spacing: 8) {
+                        Image(systemName: "network").font(.system(size: 11)).foregroundStyle(.secondary)
+                        Text("Tailscale address").font(.system(size: 11)).foregroundStyle(.secondary)
+                        Spacer(minLength: 8)
+                        Text(address).font(.system(size: 12, weight: .medium, design: .monospaced)).textSelection(.enabled)
+                            .lineLimit(1).truncationMode(.middle)
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(address, forType: .string)
+                        } label: { Image(systemName: "doc.on.doc").font(.system(size: 11)) }
+                        .buttonStyle(.borderless)
+                        .help("Copy the address")
+                        .accessibilityLabel("Copy the Tailscale address")
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.04)))
+                    .accessibilityElement(children: .combine)
+                }
                 VStack(alignment: .leading, spacing: 6) {
                     Meter(fraction: left / PairingCode.lasts, tint: left < 60 ? Tone.amber : Tone.blue, height: 3, track: Color.primary.opacity(0.08))
                     if !pairing.scopes.isEmpty {
@@ -380,8 +418,9 @@ struct VaultPairingCode: View {
                             .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                     HStack {
-                        Text(pairing.kind == .device ? "Type it on the other Mac, in Settings › Home base." : "Type it where the app asks for the home base's code.")
-                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                        Text(pairing.kind == .device ? "Type the address and code on the other Mac, in Settings › Home base, with Tailscale on."
+                             : "Give the app the address and code where it asks for the home base.")
+                            .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         Spacer()
                         Text(left > 0 ? "Works for \(Int(left) / 60):\(String(format: "%02d", Int(left) % 60))" : "Ran out. Show a new one.")
                             .font(.system(size: 11, weight: .medium)).monospacedDigit()

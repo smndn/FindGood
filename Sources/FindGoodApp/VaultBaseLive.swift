@@ -22,10 +22,20 @@ import FindGoodKit
     private var startedAtLaunch = false
     /// The start or stop asked for last: each waits for the one before, so two never overlap.
     private var restarting: Task<Void, Never>?
+    /// This Mac's own Tailscale addresses, read when asked (tests stand in their own).
+    private let tailscale: () -> [String]
+    /// The running base's addresses, whole (`HomeBaseStatus.addresses`): where its Tailscale name comes from.
+    private var baseAddresses: [String] = []
 
     init(link: VaultLink = .shared, homeBase: HomeBase = .shared, settingsURL: URL = HomeBaseSettings.defaultURL,
-         appLibraries: @escaping () -> [String] = { VaultBaseLive.appLibraries() }) {
-        self.link = link; self.homeBase = homeBase; self.settingsURL = settingsURL; self.appLibraries = appLibraries
+         appLibraries: @escaping () -> [String] = { VaultBaseLive.appLibraries() },
+         tailscale: @escaping () -> [String] = { VaultPairingChannel.ownTailscaleAddresses() }) {
+        self.link = link; self.homeBase = homeBase; self.settingsURL = settingsURL; self.appLibraries = appLibraries; self.tailscale = tailscale
+    }
+
+    /// Where another Mac pairs with this base now (`HomeBase.pairingHost`): nil when Tailscale isn't running here.
+    private func refreshPairingAddress() {
+        model?.pairingAddress = HomeBase.pairingHost(ownTailscale: tailscale(), addresses: baseAddresses)
     }
 
     /// Read fresh every time: Settings › Backup saves the Drive folder and schedule into the same file.
@@ -55,6 +65,7 @@ import FindGoodKit
         model.masterRoot = settings.masterRoot
         model.stateFolder = settings.stateFolder
         model.accountBases = nil
+        refreshPairingAddress()
         refreshStateFolderSize(for: settings)
         if let base = link.base {
             model.connection = .connected(name: base.name, route: VaultLink.route(base.url))
@@ -198,6 +209,8 @@ import FindGoodKit
         }
         if let port = status.port { model.port = Int(port) }
         model.problem = status.problem
+        baseAddresses = status.addresses
+        refreshPairingAddress()
     }
 
     /// "On this network", "Over Tailscale", "On this Mac".
@@ -266,11 +279,16 @@ import FindGoodKit
     func startPairing(for kind: VaultTokens.Kind) {
         // One code at a time: the one shown before stops working.
         if let old = model?.pairing?.code { _ = try? homeBase.tokens.cancelPairCode(old) }
+        model?.pairing = nil
+        // Pairing goes only over Tailscale (or on this Mac itself): without Tailscale running here, no other Mac could
+        // use a code, so none is made (the page says to turn it on).
+        refreshPairingAddress()
+        guard let address = model?.pairingAddress else { return }
         let scopes = Self.pairingScopes(for: kind)
         do {
             let code = try homeBase.tokens.makePairCode(name: kind == .device ? "Paired Mac" : "Paired app", scopes: scopes, kind: kind)
             model?.pairing = PairingCode(code: code, expires: Date().addingTimeInterval(VaultTokens.codeLifetime),
-                                         scopes: scopes.map(\.rawValue), kind: kind)
+                                         scopes: scopes.map(\.rawValue), kind: kind, address: address)
         } catch {
             model?.problem = "Couldn't make a code: \(error.localizedDescription)"
         }

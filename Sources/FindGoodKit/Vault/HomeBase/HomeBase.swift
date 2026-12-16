@@ -503,17 +503,34 @@ public actor HomeBase {
     }
 
     /// Where other Macs reach the base: 127.0.0.1 for `local`; else every local network address (10/8, 172.16/12,
-    /// 192.168/16) and Tailscale's (100.64/10), with Tailscale's MagicDNS name when `tailscale` can say it.
+    /// 192.168/16) and this Mac's own Tailscale addresses (on its Tailscale interface: the ones a pairing may arrive
+    /// on, `VaultPairingChannel`), with Tailscale's MagicDNS name when `tailscale` can say it.
     static func addresses(port: UInt16, listen: VaultServer.Configuration.Listen) -> [String] {
         guard listen != .local else { return ["http://127.0.0.1:\(port)"] }
-        var lan: [String] = [], tailnet: [String] = []
-        for address in interfaceAddresses() {
-            if isTailscale(address) { tailnet.append(address) } else if isPrivate(address) || listen == .all { lan.append(address) }
+        let tailnet = VaultPairingChannel.ownTailscaleAddresses().filter { VaultIPAddress($0)?.isIPv4 == true }
+        var lan: [String] = []
+        for address in interfaceAddresses() where !tailnet.contains(address) && !isTailscale(address) {
+            if isPrivate(address) || listen == .all { lan.append(address) }
         }
         var out = lan.sorted().map { "http://\($0):\(port)" }
         if !tailnet.isEmpty, let dns = tailscaleName() { out.append("http://\(dns):\(port)") }
         out += tailnet.sorted().map { "http://\($0):\(port)" }
         return out
+    }
+
+    /// The address another Mac pairs with this base at (Settings › Home base › Add a device): its Tailscale name
+    /// (`….ts.net`) when the base's addresses have it, else one of this Mac's own Tailscale addresses. Nil when Tailscale
+    /// isn't running on this Mac (`ownTailscale` empty): then no other Mac can pair, since pairing goes only over
+    /// Tailscale or on the base itself. `addresses`: the running base's (`HomeBaseStatus.addresses`), whole or hosts.
+    public static func pairingHost(ownTailscale: [String] = VaultPairingChannel.ownTailscaleAddresses(), addresses: [String]) -> String? {
+        let own = ownTailscale.compactMap(VaultIPAddress.init).filter(\.isTailscale)
+        guard !own.isEmpty else { return nil }
+        let hosts = addresses.compactMap { text in
+            (text.contains("://") ? URL(string: text)?.host : text)?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        }
+        if let name = hosts.first(where: { $0.hasSuffix(".ts.net") }) { return name }
+        if let literal = hosts.first(where: { VaultIPAddress($0).map(own.contains) ?? false }) { return literal }
+        return (own.first(where: \.isIPv4) ?? own[0]).description
     }
 
     /// This Mac's IPv4 addresses on interfaces that are up (not loopback).
@@ -539,7 +556,8 @@ public actor HomeBase {
         return parts.count == 4 && parts.allSatisfy({ (0...255).contains($0) }) ? parts : nil
     }
 
-    /// 100.64.0.0/10.
+    /// 100.64.0.0/10 (Tailscale's range, and carriers' shared address space: only this Mac's own Tailscale interface's
+    /// addresses are listed as Tailscale, `VaultPairingChannel.ownTailscaleAddresses`).
     static func isTailscale(_ address: String) -> Bool {
         guard let o = octets(address) else { return false }
         return o[0] == 100 && (64...127).contains(o[1])
