@@ -169,6 +169,37 @@ final class VaultCoreSafetyTests: XCTestCase {
         XCTAssertFalse(VaultTokens(url: url).list().contains { $0.name == "Revoked" })
     }
 
+    func testTokensFileIsNeverReadableByOthers() throws {
+        let url = root.appendingPathComponent("Support/vault-tokens.json")
+        let tokens = VaultTokens(url: url)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let seen = ModesSeen()
+        let done = ManagedFlag()
+        let watcher = Thread {
+            while !done.isSet {
+                var info = stat()
+                if stat(url.path, &info) == 0 { seen.add(info.st_mode & 0o777) }
+                // Any scratch file beside it, too.
+                for name in (try? FileManager.default.contentsOfDirectory(atPath: url.deletingLastPathComponent().path)) ?? [] {
+                    if stat(url.deletingLastPathComponent().appendingPathComponent(name).path, &info) == 0, info.st_mode & S_IFMT == S_IFREG {
+                        seen.add(info.st_mode & 0o777)
+                    }
+                }
+            }
+        }
+        watcher.start()
+        // The file made new each time (the first token on a Mac), and changed in place.
+        for n in 0..<200 {
+            try? FileManager.default.removeItem(at: url)
+            _ = try tokens.add(name: "Device \(n)", scopes: [.read])
+            _ = try tokens.makePairCode(name: "Code \(n)", scopes: [.read])
+        }
+        done.set()
+        while !watcher.isFinished { Thread.sleep(forTimeInterval: 0.01) }
+        XCTAssertFalse(seen.all.isEmpty)
+        XCTAssertEqual(seen.all, [0o600], "modes seen: \(seen.all.map { String($0, radix: 8) })")
+    }
+
     func testTwoProcessesCountRevisionsWithoutRepeats() throws {
         let library = Library(root: root.appendingPathComponent("Base"))
         try library.label(.broll)

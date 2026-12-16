@@ -208,11 +208,42 @@ public final class VaultTokens: @unchecked Sendable {
                 try body(&file)
                 let encoder = VaultJSON.encoder
                 encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-                try encoder.encode(file).write(to: url, options: .atomic)
-                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+                try Self.writePrivately(try encoder.encode(file), to: url)
                 cached = nil
             }
         }
+    }
+
+    /// Writes `data` to a scratch file beside `url` that is this user's alone (0600) from the moment it exists, flushed,
+    /// then renamed over `url`: the tokens file is never, even for an instant, readable by another user (it holds the
+    /// pairing codes' hashes, which are quick to reverse).
+    static func writePrivately(_ data: Data, to url: URL) throws {
+        let scratch = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        let fd = Darwin.open(scratch.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw VaultError.internal("FindGood couldn't write \(url.lastPathComponent): \(String(cString: strerror(errno))).") }
+        var renamed = false
+        defer { if !renamed { unlink(scratch.path) } }
+        do {
+            defer { Darwin.close(fd) }
+            // The mode asked for is narrowed by the umask, never widened; say it outright all the same.
+            guard fchmod(fd, 0o600) == 0 else { throw VaultError.internal("FindGood couldn't keep \(url.lastPathComponent) private.") }
+            try data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                var done = 0
+                while done < bytes.count {
+                    let wrote = Darwin.write(fd, bytes.baseAddress! + done, bytes.count - done)
+                    if wrote < 0 {
+                        if errno == EINTR { continue }
+                        throw VaultError.internal("FindGood couldn't write \(url.lastPathComponent): \(String(cString: strerror(errno))).")
+                    }
+                    done += wrote
+                }
+            }
+            guard fsync(fd) == 0 else { throw VaultError.internal("FindGood couldn't save \(url.lastPathComponent).") }
+        }
+        guard rename(scratch.path, url.path) == 0 else {
+            throw VaultError.internal("FindGood couldn't save \(url.lastPathComponent): \(String(cString: strerror(errno))).")
+        }
+        renamed = true
     }
 
     /// `body` while holding an exclusive `flock` on `<tokens file>.lock` (made private to this user). Another process
