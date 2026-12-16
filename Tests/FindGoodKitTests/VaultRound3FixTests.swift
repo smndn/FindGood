@@ -487,4 +487,43 @@ final class VaultRound3FixTests: XCTestCase {
         run?.release()
         XCTAssertFalse(store.isRunLockHeld())
     }
+
+    // MARK: Performance note: TripCheck looks only at each recording's own jobs
+
+    func testTripCheckOn220RecordingsWithOldTripsInTheQueue() async throws {
+        let trip = root.appendingPathComponent("TripSSD/MAY-26/BOM-KUL-ADL", isDirectory: true)
+        let master = root.appendingPathComponent("RAID/RawFootage", isDirectory: true)
+        try FileManager.default.createDirectory(at: master, withIntermediateDirectories: true)
+        for i in 0..<220 {
+            let file = trip.appendingPathComponent(String(format: "DCIM/100MEDIA/DJI_%04d.MP4", i))
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(repeating: UInt8(i % 251), count: 4096 + i).write(to: file)
+        }
+        let receiver = IngestReceiver(masterRoot: master, libraryId: "lib_test", locationId: "loc_raid", smallestChunk: 4 << 10)
+        let book = ClearanceBook(folder: root.appendingPathComponent("app/receipts"))
+        let queue = UploadQueue(stateURL: root.appendingPathComponent("app/queue.json"), endpoint: LocalUploadEndpoint(receiver: receiver),
+                                deviceId: "dev_test", options: UploadQueue.Options(chunksInFlight: 2, retryDelay: 0.01, retryDelayCap: 0.05, chunkRetries: 4),
+                                clearance: book)
+        let plan = try IngestPlanner.plan(folder: trip, trip: TripName(month: "MAY-26", route: "BOM-KUL-ADL"), chunkSize: 64 << 10)
+        try await queue.add(plan)
+        await queue.waitUntilIdle()
+        var snapshot = await queue.snapshot
+        await queue.shutdown()
+        // Old trips still in the queue: 20,000 jobs of other batches.
+        let old = snapshot.jobs[0]
+        snapshot.jobs += (0..<20_000).map { i in
+            var job = old
+            job.id = "xfr_old\(i)"
+            job.batchId = "bat_old\(i / 200)"
+            return job
+        }
+        let scan = try TripScan.take(trip)
+        let t0 = Date()
+        let check = TripCheck.check(scan, queue: snapshot, book: book)
+        let took = Date().timeIntervalSince(t0)
+        XCTAssertEqual(check.rows.count, 220)
+        XCTAssertTrue(check.allSafe)
+        print(String(format: "R3-P check with 20k old jobs: %.1f ms", took * 1000))
+        XCTAssertLessThan(took, 0.5, "TripCheck walked every job for every recording")
+    }
 }

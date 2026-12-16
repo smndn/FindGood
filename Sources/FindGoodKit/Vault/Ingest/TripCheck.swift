@@ -133,8 +133,12 @@ public struct TripCheck: Equatable, Sendable {
         let order = Dictionary(batches.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
         // Each file's newest job in a batch of this folder (batches are in the order they were added).
         var cover: [String: (batch: UploadQueue.Snapshot.BatchSummary, job: TransferJob)] = [:]
+        // Each recording's jobs by batch, worked out once: the book looks only at those (not every job in the queue,
+        // for every recording, which grows with every old trip left in the queue).
+        var byBundle: [String: [TransferJob]] = [:]
         for job in queue.jobs {
             guard let index = order[job.batchId] else { continue }
+            byBundle[job.batchId + "\u{0}" + job.bundleId, default: []].append(job)
             let path = ClearanceBook.standard(job.sourcePath)
             if let had = cover[path], (order[had.batch.id] ?? 0) > index { continue }
             cover[path] = (batches[index], job)
@@ -161,7 +165,8 @@ public struct TripCheck: Equatable, Sendable {
                 guard let planned = part.batch.bundles.first(where: { $0.id == part.bundleId }) else {
                     return .mismatch("\((found.id as NSString).lastPathComponent) isn't in its batch any more.")
                 }
-                return book.status(for: planned, batchId: part.batch.id, sourceRoot: part.batch.sourceRoot, jobs: queue.jobs)
+                return book.status(for: planned, batchId: part.batch.id, sourceRoot: part.batch.sourceRoot,
+                                   jobs: byBundle[part.batch.id + "\u{0}" + part.bundleId] ?? [])
             }
             row.status = combine(row, statuses, hashedChange: hashedChange)
             return row

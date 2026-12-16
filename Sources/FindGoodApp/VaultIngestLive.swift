@@ -43,6 +43,13 @@ import FindGoodKit
     /// Goes up with every drop, so an older look at the drive never lands over a newer one.
     private var generation = 0
     private var refreshing = false
+    /// Drawing the page: one at a time, in order (each waits for the one before); the check itself runs off the main
+    /// thread. Queue updates come about once a chunk, so they are thinned to a few a second, the newest winning.
+    private var drawing: Task<Void, Never>?
+    private var nextUpdate: UploadQueue.Snapshot?
+    private var thinning = false
+    /// The least time between two pages drawn for queue updates.
+    static let updateGap: Duration = .milliseconds(250)
 
     init(destination: @escaping @MainActor () async -> Destination?, stateURL: URL = UploadQueue.defaultStateURL,
          clearance: ClearanceBook = ClearanceBook(), deviceId: @escaping () -> String = { VaultLink.device().id }, watchConnection: Bool = true) {
@@ -114,7 +121,7 @@ import FindGoodKit
         watching = Task { [weak self] in
             for await snapshot in await made.updates() {
                 guard let self else { return }
-                self.render(snapshot)
+                self.renderSoon(snapshot)
             }
         }
         await made.start()
@@ -165,8 +172,10 @@ import FindGoodKit
                     show(unsent: found, folder: folder, trip: trip)
                 }
                 // What's new goes in the queue first, so it shows as waiting, not as not sent.
-                let toSend = TripCheck.check(found, queue: snapshot, book: clearance).toSend
-                if toSend.isEmpty { render(snapshot) }
+                let book = clearance
+                let toSend = await Task.detached(priority: .userInitiated) { TripCheck.check(found, queue: snapshot, book: book).toSend }.value
+                guard gen == generation else { return }
+                if toSend.isEmpty { await render(snapshot) }
                 await send(toSend, folder: folder, trip: trip, queue: queue)
             }
         }
@@ -183,7 +192,7 @@ import FindGoodKit
             }
         }
         await queue.start()
-        render(await queue.snapshot)
+        await render(await queue.snapshot)
     }
 
     /// The trip before anything of it is in the queue (or with no base): every recording waiting, nothing clear.
@@ -220,7 +229,7 @@ import FindGoodKit
         guard gen == generation, openedRoot == root else { return false }
         scan = try? looked.get()
         if let queue {
-            render(await queue.snapshot)
+            await render(await queue.snapshot)
         } else if let scan {
             show(unsent: scan, folder: folder, trip: IngestPlanner.suggestTrip(folder: folder, bundles: scan.bundles))
             model?.transfer.phase = .noBase
@@ -230,9 +239,36 @@ import FindGoodKit
 
     // MARK: The queue as it goes
 
-    private func render(_ snapshot: UploadQueue.Snapshot) {
+    /// A queue update: drawn soon, at most one every `updateGap`, the newest snapshot winning (older ones waiting are
+    /// dropped), so a busy queue never keeps the page busy.
+    private func renderSoon(_ snapshot: UploadQueue.Snapshot) {
+        nextUpdate = snapshot
+        guard !thinning else { return }
+        thinning = true
+        Task { [weak self] in
+            while let self, let next = self.nextUpdate {
+                self.nextUpdate = nil
+                await self.render(next)
+                try? await Task.sleep(for: Self.updateGap)
+            }
+            self?.thinning = false
+        }
+    }
+
+    /// Draws the page for `snapshot`, after any drawing already under way (so pages land in order).
+    private func render(_ snapshot: UploadQueue.Snapshot) async {
+        let previous = drawing
+        let task = Task { [weak self] in
+            await previous?.value
+            await self?.draw(snapshot)
+        }
+        drawing = task
+        await task.value
+    }
+
+    private func draw(_ snapshot: UploadQueue.Snapshot) async {
         last = snapshot
-        guard let model else { return }
+        guard model != nil else { return }
         // The trip shown: the folder dropped, else the newest still in the queue (carried on at launch), looked at soon.
         if openedRoot == nil, let newest = snapshot.batches.last {
             openedRoot = ClearanceBook.standard(newest.sourceRoot)
@@ -243,7 +279,11 @@ import FindGoodKit
         // Until the drive has been looked at (or while it can't be read), what was planned for it, never called clear.
         let found = scan.flatMap { $0.root == root ? $0 : nil } ?? TripScan.planned(root: root, queue: snapshot)
         guard !found.bundles.isEmpty || !batches.isEmpty else { return }
-        let check = TripCheck.check(found, queue: snapshot, book: clearance)
+        // Sizes and dates of every file on the trip drive against every job: off the main thread.
+        let book = clearance
+        let gen = generation
+        let check = await Task.detached(priority: .userInitiated) { TripCheck.check(found, queue: snapshot, book: book) }.value
+        guard gen == generation, openedRoot == root, let model else { return }
         self.check = check
         let rows = Dictionary(check.rows.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let folder = URL(fileURLWithPath: root, isDirectory: true)
