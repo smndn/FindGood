@@ -11,7 +11,12 @@ import CryptoKit
 /// - **Hello.** Before a client sends anything to a base it hasn't proved on this network lately, it sends
 ///   `POST /v1/hello {nonce, keyId}`. The base answers `{baseId, tokenId, proof}`, where `proof` is
 ///   HMAC-SHA256(K, `findgood-hello-v2 \n nonce \n baseId \n tokenId`). A Mac that merely answers at the typed address
-///   (another device holding `studio.local` on hotel Wi-Fi) can't make it, so it never gets a request or footage.
+///   (another device holding `studio.local` on hotel Wi-Fi) can't make it, so nothing is sent to it. (A relay that passes
+///   the hello on to the real base is proved with it, and then sees requests and answers in plain HTTP; it can't change
+///   either, below.)
+/// - **Signed answers.** The base signs each answer to a signed request (`VaultAnswerSignature`), and a client takes no
+///   answer it didn't sign for that request (`VaultBaseProof.accept`): a relay can't make up or change the change feed,
+///   a job, a receipt or a download.
 /// - **No redirects.** A redirect is never followed (`VaultHTTP`): that's how an impostor would pass a hello on.
 /// - **Pinning.** At pairing the base says its `baseId`; the client keeps it and refuses a base that says another.
 /// - **Signed receipts.** Each `ArrivalReceipt` the base sends is signed (HMAC-SHA256 over its canonical JSON) with the
@@ -266,7 +271,25 @@ public final class VaultBaseProof: @unchecked Sendable {
         return VaultRequestSignature.sign(&request, key: key, tokenId: tokenId, bodySHA256: bodySHA256)
     }
 
-    /// When nothing proves the refusal came from the base.
+    /// Whether an answer is the base's own to the request `signature` signed: its `X-FindGood-Answer` (`header`) made with
+    /// this token's key over that request's nonce, this status, the SHA-256 of the body that arrived and `contentRange`.
+    public func answerChecks(status: Int, header: String?, contentRange: String?, bodySHA256: String, for signature: VaultRequestSignature) -> Bool {
+        guard let answer = VaultAnswerSignature.parse(header) else { return false }
+        return answer.checks(key: key, nonce: signature.nonce, status: status, bodySHA256: bodySHA256, contentRange: contentRange)
+    }
+
+    /// Takes an answer only when the base signed it for the request `signature` signed (`answerChecks`). Anything else
+    /// (made up or changed on the way, or from something that isn't the base) throws `not_your_base` in FindGood's own
+    /// words, never the answer's, and the proof is forgotten, so the base is proved again before anything goes out.
+    public func accept(_ response: HTTPURLResponse, body: Data, for signature: VaultRequestSignature) throws {
+        guard answerChecks(status: response.statusCode, header: response.value(forHTTPHeaderField: VaultAnswerSignature.header),
+                           contentRange: response.value(forHTTPHeaderField: "Content-Range"), bodySHA256: VaultHash.data(body), for: signature) else {
+            forget()
+            throw Self.unconfirmed
+        }
+    }
+
+    /// When nothing proves the answer or the refusal came from the base.
     static let unconfirmed = notYourBase("Couldn't confirm this is your home base. Check you're on your home network or Tailscale.")
 
     static func notYourBase(_ words: String) -> VaultError { VaultError(status: 421, code: "not_your_base", message: words) }

@@ -198,50 +198,62 @@ public final class VaultTokens: @unchecked Sendable {
     /// `request`) for any token, or `Bearer <token>` for an app's token only. 401 without one, or with one that doesn't
     /// work, is off the clock, was seen before, or is a device's token sent as it is; 403 without the scope.
     public func authorize(_ header: String?, scope: VaultScope, request: SignedRequest? = nil) -> Result<Token, VaultError> {
-        guard let header else { return .failure(.unauthorized()) }
+        authenticate(header, scope: scope, request: request).result
+    }
+
+    /// As `authorize`, and `answerKey` too: set whenever the request's signature checked (even when it is refused after
+    /// that: off the clock, seen before, without the scope), so the base signs its answer (`VaultAnswerKey`). Nil for
+    /// Bearer, and for a signature that doesn't check: nothing proves who sent those.
+    public func authenticate(_ header: String?, scope: VaultScope, request: SignedRequest? = nil) -> (result: Result<Token, VaultError>, answerKey: VaultAnswerKey?) {
+        guard let header else { return (.failure(.unauthorized()), nil) }
         let token: Token
+        var answerKey: VaultAnswerKey?
         if header.lowercased().hasPrefix("bearer ") {
             let secret = header.dropFirst(7).trimmingCharacters(in: .whitespaces)
-            guard let found = check(secret) else { return .failure(.unauthorized("That token doesn't work here: it was revoked, or is for another base.")) }
+            guard let found = check(secret) else { return (.failure(.unauthorized("That token doesn't work here: it was revoked, or is for another base.")), nil) }
             guard found.mayUseBearer else {
-                return .failure(.unauthorized("“\(found.name)” is FindGood on a Mac, which signs every request and never sends its pass as it is, "
-                    + "so a Bearer token for it is refused. If it was sent like this, remove it on the base and pair that Mac again."))
+                return (.failure(.unauthorized("“\(found.name)” is FindGood on a Mac, which signs every request and never sends its pass as it is, "
+                    + "so a Bearer token for it is refused. If it was sent like this, remove it on the base and pair that Mac again.")), nil)
             }
             token = found
         } else if let signature = VaultRequestSignature.parse(header) {
-            guard let request else { return .failure(.unauthorized("This base can't check a signed request here.")) }
-            switch verify(signature, request) {
+            guard let request else { return (.failure(.unauthorized("This base can't check a signed request here.")), nil) }
+            let (result, key) = verify(signature, request)
+            answerKey = key.map { VaultAnswerKey(key: $0, nonce: signature.nonce) }
+            switch result {
             case .success(let found): token = found
-            case .failure(let error): return .failure(error)
+            case .failure(let error): return (.failure(error), answerKey)
             }
         } else if VaultRequestSignature.isSigned(header) {
-            return .failure(.unauthorized("That request's signature couldn't be read: it needs id, ts, nonce and sig."))
+            return (.failure(.unauthorized("That request's signature couldn't be read: it needs id, ts, nonce and sig.")), nil)
         } else {
-            return .failure(.unauthorized())
+            return (.failure(.unauthorized()), nil)
         }
         guard token.allows(scope) else {
-            return .failure(.forbidden("The token “\(token.name)” can't do that: it needs the \(scope.rawValue) scope, and has \(token.scopes.map(\.rawValue).joined(separator: ", ")))."))
+            return (.failure(.forbidden("The token “\(token.name)” can't do that: it needs the \(scope.rawValue) scope, and has \(token.scopes.map(\.rawValue).joined(separator: ", ")).")),
+                    answerKey)
         }
-        return .success(token)
+        return (.success(token), answerKey)
     }
 
-    /// A signed request: its token by id, its time within `VaultRequestSignature.window` of this Mac's clock, its
-    /// signature made with that token's key over exactly this request, and its nonce not seen in the last
-    /// `VaultRequestSignature.nonceMemory`. The nonce is remembered only once all of that checks.
-    private func verify(_ signature: VaultRequestSignature, _ request: SignedRequest) -> Result<Token, VaultError> {
+    /// A signed request: its token by id, its signature made with that token's key over exactly this request, its time
+    /// within `VaultRequestSignature.window` of this Mac's clock, and its nonce not seen in the last
+    /// `VaultRequestSignature.nonceMemory`. The nonce is remembered only once all of that checks. The key comes back
+    /// whenever the signature checked (the base signs its answer with it, a refusal too).
+    private func verify(_ signature: VaultRequestSignature, _ request: SignedRequest) -> (Result<Token, VaultError>, Data?) {
         guard let found = token(id: signature.tokenId), let key = VaultTrust.key(hash: found.hash) else {
-            return .failure(.unauthorized("That pass doesn't work here: it was revoked, or is for another base."))
-        }
-        guard abs(request.now.timeIntervalSince1970 - Double(signature.ts)) <= VaultRequestSignature.window else {
-            return .failure(VaultError(status: 401, code: "clock_skew",
-                                       message: "This Mac's clock and the home base's are more than 5 minutes apart, so the base refused the request. "
-                                           + "Turn on Set time automatically on both (System Settings › General › Date & Time)."))
+            return (.failure(.unauthorized("That pass doesn't work here: it was revoked, or is for another base.")), nil)
         }
         guard let body = request.bodySHA256?.lowercased(), VaultHash.isHex(body) else {
-            return .failure(.badRequest("Say the body's SHA-256 in \(VaultRequestSignature.bodyHeader) (64 hex characters): the signature covers it."))
+            return (.failure(.badRequest("Say the body's SHA-256 in \(VaultRequestSignature.bodyHeader) (64 hex characters): the signature covers it.")), nil)
         }
         guard signature.checks(key: key, method: request.method, target: request.target, bodySHA256: body, headers: request.headers) else {
-            return .failure(.unauthorized("That request's signature doesn't check: it was changed on the way, or signed with another pass."))
+            return (.failure(.unauthorized("That request's signature doesn't check: it was changed on the way, or signed with another pass.")), nil)
+        }
+        guard abs(request.now.timeIntervalSince1970 - Double(signature.ts)) <= VaultRequestSignature.window else {
+            return (.failure(VaultError(status: 401, code: "clock_skew",
+                                        message: "This Mac's clock and the home base's are more than 5 minutes apart, so the base refused the request. "
+                                            + "Turn on Set time automatically on both (System Settings › General › Date & Time).")), key)
         }
         let seen = "\(found.id) \(signature.nonce)"
         let fresh: Bool = nonceLock.withLock {
@@ -254,10 +266,10 @@ public final class VaultTokens: @unchecked Sendable {
             return true
         }
         guard fresh else {
-            return .failure(VaultError(status: 401, code: "replayed",
-                                       message: "That request was already taken once (a copy of it was sent again), so the base refused it."))
+            return (.failure(VaultError(status: 401, code: "replayed",
+                                        message: "That request was already taken once (a copy of it was sent again), so the base refused it.")), key)
         }
-        return .success(noteUsed(found))
+        return (.success(noteUsed(found)), key)
     }
 
     // MARK: A device's own drive

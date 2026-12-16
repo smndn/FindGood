@@ -123,6 +123,89 @@ public struct VaultRequestSignature: Equatable, Sendable {
     }
 }
 
+// MARK: - Signed answers
+
+/// How the base signs its answer to a signed request, so FindGood's clients take nothing a relay made up or changed
+/// (docs/API.md, "Signed answers"):
+///
+///     X-FindGood-Answer: ts=<unix seconds>, sig=<hex>
+///
+/// where `sig` = HMAC-SHA256(K, `findgood-answer-v1 \n request nonce \n ts \n status \n SHA-256 of the body \n
+/// content-range:<value>`), K the key of the token that signed the request and the nonce that request's own. The body is
+/// the bytes this answer sends (a file part's own bytes for a Range answer), and `Content-Range` is covered because a
+/// client places a part by it. Only an answer to a request whose signature checked is signed (refusals after that too:
+/// off the clock, seen before, without the scope); anything else (an answer to an unsigned request, a refusal before
+/// the signature was checked) carries none, and FindGood's clients don't take it.
+public struct VaultAnswerSignature: Equatable, Sendable {
+    public static let header = "X-FindGood-Answer"
+    static let label = "findgood-answer-v1"
+
+    public var ts: Int64
+    public var sig: String
+
+    public init(ts: Int64, sig: String) { self.ts = ts; self.sig = sig }
+
+    /// What `sig` covers.
+    public static func message(nonce: String, ts: Int64, status: Int, bodySHA256: String, contentRange: String?) -> Data {
+        let range = (contentRange ?? "").trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+        return Data("\(label)\n\(nonce)\n\(ts)\n\(status)\n\(bodySHA256.lowercased())\ncontent-range:\(range)".utf8)
+    }
+
+    public static func make(key: Data, nonce: String, status: Int, bodySHA256: String, contentRange: String?, now: Date = Date()) -> VaultAnswerSignature {
+        let ts = Int64(now.timeIntervalSince1970.rounded(.down))
+        return VaultAnswerSignature(ts: ts, sig: VaultTrust.mac(key: key, message(nonce: nonce, ts: ts, status: status, bodySHA256: bodySHA256,
+                                                                                  contentRange: contentRange)))
+    }
+
+    /// Whether it was made with `key` for exactly this answer to the request with `nonce`.
+    public func checks(key: Data, nonce: String, status: Int, bodySHA256: String, contentRange: String?) -> Bool {
+        VaultTrust.same(sig.lowercased(), VaultTrust.mac(key: key, Self.message(nonce: nonce, ts: ts, status: status, bodySHA256: bodySHA256,
+                                                                               contentRange: contentRange)))
+    }
+
+    /// The header's value.
+    public var value: String { "ts=\(ts), sig=\(sig)" }
+
+    /// Reads `ts=…, sig=…` (any order); nil when it isn't one.
+    public static func parse(_ value: String?) -> VaultAnswerSignature? {
+        guard let value else { return nil }
+        var fields: [String: String] = [:]
+        for part in value.split(separator: ",") {
+            let kv = part.trimmingCharacters(in: .whitespaces).split(separator: "=", maxSplits: 1)
+            guard kv.count == 2 else { return nil }
+            fields[kv[0].lowercased()] = String(kv[1]).trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
+        }
+        guard let tsText = fields["ts"], let ts = Int64(tsText), let sig = fields["sig"], sig.count == 64, VaultHash.isHex(sig) else { return nil }
+        return VaultAnswerSignature(ts: ts, sig: sig.lowercased())
+    }
+}
+
+/// What the base needs to sign its answer to a request whose signature checked: that token's key and the request's nonce.
+public struct VaultAnswerKey: Sendable {
+    public var key: Data
+    public var nonce: String
+    public init(key: Data, nonce: String) { self.key = key; self.nonce = nonce }
+
+    /// `response` with its `X-FindGood-Answer` header, signed over its status, its body's SHA-256 (`.file` bodies need
+    /// `HTTPResponse.bodySHA256`, the SHA-256 of exactly the bytes they send; without it the answer goes unsigned) and
+    /// its `Content-Range`. A HEAD answer is signed over the body a GET would send.
+    func sign(_ response: HTTPResponse) -> HTTPResponse {
+        let hash: String?
+        switch response.body {
+        case .none: hash = VaultRequestSignature.emptyBodySHA256
+        case .data(let data): hash = VaultHash.data(data)
+        case .file: hash = response.bodySHA256
+        }
+        guard let hash else { return response }
+        var signed = response
+        signed.headers.removeAll { $0.0.lowercased() == VaultAnswerSignature.header.lowercased() }
+        let answer = VaultAnswerSignature.make(key: key, nonce: nonce, status: response.status, bodySHA256: hash,
+                                               contentRange: response.header("Content-Range").map(HTTPConnection.headerSafe))
+        signed.headers.append((VaultAnswerSignature.header, answer.value))
+        return signed
+    }
+}
+
 // MARK: - No redirects
 
 /// Every URLSession call FindGood makes to a base goes through here: a redirect is never followed (the task's delegate

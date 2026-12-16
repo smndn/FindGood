@@ -318,6 +318,10 @@ after pairing:
   code is the weak point (a recorded exchange can be broken by trying a million codes), so pair at home or over Tailscale.
   A Mac already paired refuses a base with another id (Forget first to set up a new base). A refusal nothing proves says
   "Couldn't confirm this is your home base. Check you're on your home network or Tailscale." and never "pair again".
+- **Signed answers.** The base signs every answer to a signed request (`X-FindGood-Answer`: HMAC under K over the
+  request's nonce, the status, the body's SHA-256 and `Content-Range`), and FindGood's clients take no answer it didn't
+  sign for that request: a forged change feed, export job, upload status or download is refused in FindGood's own words
+  (never the answer's), and a download's bytes from it aren't kept.
 - Receipts are signed with K, and kept sealed on the Mac (above). Pairing with an address off the local network,
   link-local and the tailnet shows a warning under the connection.
 

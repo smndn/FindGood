@@ -60,6 +60,8 @@ public final class VaultServer: @unchecked Sendable {
 
     public let configuration: Configuration
     public let service: VaultService
+    /// The SHA-256 of files and parts the base sends, for signing its answers (`VaultAnswerKey`).
+    let fileHashes = VaultFileHashes()
     private var http: HTTPServer?
     public private(set) var port: UInt16?
 
@@ -100,8 +102,10 @@ public final class VaultServer: @unchecked Sendable {
             let declared = request.header(route.bodyHashHeader)?.lowercased()
                 ?? (request.bodyBytes == 0 ? VaultRequestSignature.emptyBodySHA256 : nil)
             let signed = VaultTokens.SignedRequest(method: request.method, target: request.target, bodySHA256: declared, headers: request.headers)
-            let result: Result<VaultTokens.Token, VaultError> = header == nil && route.tokenOptional
-                ? .failure(.unauthorized()) : tokens.authorize(header, scope: scope, request: signed)
+            let (result, answerKey): (Result<VaultTokens.Token, VaultError>, VaultAnswerKey?) = header == nil && route.tokenOptional
+                ? (.failure(.unauthorized()), nil) : tokens.authenticate(header, scope: scope, request: signed)
+            // The signature checked: every answer to it is signed (`HTTPConnection.signed`), a refusal too.
+            request.answerKey = answerKey
             switch result {
             case .success(let token):
                 request.token = token
@@ -130,11 +134,24 @@ public final class VaultServer: @unchecked Sendable {
         let service = service
         let configuration = configuration
         var router = HTTPRouter()
+        let fileHashes = fileHashes
         func add(_ method: String, _ pattern: String, _ scope: VaultScope?, tokenOptional: Bool = false, limit: Int64? = nil, streams: Bool = false,
                  bodyHash: String = VaultRequestSignature.bodyHeader, beforeBody: (@Sendable (HTTPRequest) -> VaultError?)? = nil,
                  _ handler: @escaping @Sendable (HTTPRequest) async throws -> HTTPResponse) {
+            // A signed request's answer is signed over its body (`VaultAnswerKey`): a file's SHA-256 is the one the route
+            // knows for exactly those bytes, else it's read once here (and kept while the file stays as it is).
+            let signing: @Sendable (HTTPRequest) async throws -> HTTPResponse = { request in
+                var response: HTTPResponse
+                do { response = try await handler(request) } catch { response = .error(error) }
+                if request.answerKey != nil, response.bodySHA256 == nil, case .file(let url, let offset, let length) = response.body {
+                    do { response.bodySHA256 = try await fileHashes.sha256(url, offset: offset, length: length) } catch {
+                        response = .error(VaultError.notFound("That file isn't there any more."))
+                    }
+                }
+                return response
+            }
             router.add(HTTPRoute(method, pattern, scope: scope, tokenOptional: tokenOptional, bodyLimit: limit ?? configuration.jsonLimit, streamsBody: streams,
-                                 bodyHashHeader: bodyHash, beforeBody: beforeBody, handler: handler))
+                                 bodyHashHeader: bodyHash, beforeBody: beforeBody, handler: signing))
         }
         @Sendable func base(_ request: HTTPRequest) -> String? { request.header("host").map { "http://\($0)" } }
         @Sendable func clipId(_ request: HTTPRequest) -> String { request.params["id"] ?? "" }
@@ -189,8 +206,11 @@ public final class VaultServer: @unchecked Sendable {
         add("GET", "/v1/clips/{id}/transcript", .read) { request in .json(try await service.transcript(clipId(request))) }
         add("GET", "/v1/clips/{id}/original", .original) { request in
             let file = try service.original(clipId(request))
-            return .file(file, type: VaultService.contentType(file), range: request.header("range"),
-                         extraHeaders: [("Content-Disposition", Self.contentDisposition(file.lastPathComponent))])
+            var response = HTTPResponse.file(file, type: VaultService.contentType(file), range: request.header("range"),
+                                             extraHeaders: [("Content-Disposition", Self.contentDisposition(file.lastPathComponent))])
+            // The whole file: its known SHA-256, so it isn't read twice before it's sent.
+            if response.status == 200 { response.bodySHA256 = service.knownSHA256(clipId(request), file: file) }
+            return response
         }
         add("GET", "/v1/clips/{id}/preview", .preview) { request in
             let file = try await service.preview(clipId(request))
@@ -205,9 +225,12 @@ public final class VaultServer: @unchecked Sendable {
         add("GET", "/v1/jobs/{id}", .read) { request in .json(try await service.job(request.params["id"] ?? "")) }
         add("GET", "/v1/jobs/{id}/result", .original) { request in
             let id = request.params["id"] ?? ""
-            let (file, type) = try service.jobResult(id)
+            let (file, type, sha256) = try service.jobResult(id)
             // Kept until it is a day old, however it is read (in parts, again, resumed): never removed on a read.
-            return HTTPResponse.file(file, type: type, range: request.header("range"))
+            var response = HTTPResponse.file(file, type: type, range: request.header("range"))
+            // The whole export: the SHA-256 the job worked out when it made it.
+            if response.status == 200 { response.bodySHA256 = sha256 }
+            return response
         }
         add("POST", "/v1/clips/{id}/usage", .suggest) { request in
             .json(try await service.recordUse(clipId(request), try request.json(VaultUsageRequest.self)))

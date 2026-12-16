@@ -243,8 +243,9 @@ public struct HTTPUploadEndpoint: UploadEndpoint {
         if json { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         else if body != nil { request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type") }
         for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
+        let signature: VaultRequestSignature?
         do {
-            try proof?.sign(&request, bodySHA256: bodySHA256 ?? body.map(VaultHash.data) ?? VaultRequestSignature.emptyBodySHA256)
+            signature = try proof?.sign(&request, bodySHA256: bodySHA256 ?? body.map(VaultHash.data) ?? VaultRequestSignature.emptyBodySHA256)
         } catch let error as VaultError {
             throw UploadError.transient(error.message)
         }
@@ -262,6 +263,13 @@ public struct HTTPUploadEndpoint: UploadEndpoint {
         } catch {
             proof?.forget()
             throw UploadError.transient("Can't reach the home base (\(error.localizedDescription)).")
+        }
+        // Only the base's own answer to this request counts (its status, its receipt, its words): anything else is made
+        // up or changed on the way. The trip waits, and the base is proved again before the next try.
+        if let proof, let signature {
+            do { try proof.accept(response, body: data, for: signature) } catch let error as VaultError {
+                throw UploadError.transient(error.message)
+            }
         }
         let code = response.statusCode
         if (200..<300).contains(code) {

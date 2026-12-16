@@ -96,7 +96,7 @@ final class VaultTrustRound3Tests: XCTestCase {
     }
 
     /// Sends `request` on to `base` as it came (its method, path, query, headers and body, or `body` instead), and answers
-    /// with what the base said.
+    /// with what the base said, its headers included (a faithful relay: the base's signed answer goes back as it was).
     static func forward(_ request: HTTPRequest, to base: URL, body: Data? = nil, headers extra: [String: String] = [:]) async throws -> HTTPResponse {
         var components = URLComponents(url: base, resolvingAgainstBaseURL: false)!
         components.path = request.path
@@ -111,8 +111,13 @@ final class VaultTrustRound3Tests: XCTestCase {
         let relay = URLSession(configuration: .ephemeral)
         let (data, response) = request.method == "GET" ? try await relay.data(for: out) : try await relay.upload(for: out, from: payload)
         let http = response as! HTTPURLResponse
-        return HTTPResponse(status: http.statusCode, headers: [("Content-Type", http.value(forHTTPHeaderField: "Content-Type") ?? "application/json")],
-                            body: .data(data))
+        var headers: [(String, String)] = []
+        for (name, value) in http.allHeaderFields {
+            guard let name = name as? String, let value = value as? String,
+                  !["content-length", "connection", "keep-alive", "transfer-encoding"].contains(name.lowercased()) else { continue }
+            headers.append((name, value))
+        }
+        return HTTPResponse(status: http.statusCode, headers: headers, body: .data(data))
     }
 
     func createRequest(_ id: String, bytes: Data, batch: String = "bat_one", destination: String = "MAY-26/X/iPhone/IMG_1.MOV") -> UploadCreateRequest {

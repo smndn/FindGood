@@ -643,7 +643,8 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
         return job
     }
 
-    func jobResult(_ id: String) throws -> (URL, String) {
+    /// A finished export's file, its content type, and the SHA-256 the job worked out for it.
+    func jobResult(_ id: String) throws -> (URL, String, String?) {
         guard let job = jobs.job(id) else { throw VaultError.notFound("No job \(id.prefix(60)) on this base.") }
         guard job.state == .done, let file = jobs.resultFile(id), let type = job.result?.contentType else {
             throw VaultError.conflict(job.state == .failed ? "That job failed: \(job.problem ?? "no reason given")." : "That job isn't finished yet.")
@@ -652,7 +653,17 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
         guard FileManager.default.fileExists(atPath: file.path) else {
             throw VaultError(status: 410, code: "gone", message: "That export has expired (results are kept for a day). Ask for it again.")
         }
-        return (file, type)
+        return (file, type, job.result?.sha256)
+    }
+
+    /// The SHA-256 the base already knows for clip `id`'s original at `file`, without reading it: what its background
+    /// check found for the file as it is now, else the record's own when the file is the size the record says. Nil when
+    /// neither (the file is then read once to sign the answer, `VaultFileHashes`).
+    func knownSHA256(_ id: String, file: URL) -> String? {
+        if let checked = verifier.known(id, file: file) { return checked }
+        guard let (_, record) = try? find(id), let sha = record.sha256, VaultHash.isHex(sha),
+              let size = VaultVerifier.stamp(file)?.bytes, size == record.source.byteSize else { return nil }
+        return sha.lowercased()
     }
 
     // MARK: Writes the API allows

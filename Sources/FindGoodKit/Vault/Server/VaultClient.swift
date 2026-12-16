@@ -90,11 +90,15 @@ public final class VaultClient: VaultCalls, @unchecked Sendable {
         return try await send(request, body: try VaultJSON.encoder.encode(json), as: type)
     }
 
+    /// Sends `request` signed (with a token) and takes the answer only when the base signed it for this request
+    /// (`VaultBaseProof.accept`): a made-up or changed answer throws `not_your_base` in FindGood's own words.
     func raw(_ request: URLRequest, body: Data? = nil) async throws -> (Data, HTTPURLResponse) {
         try await proveBase()
         var request = request
-        try proof?.sign(&request, bodySHA256: body.map(VaultHash.data) ?? VaultRequestSignature.emptyBodySHA256)
-        return try await sent { try await VaultHTTP.send(self.session, request, body: body) }
+        let signature = try proof?.sign(&request, bodySHA256: body.map(VaultHash.data) ?? VaultRequestSignature.emptyBodySHA256)
+        let (data, response) = try await sent { try await VaultHTTP.send(self.session, request, body: body) }
+        if let proof, let signature { try proof.accept(response, body: data, for: signature) }
+        return (data, response)
     }
 
     /// Runs a send: a redirect, or a call that couldn't reach the base, means the network may have changed, so the
@@ -290,7 +294,9 @@ public final class VaultClient: VaultCalls, @unchecked Sendable {
         } else if have > 0 {
             request.setValue("bytes=\(first)-", forHTTPHeaderField: "Range")
         }
-        try proof?.sign(&request)
+        // The base may read a file it has no hash for before it answers (to sign it): give it time.
+        request.timeoutInterval = max(request.timeoutInterval, 300)
+        let signature = try proof?.sign(&request)
         let delegate = RangeDownload(file: file, offset: have, expectedStart: first, progress: progress)
         let downloads = URLSession(configuration: session.configuration, delegate: delegate, delegateQueue: nil)
         defer { downloads.finishTasksAndInvalidate() }
@@ -298,12 +304,22 @@ public final class VaultClient: VaultCalls, @unchecked Sendable {
         do { try await delegate.run(downloads.dataTask(with: request)) } catch {
             // The network may have changed: prove the base again before anything goes out next.
             proof?.forget()
+            // What arrived of an answer that stopped part way was never signed for: kept to pick up from only when the
+            // whole file's SHA-256 is checked at the end.
+            if signature != nil, expectedSHA256 == nil { delegate.discardThisAnswer() }
             throw error
         }
         let seconds = Date().timeIntervalSince(started)
         if let status = delegate.status, (300..<400).contains(status) {
             proof?.forget()
             throw VaultHTTP.redirected(host: base.host ?? base.absoluteString, status: status)
+        }
+        // Only the base's own answer to this request counts: anything else is thrown away, in FindGood's own words.
+        if let proof, let signature, let status = delegate.status,
+           !proof.answerChecks(status: status, header: delegate.answer, contentRange: delegate.contentRange, bodySHA256: delegate.bodySHA256, for: signature) {
+            delegate.discardThisAnswer()
+            proof.forget()
+            throw VaultBaseProof.unconfirmed
         }
         if let status = delegate.status, !(200..<300).contains(status) {
             if status == 401 { proof?.forget() }
@@ -341,8 +357,10 @@ public final class VaultClient: VaultCalls, @unchecked Sendable {
     func uploadFile(_ request: URLRequest, file: URL, bodySHA256: String) async throws -> (Data, HTTPURLResponse) {
         try await proveBase()
         var request = request
-        try proof?.sign(&request, bodySHA256: bodySHA256)
-        return try await sent({ try await VaultHTTP.send(self.session, request, file: file) }, what: file.lastPathComponent)
+        let signature = try proof?.sign(&request, bodySHA256: bodySHA256)
+        let (data, response) = try await sent({ try await VaultHTTP.send(self.session, request, file: file) }, what: file.lastPathComponent)
+        if let proof, let signature { try proof.accept(response, body: data, for: signature) }
+        return (data, response)
     }
 
     static func copy(_ file: URL, range: Range<Int64>, to destination: URL) throws {
@@ -374,11 +392,28 @@ final class RangeDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable
     private(set) var transferred: Int64 = 0
     private(set) var errorBody = Data()
     private(set) var totalFromContentRange: Int64?
+    /// The answer's `X-FindGood-Answer` and `Content-Range`, for checking it's the base's own (`VaultBaseProof`).
+    private(set) var answer: String?
+    private(set) var contentRange: String?
+    private var hasher = ContentHash.Running()
     private var total: Int64?
     private var base: Int64 = 0
     private var started = Date()
     private var lastReport = Date.distantPast
     private var problem: Error?
+
+    /// The SHA-256 of the body this answer brought: the bytes written for a 2xx, else the error's body.
+    var bodySHA256: String { handleOpened ? hasher.hex : VaultHash.data(errorBody) }
+    private var handleOpened = false
+
+    /// Takes the file back to how it was before this answer (the bytes it had for a 206, nothing for a 200 that started
+    /// it again), when bytes of this answer were written.
+    func discardThisAnswer() {
+        guard handleOpened, let handle = try? FileHandle(forWritingTo: file) else { return }
+        defer { try? handle.close() }
+        try? handle.truncate(atOffset: UInt64(base))
+        transferred = 0
+    }
 
     init(file: URL, offset: Int64, expectedStart: Int64, progress: (@Sendable (VaultTransferProgress) -> Void)?) {
         self.file = file; self.offset = offset; self.expectedStart = expectedStart; self.progress = progress
@@ -402,6 +437,8 @@ final class RangeDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable
         guard let http = response as? HTTPURLResponse else { completionHandler(.cancel); return }
         status = http.statusCode
         let contentRange = http.value(forHTTPHeaderField: "Content-Range")
+        self.contentRange = contentRange
+        answer = http.value(forHTTPHeaderField: VaultAnswerSignature.header)
         if let contentRange, let slash = contentRange.lastIndex(of: "/") { totalFromContentRange = Int64(contentRange[contentRange.index(after: slash)...]) }
         guard (200..<300).contains(http.statusCode) else { completionHandler(.allow); return }
         do {
@@ -420,6 +457,7 @@ final class RangeDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable
                 base = 0
             }
             self.handle = handle
+            handleOpened = true
             let length = http.expectedContentLength
             total = length >= 0 ? base + length : nil
             started = Date()
@@ -431,8 +469,9 @@ final class RangeDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard let handle else { errorBody.append(data.prefix(64 << 10)); return }
+        guard let handle else { errorBody.append(data.prefix(max(0, (64 << 10) - errorBody.count))); return }
         do { try handle.write(contentsOf: data) } catch { problem = error; dataTask.cancel(); return }
+        hasher.update(data)
         transferred += Int64(data.count)
         let now = Date()
         if let progress, now.timeIntervalSince(lastReport) > 0.25 {

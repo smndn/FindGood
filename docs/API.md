@@ -407,31 +407,56 @@ the trip uploads' `HTTPUploadEndpoint`, `findgood mcp` with `FINDGOOD_URL`, the 
 
 1. **Never send the token.** After pairing, every request is [signed](#signed-requests) with K = SHA-256(token). A relay
    or impostor that sees a request learns neither the token nor K, so it can't sign a request or a receipt of its own;
-   it can't change a request (the signature covers method, path, query and body) or send it again (time and nonce).
-2. **Never follow a redirect.** Every vault session's task refuses redirects, and a 3xx, or an answer from another
+   it can't change a request (the signature covers method, path, query, body and the headers the base acts on) or send
+   it again (time and nonce).
+2. **Take only the base's own answers.** The base signs every answer to a signed request ([below](#signed-answers)), and
+   the clients take no answer it didn't sign for that very request: the change feed, export jobs and their files,
+   resolve, upload status and receipts, downloads and every other call. An answer made up or changed on the way is
+   refused with `not_your_base` in FindGood's own words, never the answer's, and nothing of it is kept (a download's
+   bytes from it are thrown away).
+3. **Never follow a redirect.** Every vault session's task refuses redirects, and a 3xx, or an answer from another
    address than asked, is `not_your_base` in plain words with nothing more sent. (Round 3's F1: an impostor redirected
    the hello to the real base, was taken as proved, and then got the bearer token.)
-3. **Pin the base.** At pairing the base says its `baseId`; the app keeps it with the address (`PairedBase.baseId`), and
+4. **Pin the base.** At pairing the base says its `baseId`; the app keeps it with the address (`PairedBase.baseId`), and
    a Mac already paired refuses to pair with a base that has another id (Forget first, to set up a new base). A pairing
    from before ids is pinned to the id of the first good hello.
-4. **Prove it before anything goes out.** To a base not proved in the last two minutes on this network path (an
+5. **Prove it before anything goes out.** To a base not proved in the last two minutes on this network path (an
    `NWPathMonitor` change forgets every proof), or since a call that couldn't get through, was redirected or was refused,
    the client sends `POST /v1/hello` with a fresh nonce, and checks the `proof` with K and the `baseId` against the pinned
    one. On a mismatch it stops with `not_your_base`, in plain words, having sent nothing else. Trip uploads wait and try
    again (the trip stays queued). A refusal nothing proves (a 401 to the hello, or to a call) says "Couldn't confirm this
    is your home base. Check you're on your home network or Tailscale." and never tells Simon to pair again (pairing
    through an impostor would pin it).
-5. **Count only signed receipts.** `ClearanceBook.add(_:key:)` keeps a receipt only when its `signature` checks with the
+6. **Count only signed receipts.** `ClearanceBook.add(_:key:)` keeps a receipt only when its `signature` checks with the
    uploading token's K (`UploadEndpoint.receiptKey`), and what it keeps on disk it seals with this Mac's own key (in the
    Keychain), reading back at launch only what that seal checks. Neither a device echoing the app's own hashes back nor a
    file dropped into the receipts folder can make Safe to clear appear.
-6. **Warn about the address.** Pairing with an address that is neither on a private network (10/8, 172.16/12,
+7. **Warn about the address.** Pairing with an address that is neither on a private network (10/8, 172.16/12,
    192.168/16, fc00::/7, a `.local` or one-word name), link-local (169.254/16, fe80::/10), this Mac, nor Tailscale
    (100.64/10, `fd7a:115c:a1e0::/48`, `*.ts.net`) shows a warning under the connection (`VaultTrust.addressWarning`).
 
-What it doesn't do: encrypt. Footage crosses the network in plain HTTP (a relay can read it, though not change it or
-make the base's receipts); away from home, use the base's Tailscale address (encrypted by Tailscale). An `app` token
-sent as Bearer crosses as it is, so keep those to Tailscale or the base itself.
+What it doesn't do: encrypt. Footage and answers cross the network in plain HTTP, so anything in the path can read
+them. FindGood's own clients notice a change (requests and answers are both signed, so a changed one is refused), but a
+relay can still read everything, and can keep a request from arriving. Away from home, use the base's Tailscale address
+(encrypted by Tailscale). An `app` token sent as Bearer crosses as it is and its answers aren't signed, so keep those to
+Tailscale or the base itself.
+
+### Signed answers
+
+```
+X-FindGood-Answer: ts=<unix seconds>, sig=<64 hex>
+```
+
+- `sig` = hex HMAC-SHA256(K, `findgood-answer-v1` `\n` the request's nonce `\n` `ts` `\n` status `\n` SHA-256 of the
+  answer's body `\n` `content-range:<value>`), K the key of the token that signed the request, the `Content-Range` value
+  empty when there is none.
+- Every answer to a request whose signature checked carries one, refusals included (no scope, `clock_skew`,
+  `replayed`, a body that isn't the one signed, a drive that's full), so their words can be shown. An answer to an
+  unsigned request (Bearer, no token) or to a signature that doesn't check carries none.
+- A file's body is the bytes this answer sends: a Range answer (206) is signed over that part's own bytes and its
+  `Content-Range`. A whole export is signed with the SHA-256 its job worked out, a whole original with the one the base
+  already knows; anything else is read once to sign it (and kept while the file stays the same), so a large file the
+  base has no hash for yet can take a while to start.
 
 ## Pairing
 

@@ -328,6 +328,67 @@ final class VaultTrustRound4Tests: XCTestCase {
         XCTAssertEqual(((try? Data(contentsOf: file)) ?? Data()).count, 0, "the changed bytes were kept")
     }
 
+    /// What the base signs: an answer to a signed request (over the request's nonce, the status, the body that went and
+    /// its Content-Range; a Range part over that part's own bytes), a refusal after the signature checked (no scope, off
+    /// the clock), and nothing for a request it can't tie to a key (Bearer, a signature that doesn't check).
+    func testTheBaseSignsItsAnswersToSignedRequestsOnly() async throws {
+        let bytes = Data((0..<6000).map { UInt8(truncatingIfNeeded: $0 &* 7) })
+        let (base, tokens) = try await makeBase()
+        let id = try clip(bytes)
+        let (secret, token) = try tokens.add(name: "Laptop", scopes: [.read, .original], kind: .device)
+        let key = VaultTrust.key(token: secret)
+        func send(_ path: String, range: String? = nil, now: Date = Date(), key signingKey: Data? = nil) async throws -> (HTTPURLResponse, Data, VaultRequestSignature) {
+            var request = URLRequest(url: base.appendingPathComponent(path))
+            if let range { request.setValue(range, forHTTPHeaderField: "Range") }
+            let signature = VaultRequestSignature.sign(&request, key: signingKey ?? key, tokenId: token.id, bodySHA256: VaultRequestSignature.emptyBodySHA256, now: now)
+            let (data, response) = try await session.data(for: request)
+            return (response as! HTTPURLResponse, data, signature)
+        }
+        func checks(_ response: HTTPURLResponse, _ data: Data, _ signature: VaultRequestSignature) -> Bool {
+            guard let answer = VaultAnswerSignature.parse(response.value(forHTTPHeaderField: VaultAnswerSignature.header)) else { return false }
+            return answer.checks(key: key, nonce: signature.nonce, status: response.statusCode, bodySHA256: VaultHash.data(data),
+                                 contentRange: response.value(forHTTPHeaderField: "Content-Range"))
+        }
+        let (whole, wholeData, wholeSig) = try await send("v1/clips/\(id)/original")
+        XCTAssertEqual(whole.statusCode, 200)
+        XCTAssertTrue(checks(whole, wholeData, wholeSig))
+        let (part, partData, partSig) = try await send("v1/clips/\(id)/original", range: "bytes=100-1099")
+        XCTAssertEqual(part.statusCode, 206)
+        XCTAssertEqual(partData, bytes[100..<1100])
+        XCTAssertTrue(checks(part, partData, partSig), "a part's answer isn't signed over that part")
+        // The same answer for another stretch, or with another Content-Range, doesn't check.
+        let answer = try XCTUnwrap(VaultAnswerSignature.parse(part.value(forHTTPHeaderField: VaultAnswerSignature.header)))
+        XCTAssertFalse(answer.checks(key: key, nonce: partSig.nonce, status: 206, bodySHA256: VaultHash.data(partData), contentRange: "bytes 0-999/6000"))
+        XCTAssertFalse(answer.checks(key: key, nonce: wholeSig.nonce, status: 206, bodySHA256: VaultHash.data(partData),
+                                     contentRange: part.value(forHTTPHeaderField: "Content-Range")))
+
+        // Refused after the signature checked: signed (the client shows the base's own words).
+        let (noScope, noScopeData, noScopeSig) = try await send("v1/clips/\(id)/preview")
+        XCTAssertEqual(noScope.statusCode, 403)
+        XCTAssertTrue(checks(noScope, noScopeData, noScopeSig))
+        let (skewed, skewedData, skewedSig) = try await send("v1/libraries", now: Date().addingTimeInterval(-3600))
+        XCTAssertEqual(skewed.statusCode, 401)
+        XCTAssertTrue(checks(skewed, skewedData, skewedSig), "a clock-skew refusal to a good signature isn't signed")
+        // Nothing ties these to a key: unsigned.
+        let (wrong, _, _) = try await send("v1/libraries", key: VaultTrust.key(token: "fgt_someoneelse"))
+        XCTAssertEqual(wrong.statusCode, 401)
+        XCTAssertNil(wrong.value(forHTTPHeaderField: VaultAnswerSignature.header))
+        let app = try tokens.add(name: "CutGood", scopes: [.read]).secret
+        var bearer = URLRequest(url: base.appendingPathComponent("v1/libraries"))
+        bearer.setValue("Bearer \(app)", forHTTPHeaderField: "Authorization")
+        let (_, bearerResponse) = try await session.data(for: bearer)
+        XCTAssertEqual((bearerResponse as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertNil((bearerResponse as? HTTPURLResponse)?.value(forHTTPHeaderField: VaultAnswerSignature.header))
+
+        // FindGood's own client takes the base's answers: a whole file, a part, and a resumed download.
+        let mac = try await pairedMac(base, tokens)
+        let file = root.appendingPathComponent("got.mov")
+        _ = try await client(base, mac).download(clip: id, to: file, range: 0..<2000)
+        let resumed = try await client(base, mac).download(clip: id, to: file, resume: true, expectedSHA256: VaultHash.data(bytes))
+        XCTAssertEqual(try Data(contentsOf: resumed.file), bytes)
+        XCTAssertEqual(resumed.transferred, 4000)
+    }
+
     /// A relay answers an upload's status itself ("filed"): refused, in FindGood's own words.
     func testAForgedUploadStatusIsRefused() async throws {
         let (base, tokens) = try await makeBase()
