@@ -130,9 +130,10 @@ struct VaultBackupSettings: View {
                     Text(progress.headline).font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(progress.phase == .dailyLimit ? Tone.amber : .primary)
                     Spacer()
-                    if progress.phase != .running && progress.phase != .paused && progress.phase != .caughtUp {
-                        Button("Start the Backup") { model.service.start() }
-                            .controlSize(.small)
+                    if case .idle = progress.phase {
+                        Button("Start the Backup") { model.service.start() }.controlSize(.small)
+                    } else if case .problem = progress.phase {
+                        Button("Try Again") { model.service.start() }.controlSize(.small)
                     }
                     Button(progress.phase == .paused ? "Resume" : "Pause") { model.service.setPaused(progress.phase != .paused) }
                         .controlSize(.small)

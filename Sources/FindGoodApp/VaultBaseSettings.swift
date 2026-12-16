@@ -81,7 +81,7 @@ struct VaultBaseSettings: View {
                 }
             }
             LabeledContent("Base state folder") {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     VStack(alignment: .trailing, spacing: 1) {
                         Text(model.stateFolder ?? "Default (Application Support)")
                             .font(.system(size: 12, design: model.stateFolder == nil ? .default : .monospaced))
@@ -92,6 +92,7 @@ struct VaultBaseSettings: View {
                                 .font(.system(size: 10.5)).foregroundStyle(.secondary)
                         }
                     }
+                    .frame(maxWidth: 210, alignment: .trailing)
                     Button("Choose…") { chooseStateFolder() }.controlSize(.small)
                         .help("Holds export files, upload scratch and the backup log. Pick an external SSD to save space on this Mac's drive.")
                     if model.stateFolder != nil {
@@ -132,27 +133,35 @@ struct VaultBaseSettings: View {
                 Text("Nothing yet. Add a device below.").foregroundStyle(.secondary)
             }
             ForEach(model.clients) { client in
-                HStack(spacing: 12) {
-                    Image(systemName: client.symbol).font(.system(size: 15)).foregroundStyle(Tone.ink.opacity(0.75))
-                        .frame(width: 32, height: 32)
-                        .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(client.name).font(.system(size: 13, weight: .semibold))
-                        Text(VaultWords.scopes(client.scopes)).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
-                        if let drive = client.driveName ?? client.driveId {
-                            Label("Travel drive: \(drive)", systemImage: "externaldrive")
-                                .font(.system(size: 11)).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 12) {
+                        Image(systemName: client.symbol).font(.system(size: 15)).foregroundStyle(Tone.ink.opacity(0.75))
+                            .frame(width: 32, height: 32)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(client.name).font(.system(size: 13, weight: .semibold))
+                            Text(VaultWords.scopes(client.scopes)).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
                         }
+                        Spacer(minLength: 8)
+                        Text(client.lastSeen.map { VaultWords.ago($0).vaultSentence } ?? "Never").font(.system(size: 11)).foregroundStyle(.secondary)
+                            .help("Last seen")
+                        Button("Remove") { model.service.remove(client: client.id) }.controlSize(.small)
+                            .help("It will need a new code to connect again")
                     }
-                    Spacer(minLength: 8)
-                    Text(client.lastSeen.map { VaultWords.ago($0).vaultSentence } ?? "Never").font(.system(size: 11)).foregroundStyle(.secondary)
-                        .help("Last seen")
-                    if model.isBase && model.isAdmin && (client.driveId != nil || (client.kind == .mac && !model.mirrorDrives.isEmpty)) {
-                        Button("Move to another drive…") { rebinding = client }.controlSize(.small)
-                            .help("Bind this device to a different travel drive, or let it pick the next drive it syncs with")
+                    if client.driveId != nil || (model.isBase && model.isAdmin && client.kind == .mac && !model.mirrorDrives.isEmpty) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "externaldrive").font(.system(size: 11)).foregroundStyle(.secondary)
+                            Text("Travel drive: \(client.driveName ?? client.driveId ?? "Not bound yet")")
+                                .font(.system(size: 11)).foregroundStyle(.secondary)
+                                .lineLimit(1).truncationMode(.middle)
+                            Spacer(minLength: 8)
+                            if model.isBase && model.isAdmin {
+                                Button("Move to another drive…") { rebinding = client }.controlSize(.small)
+                                    .help("Bind this device to a different travel drive, or let it pick the next drive it syncs with")
+                            }
+                        }
+                        .padding(.leading, 44)
                     }
-                    Button("Remove") { model.service.remove(client: client.id) }.controlSize(.small)
-                        .help("It will need a new code to connect again")
                 }
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel("\(client.name). \(VaultWords.scopes(client.scopes)). Last seen \(client.lastSeen.map { VaultWords.ago($0) } ?? "never").")
