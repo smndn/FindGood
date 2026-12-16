@@ -36,8 +36,11 @@ public enum RoutePlanner {
         }
 
         for copy in copies {
+            // By the path's words only (`..` and absolute paths still refused): planning touches no disk, not even a
+            // sleeping RAID's folders. A route only says where the bytes can be read; whether a copy counts is
+            // `LocationVerifier`'s to say, and it does look at links.
             guard let location = byId[copy.at], location.kind == .volume, let root = mountedAt[location.id],
-                  let file = try? location.url(for: record, root: root) else { continue }
+                  let file = try? location.urlByWords(for: record, root: root) else { continue }
             candidates.append(Candidate(route: VaultRoute(kind: .local, locationId: location.id, address: file.path, canSendSection: true,
                                                           bytes: part, estimatedSeconds: estimate(.local, location.id, part)),
                                         verified: copy.verified != nil && record.sha256 != nil,

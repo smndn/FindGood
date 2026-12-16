@@ -36,7 +36,12 @@ public enum ContentHash {
     /// The hash and how many bytes were read.
     public static func digest(of url: URL, progress: ((_ done: Int64, _ total: Int64) -> Void)? = nil,
                               stop: (() -> Bool)? = nil) throws -> (sha256: String, bytes: Int64) {
-        let reader = try FileReader(url)
+        try digest(of: try FileReader(url), progress: progress, stop: stop)
+    }
+
+    /// The same, from a reader already open (a file its caller opened and checked: `FileReader(descriptor:url:)`).
+    public static func digest(of reader: FileReader, progress: ((_ done: Int64, _ total: Int64) -> Void)? = nil,
+                              stop: (() -> Bool)? = nil) throws -> (sha256: String, bytes: Int64) {
         while try reader.next() {
             if Task.isCancelled || stop?() == true { throw CancellationError() }
             progress?(reader.done, reader.total)
@@ -91,11 +96,17 @@ public enum ContentHash {
         private let buffer: UnsafeMutableRawPointer
 
         /// Opens the file for reading only. Throws for one that can't be opened or isn't a plain file.
-        public init(_ url: URL, pieceSize: Int? = nil) throws {
-            self.url = url
-            self.pieceSize = pieceSize.map { max(1, $0) }
+        public convenience init(_ url: URL, pieceSize: Int? = nil) throws {
             let fd = Darwin.open(url.path, O_RDONLY | O_CLOEXEC)
             guard fd >= 0 else { throw FindGoodError.unreadable(url.path) }
+            try self.init(descriptor: fd, url: url, pieceSize: pieceSize)
+        }
+
+        /// Reads a file its caller already opened (and checked: `LocationVerifier` reads the very file it looked at).
+        /// Takes `fd` over: it is closed when the reader goes, or now when it isn't a plain file (thrown).
+        public init(descriptor fd: Int32, url: URL, pieceSize: Int? = nil) throws {
+            self.url = url
+            self.pieceSize = pieceSize.map { max(1, $0) }
             var info = stat()
             guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
                 Darwin.close(fd)

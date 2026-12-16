@@ -61,9 +61,12 @@ the RAID, the mirror (Copier already copies to the same relative path) and the D
 
 As built (`Vault/Identity/`): reading never writes. A `library.json` from before the vault has no `id` until FindGood
 next writes it (`label`, `Library.ensureIdentity()`, `rename(to:)`, `setOrg`), under a lock on `.findgood` so two
-processes never make two ids. `LocationVerifier` sets a record's `sha256` from the master's copy only when that file is
-the right size and has the clip's `fg1-` fingerprint; any other copy read before then keeps its own hash, unverified. A
-link is never a copy. `findgood vault-init --library <folder> [--org …] [--name …] [--master <root>] [--master-uuid …]
+processes never make two ids (`label` takes the same lock). `LocationVerifier` sets a record's `sha256` from the master's
+copy only when that file is the right size and has the clip's `fg1-` fingerprint; any other copy read before then keeps
+its own hash, unverified. A link is never a copy, and neither is a file reached through a linked folder that leads out of
+its location (`VaultPath.file` refuses such a path; the verifier checks the real place of the file it opened and reads
+that very file) nor one file reached two ways (the same device and inode: a hard link, a folder linked into the RAID, a
+root that is the master's): that copy is `sameFile` and doesn't count, and the master's copy always does. `findgood vault-init --library <folder> [--org …] [--name …] [--master <root>] [--master-uuid …]
 [--yes]` brings a library in (a dry run without `--yes`); see `docs/RECORD_FORMAT.md` for the fields.
 
 Revisions (`Vault/Identity/Revisions.swift`): the base counts in `.findgood/revision.json`, which names the folder
@@ -71,7 +74,8 @@ it claimed (its real path and drive UUID). `Library.save`/`write` on that folder
 changed the library's next revision, under a `flock` on the catalog folder (the counter is written first, so a number
 can be skipped but never given twice). Anywhere else (a mirror, a copied folder) a save writes `rev` as the record
 has it: mirrors never count. `VaultServer.start` claims every library it serves (`ensureIdentity` + `claimRevisions`).
-A record from before the base counted has no `rev` and counts as 0.
+A record from before the base counted has no `rev` and counts as 0. `Library.update(id)` reads, changes and writes a
+record as one step under that lock, so a use recorded by the base and one by the CLI at the same moment are both kept.
 
 ## Routes
 

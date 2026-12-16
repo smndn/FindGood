@@ -162,17 +162,31 @@ public final class HTTPServer: @unchecked Sendable {
         }
     }
 
-    /// This Mac, the local network or Tailscale: loopback, 10/8, 172.16/12, 192.168/16, 169.254/16, Tailscale's
-    /// 100.64/10, and IPv6 loopback, link-local and unique-local (Tailscale's fd7a:…). Everything else is the internet.
+    /// This Mac, the local network or Tailscale, judged by the address's bytes (never its text, where `fc::1` reads like
+    /// `fc00::`): IPv4 loopback 127/8, private 10/8, 172.16/12 and 192.168/16, link-local 169.254/16 and Tailscale's
+    /// 100.64/10; IPv6 loopback `::1`, link-local fe80::/10 and unique-local fc00::/7 (Tailscale's fd7a:115c:a1e0::/48 is
+    /// in it); an IPv4 address carried in IPv6 (`::ffff:a.b.c.d`) as itself. A zone (`%en0`) is ignored. Everything else
+    /// (the internet, and anything that isn't an address) is refused.
     public static func isNearby(_ address: String) -> Bool {
-        if address.contains(":") {
-            let lower = address.lowercased()
-            return lower == "::1" || lower.hasPrefix("fe8") || lower.hasPrefix("fe9") || lower.hasPrefix("fea") || lower.hasPrefix("feb")
-                || lower.hasPrefix("fc") || lower.hasPrefix("fd")
+        let text = address.split(separator: "%", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        var v4 = in_addr()
+        if inet_pton(AF_INET, text, &v4) == 1 {
+            return isNearbyIPv4(withUnsafeBytes(of: v4.s_addr) { Array($0) })
         }
-        let parts = address.split(separator: ".").compactMap { Int($0) }
-        guard parts.count == 4 else { return false }
-        switch (parts[0], parts[1]) {
+        var v6 = in6_addr()
+        guard inet_pton(AF_INET6, text, &v6) == 1 else { return false }
+        let b = withUnsafeBytes(of: v6) { Array($0) }
+        guard b.count == 16 else { return false }
+        if b[0..<10].allSatisfy({ $0 == 0 }), b[10] == 0xff, b[11] == 0xff { return isNearbyIPv4(Array(b[12..<16])) }
+        if b[0..<15].allSatisfy({ $0 == 0 }), b[15] == 1 { return true }   // ::1
+        if b[0] == 0xfe, b[1] & 0xc0 == 0x80 { return true }                // fe80::/10
+        return b[0] & 0xfe == 0xfc                                          // fc00::/7
+    }
+
+    /// The four bytes of an IPv4 address, in order.
+    static func isNearbyIPv4(_ b: [UInt8]) -> Bool {
+        guard b.count == 4 else { return false }
+        switch (b[0], b[1]) {
         case (127, _), (10, _), (192, 168), (169, 254): return true
         case (172, 16...31): return true
         case (100, 64...127): return true
@@ -401,7 +415,7 @@ final class HTTPConnection: @unchecked Sendable {
     private func send(_ response: HTTPResponse, method: String, keepAlive: Bool, spooled: URL?, drain: Int64 = 0) {
         var head = "HTTP/1.1 \(response.status) \(HTTPResponse.reason(response.status))\r\n"
         for (name, value) in response.headers where !["content-length", "connection"].contains(name.lowercased()) {
-            head += "\(name): \(value)\r\n"
+            head += "\(Self.headerSafe(name)): \(Self.headerSafe(value))\r\n"
         }
         head += "Content-Length: \(response.bodyLength)\r\n"
         head += "Connection: \(keepAlive ? "keep-alive" : "close")\r\n\r\n"
@@ -422,6 +436,13 @@ final class HTTPConnection: @unchecked Sendable {
                 }
             }
         })
+    }
+
+    /// A header name or value as it may go on the wire: control characters (CR and LF above all, which would end the
+    /// header and start another) are dropped. Tabs stay.
+    static func headerSafe(_ text: String) -> String {
+        guard text.unicodeScalars.contains(where: { ($0.value < 0x20 && $0 != "\t") || $0.value == 0x7f }) else { return text }
+        return String(String.UnicodeScalarView(text.unicodeScalars.filter { !(($0.value < 0x20 && $0 != "\t") || $0.value == 0x7f) }))
     }
 
     /// The file a megabyte at a time, the next read only once the last was handed to the network.

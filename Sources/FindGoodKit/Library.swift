@@ -45,22 +45,26 @@ public struct Library: Sendable {
 
     /// Labels the folder, making it a library of that kind if it isn't one yet. Refuses to turn a
     /// library of another kind into this one: they never mix. A library gets its permanent id (`LibraryInfo.id`) here
-    /// if it has none yet, and a new name keeps the old one in `formerNames`.
+    /// if it has none yet, and a new name keeps the old one in `formerNames`. Under the `.findgood` folder's lock
+    /// (`withWorkspaceLock`), so the app and the CLI labelling at once never make two ids.
     @discardableResult
     public func label(_ kind: LibraryInfo.Kind, name: String? = nil) throws -> LibraryInfo {
-        if FileManager.default.fileExists(atPath: infoURL.path), info() == nil {
-            throw FindGoodError.invalid("\(infoURL.path) can't be read by this version of FindGood, so it was left alone.")
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+        return try withWorkspaceLock {
+            if FileManager.default.fileExists(atPath: infoURL.path), info() == nil {
+                throw FindGoodError.invalid("\(infoURL.path) can't be read by this version of FindGood, so it was left alone.")
+            }
+            if let existing = info(), existing.kind != kind {
+                throw FindGoodError.invalid("\(root.path) is already a \(existing.kind.title) library.")
+            }
+            var info = (try? Data(contentsOf: infoURL)).flatMap { try? FileIO.decoder.decode(LibraryInfo.self, from: $0) }
+                ?? LibraryInfo(kind: kind, name: name ?? root.lastPathComponent)
+            if let name { info.rename(to: name) }
+            if info.id == nil { info.id = VaultID.make("lib") }
+            try prepare()
+            try FileIO.writeIfChanged(try FileIO.encoder.encode(info), to: infoURL)
+            return info
         }
-        if let existing = info(), existing.kind != kind {
-            throw FindGoodError.invalid("\(root.path) is already a \(existing.kind.title) library.")
-        }
-        var info = (try? Data(contentsOf: infoURL)).flatMap { try? FileIO.decoder.decode(LibraryInfo.self, from: $0) }
-            ?? LibraryInfo(kind: kind, name: name ?? root.lastPathComponent)
-        if let name { info.rename(to: name) }
-        if info.id == nil { info.id = VaultID.make("lib") }
-        try prepare()
-        try FileIO.writeIfChanged(try FileIO.encoder.encode(info), to: infoURL)
-        return info
     }
 
     public func prepare() throws {

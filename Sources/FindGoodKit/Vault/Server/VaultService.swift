@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import AVFoundation
 import UniformTypeIdentifiers
 
@@ -46,6 +47,8 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
     /// Intakes one at a time, so the same bytes sent twice at once are still one clip.
     private let intakeLock = NSLock()
     private let suggestLock = NSLock()
+    /// Tests: called with the staged file and the name it is about to be filed under.
+    nonisolated(unsafe) static var intakeWillFile: ((_ staged: URL, _ destination: URL) -> Void)?
 
     public init(configuration: VaultServer.Configuration) {
         self.configuration = configuration
@@ -161,7 +164,7 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
         let libraries = chosen.filter { $0.kind.isFootage }
         if libraries.isEmpty, !chosen.isEmpty { throw VaultError.badRequest("Music isn't footage: search the footage libraries.") }
         let limit = min(max(request.limit ?? 20, 1), 200)
-        let offset = request.cursor.flatMap(Int.init) ?? 0
+        let offset = try Self.offset(request.cursor)
         var query = SearchQuery()
         query.text = request.text
         query.chosen = (request.filters ?? [:]).mapValues(Set.init)
@@ -201,10 +204,21 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
         }
         if mode == .facets { return VaultSearchResult(hits: [], total: 0, nextCursor: nil, facets: facets) }
         ranked.sort { $0.score > $1.score }
-        let page = ranked.dropFirst(offset).prefix(limit)
+        let from = min(offset, ranked.count)
+        let page = ranked.dropFirst(from).prefix(limit)
         let hits = page.map { hit(from: $0.hit, entry: $0.entry, score: $0.score, words: words) }
-        let next = offset + page.count < ranked.count ? String(offset + page.count) : nil
+        let next = from + page.count < ranked.count ? String(from + page.count) : nil
         return VaultSearchResult(hits: hits, total: ranked.count, nextCursor: next, facets: nil)
+    }
+
+    /// Where a page starts: a `nextCursor` this base gave (a whole number, 0 or more), or the start. Anything else is
+    /// refused (400), never used.
+    static func offset(_ cursor: String?) throws -> Int {
+        guard let cursor, !cursor.isEmpty else { return 0 }
+        guard cursor.allSatisfy(\.isASCII), let offset = Int(cursor), offset >= 0 else {
+            throw VaultError.badRequest("cursor is the nextCursor from the last answer (a whole number, 0 or more).")
+        }
+        return offset
     }
 
     static func facets(_ result: SearchCatalog.Result, catalog: SearchCatalog) -> [VaultFacet] {
@@ -324,17 +338,35 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
         return out
     }
 
-    /// The contact sheet page's file: in `.findgood/sheets`, else beside the library copy.
+    /// The contact sheet page's file: in `.findgood/sheets`, else beside the library copy. Only a plain file whose real
+    /// place (every link followed) is in the library's own `.findgood/sheets`; one that a link leads out of is refused
+    /// (403), never read.
     func sheetFile(_ id: String, page: Int) throws -> URL {
         let (entry, record) = try find(id)
         let pages = max(1, record.sheet?.pages ?? 1)
         guard (1...pages).contains(page) else { throw VaultError.notFound("\(id) has \(pages) sheet page\(pages == 1 ? "" : "s").") }
         let url = entry.library.sheetURL(id, page: page)
-        if FileManager.default.fileExists(atPath: url.path) { return url }
+        var info = stat()
+        if lstat(url.path, &info) == 0 {
+            guard let file = Self.sheet(url, of: entry.library) else {
+                throw VaultError.forbidden("\(id)'s contact sheet isn't a file in its library's sheets folder, so it isn't sent.")
+            }
+            return file
+        }
         if page == 1, let copy = record.library?.relativePath, let beside = Self.inside(entry.library.root, copy + ".sheet.jpg"), FileManager.default.fileExists(atPath: beside.path) {
             return beside
         }
         throw VaultError.notFound("\(id) has no contact sheet yet.")
+    }
+
+    /// `url` (a page in `.findgood/sheets`) as its real path, when that is a plain file inside the library's real
+    /// `.findgood/sheets` folder (neither the sheet, the sheets folder nor `.findgood` a link out); else nil.
+    static func sheet(_ url: URL, of library: Library) -> URL? {
+        guard let realRoot = GoodJunkWorker.realPath(library.root), let real = GoodJunkWorker.realPath(url) else { return nil }
+        let folder = URL(fileURLWithPath: realRoot, isDirectory: true).appendingPathComponent(".findgood/sheets", isDirectory: true).path
+        var info = stat()
+        guard real.hasPrefix(folder + "/"), lstat(real, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+        return URL(fileURLWithPath: real)
     }
 
     public func sheet(_ id: String, page: Int) async throws -> Data { try Data(contentsOf: try sheetFile(id, page: page)) }
@@ -475,11 +507,14 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
     func hashHere(_ record: inout ClipRecord, entry: Entry, file: URL?) throws -> String? {
         guard let file else { return nil }
         let registry = entry.registry
-        for attached in registry.attached(volumes: configuration.volumes) {
+        let all = registry.attached(volumes: configuration.volumes)
+        for attached in all {
             guard let url = try? attached.location.url(for: record, root: attached.root),
                   url.resolvingSymlinksInPath() == file.resolvingSymlinksInPath() else { continue }
-            let outcome = try LocationVerifier.verify(record, at: attached.location, root: attached.root)
+            let outcome = try LocationVerifier.verify(record, at: attached.location, root: attached.root, alongside: all)
             guard outcome.result != .missing else { break }
+            // Another location's file reached another way: that location speaks for it.
+            if outcome.result == .sameFile { continue }
             if outcome.record != record { record = try entry.library.write(outcome.record, sidecar: outcome.result == .firstHash) }
             return outcome.entry.sha256
         }
@@ -489,7 +524,7 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
         if record.sha256 == nil, let original = try? VaultPath.file(record.source.relativePath, under: source),
            original.resolvingSymlinksInPath() == file.resolvingSymlinksInPath() {
             let origin = VaultLocation(id: "loc_source", name: entry.name, kind: .volume, role: .master, root: source.path)
-            let outcome = try LocationVerifier.verify(record, at: origin, root: source)
+            let outcome = try LocationVerifier.verify(record, at: origin, root: source, alongside: all)
             if outcome.result == .firstHash, let hash = outcome.record.sha256 {
                 record.sha256 = hash
                 record = try entry.library.write(record)
@@ -563,11 +598,13 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
     public func recordUse(_ id: String, _ use: VaultUsageRequest) async throws -> VaultUsageResult {
         let project = use.project.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !project.isEmpty, project.count <= 300 else { throw VaultError.badRequest("Say which project used it (at most 300 characters).") }
-        let (entry, found) = try find(id)
-        var record = found
+        let (entry, _) = try find(id)
         let usage = ClipRecord.Usage(project: project, at: use.at ?? Date(), videoId: use.videoId, segmentId: use.segmentId, segmentTitle: use.segmentTitle, how: use.how)
-        record.usage = (record.usage ?? []) + [usage]
-        let saved = try entry.library.write(record)
+        // Read and written as one step under the catalog's lock: two uses at once (here, or from the app or the CLI)
+        // are both kept.
+        guard let saved = try entry.library.update(id, { $0.usage = ($0.usage ?? []) + [usage] }) else {
+            throw VaultError.notFound("No clip \(id) on this base (or its drive isn't attached).")
+        }
         return VaultUsageResult(clipId: id, uses: saved.usage?.count ?? 0, rev: saved.rev)
     }
 
@@ -586,15 +623,35 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
         }
         let line = VaultSuggestionEntry(id: VaultID.make("sug"), clipId: id, at: Date(), from: suggestion.by.map { "\($0) (\(from))" } ?? from, suggestion: suggestion)
         let url = entry.library.workspace.appendingPathComponent("suggestions.jsonl")
+        let data = try VaultJSON.encoder.encode(line) + Data("\n".utf8)
         try suggestLock.withLock {
             try FileManager.default.createDirectory(at: entry.library.workspace, withIntermediateDirectories: true)
-            if !FileManager.default.fileExists(atPath: url.path) { FileManager.default.createFile(atPath: url.path, contents: nil) }
-            let handle = try FileHandle(forWritingTo: url)
-            defer { try? handle.close() }
-            try handle.seekToEnd()
-            try handle.write(contentsOf: try VaultJSON.encoder.encode(line) + Data("\n".utf8))
+            try Self.append(data, to: url)
         }
         return VaultSuggestResult(id: line.id, clipId: id, queued: true)
+    }
+
+    /// One whole line at the end of `url` (made if it isn't there; never through a link), holding an exclusive `flock`
+    /// on it, so lines from this process and another (the app beside `findgood serve`) never land over each other.
+    static func append(_ data: Data, to url: URL) throws {
+        let fd = Darwin.open(url.path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o644)
+        guard fd >= 0 else { throw VaultError.unavailable("FindGood couldn't add to \(url.lastPathComponent): \(String(cString: strerror(errno))).") }
+        defer { Darwin.close(fd) }
+        while flock(fd, LOCK_EX) != 0 {
+            guard errno == EINTR else { throw VaultError.unavailable("FindGood couldn't lock \(url.lastPathComponent).") }
+        }
+        defer { flock(fd, LOCK_UN) }
+        try data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            var done = 0
+            while done < bytes.count {
+                let wrote = Darwin.write(fd, bytes.baseAddress! + done, bytes.count - done)
+                if wrote < 0 {
+                    if errno == EINTR { continue }
+                    throw VaultError.unavailable("FindGood couldn't add to \(url.lastPathComponent): \(String(cString: strerror(errno))).")
+                }
+                done += wrote
+            }
+        }
     }
 
     /// The change feed: records whose revision is after `since`, oldest first. Each library counts its own revisions
@@ -640,12 +697,24 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
     // MARK: Intake
 
     public func intake(file: URL, provenance: VaultIntakeProvenance) async throws -> VaultIntakeResult {
-        try intake(file: file, sha256: nil, provenance: provenance, from: actor)
+        try await intakeInBackground(file: file, sha256: nil, provenance: provenance, from: actor)
+    }
+
+    /// `intake`, on a thread of its own: a big copy and its read-back never hold one of Swift's few shared threads.
+    func intakeInBackground(file: URL, sha256: String?, provenance: VaultIntakeProvenance, from: String) async throws -> VaultIntakeResult {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<VaultIntakeResult, Error>) in
+            DispatchQueue.global(qos: .utility).async {
+                continuation.resume(with: Result { try self.intake(file: file, sha256: sha256, provenance: provenance, from: from) })
+            }
+        }
     }
 
     /// Files found footage into the Overlay library under `Found/intake/`, never over anything (" 2" when a name is
-    /// taken), checked by its SHA-256 once copied, with a minimal record so FindGood's own pipeline takes it in later.
-    /// Bytes already there (same `Fingerprint.id` and full SHA-256) give back that clip and write nothing.
+    /// taken), with a minimal record so FindGood's own pipeline takes it in later. The copy is made as a hidden
+    /// `.partial` in the library's real `Found/intake` (neither folder may be a link), flushed to the disk, read back past
+    /// the file cache, and filed under its name only once its SHA-256 matches (`file(_:as:into:…)`). The record carries
+    /// that hash and a verified copy here. Bytes already there (same `Fingerprint.id` and full SHA-256) give back that
+    /// clip and write nothing. One intake at a time, in this process and any other (`withWorkspaceLock`).
     func intake(file: URL, sha256 known: String?, provenance: VaultIntakeProvenance, from: String) throws -> VaultIntakeResult {
         let entry: Entry
         if let key = provenance.library { entry = try self.entry(key) } else {
@@ -658,8 +727,11 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
         let bytes = ((try? FileManager.default.attributesOfItem(atPath: file.path)[.size]) as? NSNumber)?.int64Value ?? 0
         guard bytes > 0 else { throw VaultError.badRequest("The file was empty.") }
         let hash = try known ?? VaultHash.file(file).hex
+        try entry.library.prepare()
 
-        return try intakeLock.withLock {
+        // The same bytes sent twice at once (here, or to the app's base and `findgood serve`) are still one clip, and two
+        // files never take one name.
+        return try intakeLock.withLock { try entry.library.withWorkspaceLock {
             let id = try Fingerprint.id(of: file, byteSize: bytes)
             if let existing = try entry.library.record(id) {
                 var known = existing
@@ -673,20 +745,8 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
                 return VaultIntakeResult(clipId: id, sha256: hash, bytes: bytes, libraryId: entry.id,
                                          path: existing.library?.relativePath ?? existing.source.relativePath, existed: true)
             }
-            let folder = entry.library.root.appendingPathComponent("Found/intake", isDirectory: true)
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let destination = Self.freeName(name, in: folder)
-            try FileManager.default.copyItem(at: file, to: destination)
-            if let handle = try? FileHandle(forUpdating: destination) {
-                _ = fcntl(handle.fileDescriptor, F_FULLFSYNC)
-                try? handle.close()
-            }
-            // A copy only counts once its bytes are read back and match.
-            let (copied, copiedBytes) = try VaultHash.file(destination)
-            guard copied == hash, copiedBytes == bytes else {
-                try? FileManager.default.trashItem(at: destination, resultingItemURL: nil)
-                throw VaultError.unavailable("The copy into \(entry.name) didn't read back the same, so it was put in the Trash. Send it again.")
-            }
+            let folder = try Self.intakeFolder(in: entry.library.root)
+            let destination = try Self.file(file, as: name, into: folder, sha256: hash, bytes: bytes, library: entry.name)
             let relative = "Found/intake/" + destination.lastPathComponent
             let modified = (try? destination.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date()
             var record = ClipRecord(id: id, source: ClipRecord.Source(root: entry.library.root.path, relativePath: relative, byteSize: bytes, modified: modified))
@@ -706,10 +766,89 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
             if let here = entry.registry.location(of: entry.library) {
                 record.setLocation(ClipLocation(at: here.id, role: .original, sha256: hash, bytes: bytes, verified: Date()))
             }
-            try entry.library.prepare()
             try entry.library.write(record)
             return VaultIntakeResult(clipId: id, sha256: hash, bytes: bytes, libraryId: entry.id, path: relative, existed: false)
+        } }
+    }
+
+    /// `Found/intake` in the library's real folder, made if it isn't there. Neither `Found` nor `intake` may be a link (or
+    /// a file): a link could send the copy anywhere, so it is refused (403) and nothing is written.
+    static func intakeFolder(in root: URL) throws -> URL {
+        guard let realRoot = GoodJunkWorker.realPath(root) else { throw VaultError.unavailable("\(root.path) isn't there.") }
+        var folder = URL(fileURLWithPath: realRoot, isDirectory: true)
+        for part in ["Found", "intake"] {
+            folder.appendPathComponent(part, isDirectory: true)
+            var info = stat()
+            if lstat(folder.path, &info) != 0 {
+                guard errno == ENOENT, mkdir(folder.path, 0o755) == 0 || errno == EEXIST, lstat(folder.path, &info) == 0 else {
+                    throw VaultError.unavailable("FindGood couldn't make \(folder.path): \(String(cString: strerror(errno))).")
+                }
+            }
+            guard info.st_mode & S_IFMT == S_IFDIR else {
+                throw VaultError.forbidden("\(folder.path) is a link or a file, not a folder, so nothing was filed through it.")
+            }
         }
+        return folder
+    }
+
+    /// Copies `source` into `folder` as a hidden `.partial` (made new, never through a link), flushed to the disk
+    /// (`F_FULLFSYNC`) and read back past the file cache (`ContentHash`, `F_NOCACHE`). Only bytes that match `sha256` are
+    /// filed, by a rename that never replaces anything (`renamex_np` with `RENAME_EXCL`): as `name`, else `name 2`,
+    /// `name 3`… (a name with a sidecar left beside it is taken too). A copy that doesn't match was never filed: it is
+    /// removed and nothing else is written. Returns where it was filed.
+    static func file(_ source: URL, as name: String, into folder: URL, sha256: String, bytes: Int64, library: String) throws -> URL {
+        func failed(_ what: String) -> VaultError {
+            VaultError.unavailable("FindGood couldn't \(what) in \(library): \(String(cString: strerror(errno))). Nothing was filed.")
+        }
+        let staged = folder.appendingPathComponent(".\(name).\(UUID().uuidString.prefix(8)).partial")
+        let out = Darwin.open(staged.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
+        guard out >= 0 else { throw failed("start the copy") }
+        var filed = false
+        defer { if !filed { unlink(staged.path) } }
+        do {
+            defer { Darwin.close(out) }
+            let input = Darwin.open(source.path, O_RDONLY | O_CLOEXEC)
+            guard input >= 0 else { throw failed("read what was sent") }
+            defer { Darwin.close(input) }
+            _ = fcntl(input, F_NOCACHE, 1)
+            let size = ContentHash.readSize
+            let buffer = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: Int(getpagesize()))
+            defer { buffer.deallocate() }
+            var copied: Int64 = 0
+            while true {
+                let count = Darwin.read(input, buffer, size)
+                if count < 0 { if errno == EINTR { continue }; throw failed("read what was sent") }
+                if count == 0 { break }
+                var done = 0
+                while done < count {
+                    let wrote = Darwin.write(out, buffer + done, count - done)
+                    if wrote < 0 { if errno == EINTR { continue }; throw failed("write the copy") }
+                    done += wrote
+                }
+                copied += Int64(count)
+            }
+            guard copied == bytes else { throw VaultError.unavailable("What was sent changed while it was copied into \(library). Nothing was filed: send it again.") }
+            guard fcntl(out, F_FULLFSYNC) == 0 || fsync(out) == 0 else { throw failed("flush the copy to the disk") }
+        }
+        // A copy only counts once its bytes are read back from the disk and match.
+        let readBack = try ContentHash.digest(of: staged)
+        guard readBack.sha256 == sha256, readBack.bytes == bytes else {
+            throw VaultError.unavailable("The copy into \(library) didn't read back the same, so it wasn't filed. Send it again.")
+        }
+        let stem = (name as NSString).deletingPathExtension, ext = (name as NSString).pathExtension
+        var told = false
+        for n in 1...10_000 {
+            let candidate = folder.appendingPathComponent(n == 1 ? name : (ext.isEmpty ? "\(stem) \(n)" : "\(stem) \(n).\(ext)"))
+            var info = stat()
+            if lstat(candidate.path + ".findgood.json", &info) == 0 { continue }
+            if !told { told = true; intakeWillFile?(staged, candidate) }
+            if renamex_np(staged.path, candidate.path, UInt32(RENAME_EXCL)) == 0 {
+                filed = true
+                return candidate
+            }
+            guard errno == EEXIST else { throw failed("file the copy") }
+        }
+        throw VaultError.conflict("Every name like \(name) is taken in \(library)'s Found/intake. Nothing was filed.")
     }
 
     /// A file name safe to keep: no folders, no leading dot, a media extension.
@@ -723,17 +862,5 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
         let media = SourceScan.videoExtensions.contains(ext) || OwnMedia.stillExtensions.contains(ext) || type?.conforms(to: .movie) == true || type?.conforms(to: .image) == true
         guard !ext.isEmpty, media else { throw VaultError.unprocessable("FindGood takes in videos and pictures: “\(raw.prefix(80))” isn't one (by its extension).") }
         return (stem.isEmpty ? "intake" : stem) + "." + ext
-    }
-
-    /// `name`, or `name 2`, `name 3`… : never a file that's there.
-    static func freeName(_ name: String, in folder: URL) -> URL {
-        let stem = (name as NSString).deletingPathExtension, ext = (name as NSString).pathExtension
-        var candidate = folder.appendingPathComponent(name)
-        var n = 2
-        while FileManager.default.fileExists(atPath: candidate.path) || FileManager.default.fileExists(atPath: candidate.path + ".findgood.json") {
-            candidate = folder.appendingPathComponent("\(stem) \(n).\(ext)")
-            n += 1
-        }
-        return candidate
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 // Where a library's files sit (docs/VAULT.md, "Identity"): `.findgood/locations.json` (`LocationRegistry`), which of
 // those locations this Mac can reach now, and the file a record has at a location.
@@ -137,8 +138,22 @@ public enum VaultPath {
         return !path.split(separator: "/", omittingEmptySubsequences: false).contains { $0 == ".." }
     }
 
-    /// `relative` under `root`, or a thrown refusal when it would leave it.
+    /// `relative` under `root`, or a thrown refusal when it would leave it: by its words (`..`, absolute), or by a link on
+    /// the way (a folder that is a symlink to another drive, to the RAID, or to nowhere), so a file elsewhere never counts
+    /// as being in this location. The root itself may be a link (a drive reached through an alias): it is the location.
+    /// What isn't there yet can't lead anywhere, so a file still to be made is fine. Returns the path as asked for, not
+    /// the real one.
     public static func file(_ relative: String, under root: URL) throws -> URL {
+        let url = try byWords(relative, under: root)
+        guard staysInside(url, root: root) else {
+            throw FindGoodError.invalid("FindGood won't follow the path \"\(relative)\": a link on the way leads outside the location's folder.")
+        }
+        return url
+    }
+
+    /// `relative` under `root` by its words alone (no `..`, not absolute), links not looked at: for a caller that checks
+    /// the real place of what it opens itself (`LocationVerifier`).
+    static func byWords(_ relative: String, under root: URL) throws -> URL {
         guard isSafe(relative) else {
             throw FindGoodError.invalid("FindGood won't follow the path \"\(relative)\": it leads outside the location's folder.")
         }
@@ -150,18 +165,76 @@ public enum VaultPath {
         }
         return url
     }
+
+    /// Whether `url` (a path below `root`) stays inside the root's real folder with every link on the way followed. A
+    /// link that leads nowhere is refused (it could be made to lead anywhere); a part that isn't there yet ends the walk.
+    public static func staysInside(_ url: URL, root: URL) -> Bool {
+        let base = root.standardizedFileURL.path
+        let path = url.standardizedFileURL.path
+        guard let realRoot = realPath(base) else {
+            // No root: nothing below it is there to lead anywhere, unless the root is a link that leads nowhere.
+            var info = stat()
+            return lstat(base, &info) != 0
+        }
+        if path == base { return true }
+        let prefix = base.hasSuffix("/") ? base : base + "/"
+        guard path.hasPrefix(prefix) else { return false }
+        var current = base
+        for part in path.dropFirst(prefix.count).split(separator: "/") {
+            current += (current.hasSuffix("/") ? "" : "/") + part
+            var info = stat()
+            guard lstat(current, &info) == 0 else {
+                // Not there: nothing below it is either. Anything else (no permission to look) can't be shown safe.
+                return errno == ENOENT || errno == ENOTDIR
+            }
+            if info.st_mode & S_IFMT == S_IFLNK {
+                guard let real = realPath(current), contains(realRoot, real) else { return false }
+            }
+        }
+        return true
+    }
+
+    /// The path with every link followed, `..` and `.` gone; nil when it (or a link on the way) leads nowhere.
+    public static func realPath(_ path: String) -> String? {
+        guard let resolved = Darwin.realpath(path, nil) else { return nil }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+
+    /// Whether the real path `path` is `folder` (a real path) or inside it.
+    public static func contains(_ folder: String, _ path: String) -> Bool {
+        path == folder || path.hasPrefix(folder.hasSuffix("/") ? folder : folder + "/")
+    }
+
+    /// Whether two paths name one file (the same device and inode, links followed): a hard link, a symlink, or the same
+    /// folder reached two ways. False when either isn't there.
+    public static func isSameFile(_ a: String, _ b: String) -> Bool {
+        var x = stat(), y = stat()
+        guard stat(a, &x) == 0, stat(b, &y) == 0 else { return false }
+        return x.st_dev == y.st_dev && x.st_ino == y.st_ino
+    }
 }
 
 extension VaultLocation {
     /// The file `record` has at this drive location: its root (or `root`, where the drive is mounted now) plus the
     /// record's `ClipLocation.path` here, else its `source.relativePath`. Throws for a location that isn't a drive, one
-    /// with no folder, and a path that would lead outside it (`..`, absolute).
+    /// with no folder, and a path that would lead outside it (`..`, absolute, or a link on the way: `VaultPath.file`).
     public func url(for record: ClipRecord, root mounted: URL? = nil) throws -> URL {
+        try VaultPath.file(relativePath(for: record), under: folder(mounted))
+    }
+
+    /// As `url(for:root:)` by the path's words alone, links not looked at (`LocationVerifier` checks what it opens).
+    func urlByWords(for record: ClipRecord, root mounted: URL? = nil) throws -> URL {
+        try VaultPath.byWords(relativePath(for: record), under: folder(mounted))
+    }
+
+    /// The location's folder on this Mac: `mounted`, else its saved root. Throws for one that isn't a drive or has none.
+    func folder(_ mounted: URL?) throws -> URL {
         guard kind == .volume else { throw FindGoodError.invalid("\(name) isn't a drive, so its files have no path on this Mac.") }
         guard let base = mounted ?? root.map({ URL(fileURLWithPath: $0, isDirectory: true) }) else {
             throw FindGoodError.invalid("\(name) has no folder saved.")
         }
-        return try VaultPath.file(relativePath(for: record), under: base)
+        return base
     }
 
     /// The record's path from this location's root.
