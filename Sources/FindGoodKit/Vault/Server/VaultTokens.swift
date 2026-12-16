@@ -107,14 +107,56 @@ public final class VaultTokens: @unchecked Sendable {
         var schema = "findgood.vault-tokens.v1"
         var tokens: [Token] = []
         var pairCodes: [PairCode] = []
-        /// Wrong codes tried since the last good one: past `maxWrongCodes` every waiting code is dropped.
-        var wrongCodes = 0
     }
 
     /// How long a pairing code works.
     public static let codeLifetime: TimeInterval = 10 * 60
-    /// Wrong pairing codes before every waiting code stops working (a million codes can't be tried in ten).
-    public static let maxWrongCodes = 10
+
+    /// Wrong pairing codes over the network slow down, never cancel anything: a stranger on the LAN posting junk codes
+    /// can't kill the code Simon just made (only the base itself cancels codes: Settings, or `findgood` with the tokens
+    /// file). Each address gets `freeTries` wrong codes, then waits longer after each (5 s, 10 s, 20 s … up to five
+    /// minutes), right codes too; and past `perMinute` wrong codes in a minute from everywhere, every address waits out
+    /// the minute. So a code's ten minutes allow a few hundred guesses at most, of a million.
+    final class PairingThrottle: @unchecked Sendable {
+        static let freeTries = 5
+        static let perMinute = 30
+        static let longestWait: TimeInterval = 5 * 60
+        private struct Source { var wrong = 0; var until = Date.distantPast }
+        private let lock = NSLock()
+        private var sources: [String: Source] = [:]
+        private var minute = Date.distantPast
+        private var wrongThisMinute = 0
+
+        /// 429 in plain words when `source` must wait now.
+        func refusal(_ source: String, now: Date) -> VaultError? {
+            lock.withLock {
+                if now.timeIntervalSince(minute) >= 60 { minute = now; wrongThisMinute = 0 }
+                let wait = max(sources[source].map { $0.until.timeIntervalSince(now) } ?? 0,
+                               wrongThisMinute >= Self.perMinute ? 60 - now.timeIntervalSince(minute) : 0)
+                guard wait > 0 else { return nil }
+                return .tooMany("Too many wrong codes were tried. Wait \(Int(wait.rounded(.up))) seconds, then try again with the code shown on the base.")
+            }
+        }
+
+        func wrong(_ source: String, now: Date) {
+            lock.withLock {
+                if now.timeIntervalSince(minute) >= 60 { minute = now; wrongThisMinute = 0 }
+                wrongThisMinute += 1
+                var entry = sources[source] ?? Source()
+                entry.wrong += 1
+                if entry.wrong >= Self.freeTries {
+                    entry.until = now.addingTimeInterval(min(Self.longestWait, 5 * pow(2, Double(entry.wrong - Self.freeTries))))
+                }
+                sources[source] = entry
+                // Forget addresses that have waited out their time and tried nothing since (bounded however many try).
+                if sources.count > 4096 { sources = sources.filter { $0.value.until > now } }
+            }
+        }
+
+        func right(_ source: String) { _ = lock.withLock { sources.removeValue(forKey: source) } }
+    }
+
+    let throttle = PairingThrottle()
 
     public let url: URL
     private let lock = NSLock()
@@ -439,46 +481,44 @@ public final class VaultTokens: @unchecked Sendable {
     }
 
     /// Trades a code for a new token, once, on the base itself (over the network a device proves the code instead:
-    /// `pair(codeProof:…)`). Wrong codes count: after `maxWrongCodes` every waiting code is dropped. `asking`: the scopes
-    /// the device wants (`granted`). The token's kind is the code's; `kind`, when given, is what the device says it is,
-    /// and must match.
+    /// `pair(codeProof:…)`). `asking`: the scopes the device wants (`granted`). The token's kind is the code's; `kind`,
+    /// when given, is what the device says it is, and must match.
     public func pair(code: String, deviceName: String?, asking: [VaultScope]? = nil, kind: Kind? = nil, now: Date = Date()) throws -> (secret: String, token: Token) {
         let digits = code.filter(\.isNumber)
         let wanted = Self.hash(digits)
-        let made = try pair(deviceName: deviceName, asking: asking, says: kind, now: now) { hash in digits.count == 6 && Self.same(hash, wanted) }
+        let made = try pair(deviceName: deviceName, asking: asking, says: kind, source: nil, now: now) { hash in digits.count == 6 && Self.same(hash, wanted) }
         return (made.secret, made.token)
     }
 
     /// Trades a code the device proved it knows (`VaultPairing.codeProof` over `nonce` and what it asked for) for a new
     /// token, once. Returns the code's key too (C, SHA-256 of its digits), which seals the token in the answer. `kind` is
     /// what the device said it is (nil: it didn't say); the token's kind is the code's, and a device that says otherwise
-    /// is refused (`wrong_kind`).
-    public func pair(codeProof: String, nonce: String, deviceName: String?, asking: [VaultScope]?, kind: Kind?,
+    /// is refused (`wrong_kind`). `source`: the address it came from; wrong codes from there slow it down
+    /// (`PairingThrottle`, 429), and never cancel a waiting code.
+    public func pair(codeProof: String, nonce: String, deviceName: String?, asking: [VaultScope]?, kind: Kind?, source: String? = nil,
                      now: Date = Date()) throws -> (secret: String, token: Token, codeKey: Data) {
         let message = VaultPairing.requestMessage(nonce: nonce, kind: kind ?? .device, scopes: asking, deviceName: deviceName)
         let proof = codeProof.lowercased()
-        return try pair(deviceName: deviceName, asking: asking, says: kind, now: now) { hash in
+        return try pair(deviceName: deviceName, asking: asking, says: kind, source: source ?? "unknown", now: now) { hash in
             guard let key = VaultTrust.key(hash: hash) else { return false }
             return Self.same(VaultTrust.mac(key: key, message), proof)
         }
     }
 
     /// The waiting code `matches` picks (by its hash: SHA-256 of the digits, hex), traded for a token of the code's kind
-    /// once. `says`: the kind the device said it is, when it said.
-    private func pair(deviceName: String?, asking: [VaultScope]?, says: Kind?, now: Date,
+    /// once. `says`: the kind the device said it is, when it said. `source`: where a network pairing came from (nil: on
+    /// the base itself, not slowed).
+    private func pair(deviceName: String?, asking: [VaultScope]?, says: Kind?, source: String?, now: Date,
                       matches: (String) -> Bool) throws -> (secret: String, token: Token, codeKey: Data) {
+        if let source, let wait = throttle.refusal(source, now: now) { throw wait }
         var result: Result<(String, Token, Data), VaultError> = .failure(.forbidden("That code doesn't work. Make a new one on the base."))
         try change { file in
             file.pairCodes.removeAll { $0.expires <= now }
             guard let at = file.pairCodes.firstIndex(where: { matches($0.hash) }), let codeKey = VaultTrust.key(hash: file.pairCodes[at].hash) else {
-                file.wrongCodes += 1
-                if file.wrongCodes >= Self.maxWrongCodes {
-                    file.pairCodes = []
-                    file.wrongCodes = 0
-                    result = .failure(.tooMany("Too many wrong codes: every waiting code was cancelled. Make a new one on the base."))
-                }
+                if let source { throttle.wrong(source, now: now) }
                 return
             }
+            if let source { throttle.right(source) }
             let pairing = file.pairCodes[at]
             let kind = pairing.effectiveKind
             if let says, says != kind {
@@ -492,7 +532,6 @@ public final class VaultTokens: @unchecked Sendable {
                 return
             }
             file.pairCodes.remove(at: at)
-            file.wrongCodes = 0
             let secret = Self.makeSecret()
             let name = deviceName?.trimmingCharacters(in: .whitespacesAndNewlines).vaultNonEmpty ?? pairing.name
             let token = Token(id: VaultID.make("tok"), name: name, scopes: scopes, kind: kind, hash: Self.hash(secret), created: now)

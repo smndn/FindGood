@@ -75,7 +75,10 @@ findgood pair-code --for app --scopes read,preview --name "CutGood"   # 6 digits
 ```
 
 A device without a token pairs with a code shown on the base ([Pairing](#pairing), below): the code and the new token
-never cross the network. A code works once. Ten wrong codes in a row cancel every waiting code. `scopes` is what the
+never cross the network. A code works once. Wrong codes never cancel a waiting code (a stranger on the LAN can't kill
+the one Simon just made): each address gets five, then waits longer after each (5 s, 10 s, 20 s … up to five minutes,
+`429`), right codes included, and past 30 wrong codes in a minute from everywhere every address waits out the minute.
+Only the base itself cancels codes (Settings › Home base, or `findgood` with the tokens file). `scopes` is what the
 device asks for: it gets those the code allows. Asking for nothing in particular gets everything the code allows
 **except `mirror`**, which only a device that names it gets, and only with a code made for a Mac: Add a Device's code
 for a Mac allows `mirror` and FindGood on a Mac asks for it; a code for an app never gives it. `kind` in the request is
@@ -472,8 +475,8 @@ exactly that for a waiting code):
    bytes, `kind` what the device is (`device` or `app`; left out, the code decides), and `codeProof` = hex
    HMAC-SHA256(C, `findgood-pair-v2 request` `\n` nonce `\n` kind (`device` when left out) `\n` scopes `\n` deviceName),
    where scopes is the sorted list joined by commas, or `*` when not given.
-2. The base finds the waiting code whose C makes that proof (a wrong one counts toward the ten that cancel every code:
-   `403`, then `429`), makes the token, and answers `201 {tokenId, name, scopes, kind, base, baseId, nonce, sealedToken,
+2. The base finds the waiting code whose C makes that proof (a wrong one is `403`, and slows that address down: `429`,
+   never cancelling a code), makes the token, and answers `201 {tokenId, name, scopes, kind, base, baseId, nonce, sealedToken,
    proof}`. With the transcript T = `findgood-pair-v2` `\n` device nonce `\n` base nonce `\n` baseId `\n` tokenId `\n`
    kind `\n` scopes `\n` name `\n` base, and two keys from HKDF-SHA256(C, salt: device nonce + base nonce as text,
    info `findgood-pair-v2 seal` / `findgood-pair-v2 proof`, 32 bytes): `sealedToken` is base64 of AES-GCM's combined

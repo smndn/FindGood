@@ -498,9 +498,9 @@ final class VaultTrustRound3Tests: XCTestCase {
         XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
     }
 
-    /// Ten wrong codes still cancel every waiting code, and a pairing request carrying the code itself (an older
-    /// FindGood) is refused without using it up.
-    func testPairingKeepsTheLockOutAndRefusesTheCodeInTheClear() async throws {
+    /// Wrong codes slow their sender down and never cancel the waiting code (round 4, L3), and a pairing request
+    /// carrying the code itself (an older FindGood) is refused without using it up.
+    func testPairingSlowsWrongCodesAndRefusesTheCodeInTheClear() async throws {
         let (_, realBase, tokens) = try await makeBase()
         let code = try tokens.makePairCode(scopes: [.read])
         var old = URLRequest(url: realBase.appendingPathComponent("v1/pair"))
@@ -511,16 +511,18 @@ final class VaultTrustRound3Tests: XCTestCase {
 
         let wrong = code == "000000" ? "000001" : "000000"
         var statuses: [Int] = []
-        for _ in 0..<VaultTokens.maxWrongCodes {
+        for _ in 0..<(VaultTokens.PairingThrottle.freeTries + 2) {
             do { _ = try await VaultClient.pair(base: realBase, code: wrong, deviceName: "Laptop", session: session) } catch let error as VaultError {
                 statuses.append(error.status)
             }
         }
-        XCTAssertEqual(statuses, Array(repeating: 403, count: VaultTokens.maxWrongCodes - 1) + [429])
+        XCTAssertEqual(statuses, Array(repeating: 403, count: VaultTokens.PairingThrottle.freeTries) + [429, 429])
+        // From here (waiting), even the right code waits; the code itself was never cancelled.
         do {
             _ = try await VaultClient.pair(base: realBase, code: code, deviceName: "Laptop", session: session)
-            XCTFail("a code still worked after ten wrong ones")
-        } catch let error as VaultError { XCTAssertEqual(error.status, 403) }
+            XCTFail("a code was tried from an address that has to wait")
+        } catch let error as VaultError { XCTAssertEqual(error.status, 429) }
+        XCTAssertNoThrow(try tokens.pair(code: code, deviceName: "Laptop"), "the waiting code was cancelled")
     }
 
     // MARK: F14: a proof holds on the network it was made on

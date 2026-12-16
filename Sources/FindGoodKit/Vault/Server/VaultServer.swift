@@ -174,8 +174,9 @@ public final class VaultServer: @unchecked Sendable {
             guard VaultHash.isHex(body.codeProof) else { throw VaultError.badRequest("codeProof is 64 hex characters.") }
             // The token's kind is the code's (`makePairCode`), never what the request says; a request that says another is
             // refused (`wrong_kind`).
+            // Wrong codes from an address slow it down (429), never cancel a waiting code (`VaultTokens.PairingThrottle`).
             let (secret, token, codeKey) = try configuration.tokens.pair(codeProof: body.codeProof, nonce: body.nonce, deviceName: body.deviceName,
-                                                                          asking: body.scopes, kind: body.kind)
+                                                                          asking: body.scopes, kind: body.kind, source: request.remote ?? "unknown")
             let kind = token.effectiveKind
             let baseNonce = VaultTrust.makeNonce()
             let transcript = VaultPairing.transcript(deviceNonce: body.nonce, baseNonce: baseNonce, baseId: configuration.baseLocationId,

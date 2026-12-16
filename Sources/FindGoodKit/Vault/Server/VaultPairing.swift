@@ -6,7 +6,8 @@ import CryptoKit
 ///
 /// 1. The device sends `{nonce, codeProof, deviceName, scopes, kind}` with `codeProof` = HMAC-SHA256(C, the request
 ///    line: `findgood-pair-v2 request \n nonce \n kind \n scopes \n deviceName`). Not the code.
-/// 2. The base finds the waiting code whose C makes that proof (ten wrong ones cancel every code), makes the token, and
+/// 2. The base finds the waiting code whose C makes that proof (wrong ones slow that address down, never cancel a code:
+///    `VaultTokens.PairingThrottle`), makes the token of the kind the code was made for, and
 ///    answers with its own `nonce`, the token **sealed** with AES-GCM under a key from HKDF-SHA256(C, salt: both nonces),
 ///    and a `proof` (HMAC with a second key from the same HKDF) over the transcript: both nonces, the base's id, the
 ///    token's id, kind, scopes and name, the base's name. The transcript is also the seal's authenticated data.

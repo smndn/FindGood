@@ -178,16 +178,14 @@ final class VaultServerTests: XCTestCase {
         let old = try tokens.makePairCode(scopes: [.read], now: Date().addingTimeInterval(-11 * 60))
         XCTAssertThrowsError(try tokens.pair(code: old, deviceName: nil))
 
-        // Too many wrong codes cancel every waiting one.
+        // Wrong codes never cancel a waiting one (round 4, L3: over the network they slow the sender down instead).
         let waiting = try tokens.makePairCode(scopes: [.read])
         var statuses: [Int] = []
-        for _ in 0..<VaultTokens.maxWrongCodes {
+        for _ in 0..<12 {
             do { _ = try tokens.pair(code: waiting == "000000" ? "000001" : "000000", deviceName: nil) } catch { statuses.append((error as? VaultError)?.status ?? 0) }
         }
-        // Wrong tries above count too, so the tenth came within this loop.
-        XCTAssertEqual(statuses.filter { $0 == 429 }.count, 1, "\(statuses)")
-        XCTAssertEqual(Set(statuses), [403, 429])
-        XCTAssertThrowsError(try tokens.pair(code: waiting, deviceName: nil))
+        XCTAssertEqual(statuses, Array(repeating: 403, count: 12))
+        XCTAssertNoThrow(try tokens.pair(code: waiting, deviceName: nil))
     }
 
     // MARK: Files

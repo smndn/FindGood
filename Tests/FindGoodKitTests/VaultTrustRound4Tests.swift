@@ -540,6 +540,43 @@ final class VaultTrustRound4Tests: XCTestCase {
         XCTAssertEqual(started.state, .receiving)
     }
 
+    // MARK: L3. Junk codes from the LAN slow their sender down; they never cancel Simon's code
+
+    func testJunkCodesNeverCancelAWaitingCode() throws {
+        let tokens = VaultTokens(url: root.appendingPathComponent("tokens.json"))
+        var now = Date(timeIntervalSince1970: 1_800_000_000)
+        let code = try tokens.makePairCode(scopes: Self.macScopes, kind: .device, now: now)
+        func attempt(_ digits: String, from source: String) -> Int {
+            let nonce = VaultTrust.makeNonce()
+            let proof = VaultPairing.codeProof(codeKey: VaultPairing.codeKey(digits), nonce: nonce, kind: .device, scopes: Self.macScopes, deviceName: "Laptop")
+            do {
+                _ = try tokens.pair(codeProof: proof, nonce: nonce, deviceName: "Laptop", asking: Self.macScopes, kind: .device, source: source, now: now)
+                return 201
+            } catch { return (error as? VaultError)?.status ?? 0 }
+        }
+        let junk = code == "000000" ? "000001" : "000000"
+        // A stranger loops on junk: a few wrong codes, then it waits longer after each (5 s, 10 s, 20 s …).
+        var statuses: [Int] = []
+        for _ in 0..<40 {
+            statuses.append(attempt(junk, from: "192.168.1.50"))
+            now = now.addingTimeInterval(1)
+        }
+        XCTAssertEqual(statuses.prefix(5), [403, 403, 403, 403, 403])
+        XCTAssertLessThan(statuses.filter { $0 == 403 }.count, 10, "\(statuses)")
+        XCTAssertEqual(Set(statuses), [403, 429])
+        // Simon, at his own address, pairs with the code he made: it was never cancelled.
+        XCTAssertEqual(attempt(code, from: "192.168.1.20"), 201)
+
+        // Wrong codes from many addresses at once: past 30 in a minute everyone waits out the minute, then it's open again.
+        let second = try tokens.makePairCode(scopes: Self.macScopes, kind: .device, now: now)
+        let otherJunk = Set(["000000", "000001", "000002"]).subtracting([second]).first!
+        now = now.addingTimeInterval(120)
+        for n in 0..<VaultTokens.PairingThrottle.perMinute { _ = attempt(otherJunk, from: "10.0.0.\(n + 1)") }
+        XCTAssertEqual(attempt(second, from: "192.168.1.20"), 429)
+        now = now.addingTimeInterval(61)
+        XCTAssertEqual(attempt(second, from: "192.168.1.20"), 201)
+    }
+
     // MARK: L2. A relay's words never reach the page as the base's
 
     /// The reviewer's R6: after a proved hello, a relay answers 401 with its own "pair this Mac again now". FindGood shows
