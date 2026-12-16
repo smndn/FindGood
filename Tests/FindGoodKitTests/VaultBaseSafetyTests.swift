@@ -153,8 +153,10 @@ final class VaultBaseSafetyTests: XCTestCase {
         let journals = VaultJournals(appliers: [libraryId: JournalApplier(library: base)], tokens: tokens)
         let laptop = try tokens.add(name: "Laptop", scopes: [.read, .mirror]).token
         let other = try tokens.add(name: "Old laptop", scopes: [.read, .mirror]).token
+        let journalOf = ["dev_laptop": VaultID.make("jnl"), "dev_simons_studio": VaultID.make("jnl")]
         func rate(_ device: String, _ rating: Int, seq: Int) -> VaultJournalBatch {
-            VaultJournalBatch(deviceId: device, entries: [entry(seq, clip.id, lib: libraryId, ms: 5_000 + Int64(seq), device: device, .setRating(rating))])
+            VaultJournalBatch(deviceId: device, entries: [entry(seq, clip.id, lib: libraryId, ms: 5_000 + Int64(seq), device: device, .setRating(rating))],
+                              journalId: journalOf[device])
         }
 
         // The first journal binds the token to its Mac.
@@ -234,6 +236,68 @@ final class VaultBaseSafetyTests: XCTestCase {
         let again = try await journals.apply(second, from: me)
         XCTAssertEqual(again.applied ?? [], [])
         XCTAssertEqual(again.appliedThrough, 1)
+    }
+
+    func testEachMirrorJournalHasItsOwnIdAndACopyGetsANewOne() throws {
+        let laptop = "dev_laptop"
+        let first = MirrorJournal(directory: root.appendingPathComponent("SSD-A/.findgood/journal", isDirectory: true), deviceId: laptop)
+        let second = MirrorJournal(directory: root.appendingPathComponent("SSD-B/.findgood/journal", isDirectory: true), deviceId: laptop)
+        try first.append(libraryId: "lib_x", clipId: "fg1-a", baseRev: nil, op: .setRating(3))
+        try second.append(libraryId: "lib_x", clipId: "fg1-a", baseRev: nil, op: .setRating(5))
+        let a = try first.identity(), b = try second.identity()
+        XCTAssertTrue(VaultID.isValid(a.id, prefix: "jnl"), a.id)
+        XCTAssertNotEqual(a.id, b.id, "two drives' journals on one Mac share an id")
+        XCTAssertFalse(a.continuesDevice)
+        // The same journal opened again keeps its id.
+        XCTAssertEqual(try MirrorJournal(directory: first.journalURL.deletingLastPathComponent(), deviceId: laptop).identity(), a)
+        // A copy of the drive's folder (Migration Assistant, a cloned SSD) is a journal of its own.
+        let copy = root.appendingPathComponent("NewMac/.findgood/journal", isDirectory: true)
+        try FileManager.default.createDirectory(at: copy.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: first.journalURL.deletingLastPathComponent(), to: copy)
+        let copied = try MirrorJournal(directory: copy, deviceId: laptop)
+        XCTAssertNotEqual(try copied.identity().id, a.id)
+        XCTAssertEqual(try copied.cursor().acknowledgedSeq, try first.cursor().acknowledgedSeq)
+        // A journal from before ids gets one, marked as carrying on from the device's old seqs.
+        let old = root.appendingPathComponent("OldSSD/.findgood/journal", isDirectory: true)
+        try FileManager.default.createDirectory(at: old, withIntermediateDirectories: true)
+        try FileIO.encoder.encode(JournalCursor(deviceId: laptop, acknowledgedSeq: 2)).write(to: old.appendingPathComponent("\(laptop).cursor.json"))
+        let legacy = try MirrorJournal(directory: old, deviceId: laptop).identity()
+        XCTAssertTrue(legacy.continuesDevice)
+        XCTAssertEqual(try MirrorJournal(directory: old, deviceId: laptop).identity(), legacy)
+    }
+
+    func testOldPerDeviceSeqsCarryOverToTheJournalTheyCameFromOnly() async throws {
+        let base = try library("base")
+        let libraryId = try XCTUnwrap(base.info()?.id)
+        let clip = try kept(base, "MAY-26/IMG_0007.MOV", bytes: "seven", rating: 1)
+        // What an applier from before journal ids left: seqs 1 and 2 from dev_m.
+        try FileManager.default.createDirectory(at: base.workspace.appendingPathComponent("mirror"), withIntermediateDirectories: true)
+        try Data(#"{"schema":"findgood.applier-state.v1","appliedSeqs":{"dev_m":[1,2]},"acknowledgedSeq":{"dev_m":2},"clips":{}}"#.utf8)
+            .write(to: base.workspace.appendingPathComponent("mirror/applier-state.json"))
+        let journals = VaultJournals(appliers: [libraryId: JournalApplier(library: base)])
+        let me = token("Laptop", [.mirror])
+        let legacy = VaultID.make("jnl"), fresh = VaultID.make("jnl")
+        var clock: Int64 = 10_000
+        func rate(_ seq: Int, _ rating: Int, journal: String, continues: Bool) -> VaultJournalBatch {
+            clock += 1_000
+            return VaultJournalBatch(deviceId: "dev_m", entries: [entry(seq, clip.id, lib: libraryId, ms: clock, .setRating(rating))],
+                                     journalId: journal, continuesDevice: continues)
+        }
+        // The old journal, now with an id, sends seq 2 again (its answer was lost) and then 3.
+        let resent = try await journals.apply(rate(2, 2, journal: legacy, continues: true), from: me)
+        XCTAssertEqual(resent.applied ?? [], [])
+        XCTAssertEqual(resent.appliedThrough, 2)
+        let next = try await journals.apply(rate(3, 3, journal: legacy, continues: true), from: me)
+        XCTAssertEqual(next.applied, [3])
+        // A second drive's journal on the same Mac starts at 1, and is taken.
+        let other = try await journals.apply(rate(1, 4, journal: fresh, continues: false), from: me)
+        XCTAssertEqual(other.applied, [1])
+        XCTAssertEqual(try base.record(clip.id)?.rating, 4)
+        // No journal id: refused, in words.
+        do {
+            _ = try await journals.apply(VaultJournalBatch(deviceId: "dev_m", entries: [entry(9, clip.id, lib: libraryId, .setRating(5))]), from: me)
+            XCTFail("a batch with no journal id was taken")
+        } catch { XCTAssertEqual(vaultError(error)?.status, 400) }
     }
 
     // MARK: N9. The change feed never skips a revision

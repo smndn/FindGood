@@ -155,7 +155,7 @@ final class VaultEndToEndTests: XCTestCase {
                                 bytes: 250_000, verified: Date())
         let applied = try await client.sendJournal(VaultJournalBatch(deviceId: "dev_travelmac", entries: [
             JournalEntry(seq: 1, stamp: VaultStamp(ms: 1_000, counter: 0, device: "dev_travelmac"), libraryId: libraryId, clipId: id, baseRev: nil, op: .addClip(road)),
-        ], locationId: "loc_travelssdzzzzzzzzzzzzzzzzz"))
+        ], locationId: "loc_travelssdzzzzzzzzzzzzzzzzz", journalId: VaultID.make("jnl")))
         XCTAssertEqual(applied.appliedThrough, 1)
         XCTAssertTrue(try XCTUnwrap(try FileMirrorRecordStore(library: library).get(clipId: id)).onlyCopy)
 
@@ -267,8 +267,11 @@ final class VaultEndToEndTests: XCTestCase {
         VaultJournalBatch(deviceId: device, entries: ops.enumerated().map { i, op in
             JournalEntry(seq: seq + i, stamp: VaultStamp(ms: 1_000 + Int64(seq + i), counter: 0, device: device), libraryId: libraryId,
                          clipId: clip, baseRev: nil, op: op)
-        }, locationId: location)
+        }, locationId: location, journalId: journals[device, default: VaultID.make("jnl")])
     }
+
+    /// Each test device's one mirror journal.
+    lazy var journals: [String: String] = ["dev_laptopa": VaultID.make("jnl"), "dev_laptopb": VaultID.make("jnl")]
 
     func testAPairedDeviceActsOnlyOnTheMirrorDriveItFirstSyncedWith() async throws {
         let relative = "MAY-26/BOM-KUL-ADL/X4/WING.MOV"

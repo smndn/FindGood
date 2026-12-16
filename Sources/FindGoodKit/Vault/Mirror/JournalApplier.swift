@@ -218,6 +218,16 @@ public final class JournalApplier: @unchecked Sendable {
     static let baseWriter = "base"
 
     private let lock = NSLock()
+    /// `applier-state.json.lock`, beside the state: held (`flock`) for every change, so the app on the base and
+    /// `findgood serve` (or the CLI) applying at once never lose each other's seqs or merge notes.
+    private var stateLockURL: URL { stateURL.appendingPathExtension("lock") }
+
+    /// `body` holding this process's lock and the state file's `flock`. Never call it from inside a catalogue lock
+    /// (`Library.update`): the applier takes the state's lock first, then the catalogue's.
+    private func exclusively<T>(_ body: () throws -> T) throws -> T {
+        try lock.withLock { try MirrorFileLock.withLock(stateLockURL, body) }
+    }
+
     /// Test hook: runs before each of the applier's files is written.
     var beforeSave: ((URL) throws -> Void)?
 
@@ -271,11 +281,40 @@ public final class JournalApplier: @unchecked Sendable {
         var lastReviewWriter: String? { reviewWriters?.max { $0.value < $1.value }?.key }
     }
 
+    /// What the base has taken from one journal: the seqs applied (or refused, or skipped) and the highest one.
+    private struct JournalProgress: Codable, Equatable {
+        var deviceId: String
+        var appliedSeqs: [Int] = []
+        var acknowledgedSeq: Int = 0
+    }
+
+    /// `applier-state.json`. Since v2, seqs are kept per journal (`journals`, by `<deviceId>/<journalId>`): two journals
+    /// from one Mac (a second or re-made mirror drive, a Migration Assistant copy) are two journals, and neither's
+    /// entries are ever taken for the other's. A v1 file's per-device seqs stay in `appliedSeqs` / `acknowledgedSeq`
+    /// until the journal they came from syncs again (`continuesDevice`), and keep serving callers that name no journal.
     private struct ApplierState: Codable, Equatable {
-        var schema = "findgood.applier-state.v1"
+        var schema = "findgood.applier-state.v2"
+        var journals: [String: JournalProgress] = [:]
+        /// Seqs by device id, from before journals had ids.
         var appliedSeqs: [String: [Int]] = [:]
         var acknowledgedSeq: [String: Int] = [:]
         var clips: [String: ClipMergeMeta] = [:]
+
+        init() {}
+
+        private enum CodingKeys: String, CodingKey { case schema, journals, appliedSeqs, acknowledgedSeq, clips }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            schema = "findgood.applier-state.v2"
+            journals = try c.decodeIfPresent([String: JournalProgress].self, forKey: .journals) ?? [:]
+            appliedSeqs = try c.decodeIfPresent([String: [Int]].self, forKey: .appliedSeqs) ?? [:]
+            acknowledgedSeq = try c.decodeIfPresent([String: Int].self, forKey: .acknowledgedSeq) ?? [:]
+            clips = try c.decodeIfPresent([String: ClipMergeMeta].self, forKey: .clips) ?? [:]
+        }
+
+        /// The key a journal's progress is kept under: its device and its own id, so neither alone can stand for another's.
+        static func key(device: String, journal: String) -> String { device + "/" + journal }
     }
 
     public init(
@@ -316,23 +355,46 @@ public final class JournalApplier: @unchecked Sendable {
     /// `mirrorLocationId` is the sending mirror's own location (a rename changes only its path there; an eviction or a
     /// new clip is only ever about its copy there). `deviceLocations`, when it maps the device, decides instead.
     ///
+    /// `journal` is the mirror journal's own id (`MirrorJournal.identity`): a seq is a duplicate only of the same
+    /// journal's (from the same device), so a second journal on one Mac starting again at 1 is never swallowed. Without
+    /// one (in-process callers from before journal ids), seqs are counted per device as they were. `continuesDevice`: the
+    /// journal was kept before journals had ids, so its first batch takes the device's old seqs as its own.
+    ///
     /// The effects are saved before the record of what was applied: Needs a look and delete requests first, then
     /// `applier-state.json`. A stop between them leaves entries to be applied again (Needs a look for one already
     /// applied, at worst), never applied entries whose effects were lost.
-    public func apply(entries: [JournalEntry], from deviceId: String, mirrorLocationId: String? = nil) throws -> ApplyResult {
+    public func apply(entries: [JournalEntry], from deviceId: String, journal: String? = nil, continuesDevice: Bool = false,
+                      mirrorLocationId: String? = nil) throws -> ApplyResult {
         let masters = effectiveMasterLocationIds
         store.noteMasterLocations(masters)
         let protected = protectedLocationIds(masters: masters)
         let own = ownLocation(of: deviceId, claimed: mirrorLocationId, protected: protected)
-        return try lock.withLock {
+        return try exclusively {
             var state = try loadStateLocked()
             var needsALookList = try loadNeedsALookLocked()
             var pendingDeletesList = try loadPendingDeletesLocked()
-            var seenSet = Set(state.appliedSeqs[deviceId] ?? [])
-            var ackSeq = state.acknowledgedSeq[deviceId] ?? 0
+            var stateDirty = false
+            var progress: JournalProgress
+            if let journal {
+                let key = ApplierState.key(device: deviceId, journal: journal)
+                if let known = state.journals[key] {
+                    progress = known
+                } else if continuesDevice, let old = state.appliedSeqs[deviceId] {
+                    // The journal the device kept before journals had ids: it carries on from the seqs it had then, once.
+                    progress = JournalProgress(deviceId: deviceId, appliedSeqs: old, acknowledgedSeq: state.acknowledgedSeq[deviceId] ?? 0)
+                    state.appliedSeqs[deviceId] = nil
+                    state.acknowledgedSeq[deviceId] = nil
+                    stateDirty = true
+                } else {
+                    progress = JournalProgress(deviceId: deviceId)
+                }
+            } else {
+                progress = JournalProgress(deviceId: deviceId, appliedSeqs: state.appliedSeqs[deviceId] ?? [], acknowledgedSeq: state.acknowledgedSeq[deviceId] ?? 0)
+            }
+            var seenSet = Set(progress.appliedSeqs)
+            var ackSeq = progress.acknowledgedSeq
             var result = ApplyResult(acknowledgedSeq: ackSeq)
 
-            var stateDirty = false
             var needsALookDirty = false
             var pendingDeletesDirty = false
 
@@ -414,8 +476,14 @@ public final class JournalApplier: @unchecked Sendable {
                 try savePendingDeletesLocked(pendingDeletesList)
             }
             if stateDirty {
-                state.appliedSeqs[deviceId] = seenSet.sorted()
-                state.acknowledgedSeq[deviceId] = ackSeq
+                progress.appliedSeqs = seenSet.sorted()
+                progress.acknowledgedSeq = ackSeq
+                if let journal {
+                    state.journals[ApplierState.key(device: deviceId, journal: journal)] = progress
+                } else {
+                    state.appliedSeqs[deviceId] = progress.appliedSeqs
+                    state.acknowledgedSeq[deviceId] = ackSeq
+                }
                 try saveStateLocked(state)
             }
 
@@ -434,7 +502,7 @@ public final class JournalApplier: @unchecked Sendable {
         decision: ClipRecord.Review.Decision?,
         stamp: VaultStamp
     ) throws -> VaultClipRecord {
-        try lock.withLock {
+        try exclusively {
             guard var clip = try store.get(clipId: clipId) else {
                 throw FindGoodError.invalid("Clip \(clipId) was not found.")
             }
@@ -461,7 +529,7 @@ public final class JournalApplier: @unchecked Sendable {
         rating: Int?,
         stamp: VaultStamp
     ) throws -> VaultClipRecord {
-        try lock.withLock {
+        try exclusively {
             if let rating, !(1...5).contains(rating) {
                 throw FindGoodError.invalid("Rating must be between 1 and 5.")
             }
@@ -491,7 +559,7 @@ public final class JournalApplier: @unchecked Sendable {
         removed: [String] = [],
         stamp: VaultStamp
     ) throws -> VaultClipRecord {
-        try lock.withLock {
+        try exclusively {
             guard var clip = try store.get(clipId: clipId) else {
                 throw FindGoodError.invalid("Clip \(clipId) was not found.")
             }
@@ -527,7 +595,7 @@ public final class JournalApplier: @unchecked Sendable {
     @discardableResult
     public func markArrived(clipId: String, masterLocation: ClipLocation, masterRoot: URL? = nil) throws -> VaultClipRecord {
         store.noteMasterLocations([masterLocation.at])
-        return try lock.withLock {
+        return try exclusively {
             guard var clip = try store.get(clipId: clipId) else {
                 throw FindGoodError.invalid("Clip \(clipId) was not found.")
             }
@@ -559,7 +627,7 @@ public final class JournalApplier: @unchecked Sendable {
 
     /// Resolves a **Needs a look** item: `keepMirror = true` applies the mirror's value; `false` keeps the master's.
     public func resolveNeedsALook(id: String, keepMirror: Bool, at stamp: VaultStamp) throws {
-        try lock.withLock {
+        try exclusively {
             var list = try loadNeedsALookLocked()
             guard let index = list.items.firstIndex(where: { $0.id == id }) else { return }
             let item = list.items.remove(at: index)
@@ -1119,7 +1187,12 @@ extension JournalApplier: JournalApplying {
     /// A mirror's batch, applied to this library. Answers what was taken (the mirror drops its lines up to
     /// `appliedThrough`), what waits for Simon, and what was refused.
     public func apply(_ batch: VaultJournalBatch, from token: VaultTokens.Token) async throws -> VaultJournalResult {
-        let result = try apply(entries: batch.entries, from: batch.deviceId, mirrorLocationId: batch.locationId)
+        guard token.allows(.mirror) else {
+            throw VaultError.forbidden("“\(token.name)” can't send a mirror's journal: that needs the mirror scope, which only FindGood on a paired Mac has.")
+        }
+        let journal = try VaultJournals.journalId(of: batch)
+        let result = try apply(entries: batch.entries, from: batch.deviceId, journal: journal, continuesDevice: batch.continuesDevice ?? false,
+                               mirrorLocationId: batch.locationId)
         return VaultJournalResult(appliedThrough: result.acknowledgedSeq, needsALook: result.needsALook.map(\.entrySeq), rev: result.newRev,
                                   applied: result.applied, refused: result.refused)
     }
@@ -1147,6 +1220,7 @@ public final class VaultJournals: JournalApplying, @unchecked Sendable {
         guard token.allows(.mirror) else {
             throw VaultError.forbidden("“\(token.name)” can't send a mirror's journal: that needs the mirror scope, which only FindGood on a paired Mac has.")
         }
+        let journal = try Self.journalId(of: batch)
         // One token, one Mac: the device id its first journal named.
         if let tokens, case .refused(let why) = try tokens.claimDevice(batch.deviceId, for: token.id) {
             throw VaultError.forbidden(why)
@@ -1160,7 +1234,8 @@ public final class VaultJournals: JournalApplying, @unchecked Sendable {
                 appliedThrough = max(appliedThrough, entries.map(\.seq).max() ?? 0)
                 continue
             }
-            let result = try applier.apply(entries: entries, from: batch.deviceId, mirrorLocationId: drive)
+            let result = try applier.apply(entries: entries, from: batch.deviceId, journal: journal, continuesDevice: batch.continuesDevice ?? false,
+                                           mirrorLocationId: drive)
             appliedThrough = max(appliedThrough, result.acknowledgedSeq)
             rev = max(rev, result.newRev)
             needsALook += result.needsALook.map(\.entrySeq)
@@ -1173,6 +1248,14 @@ public final class VaultJournals: JournalApplying, @unchecked Sendable {
             }
         }
         return VaultJournalResult(appliedThrough: appliedThrough, needsALook: needsALook.sorted(), rev: rev, applied: applied.sorted(), refused: refused)
+    }
+
+    /// The batch's journal id (`jnl_…`): seqs are counted per journal, so a batch without one can't be taken safely.
+    static func journalId(of batch: VaultJournalBatch) throws -> String {
+        guard let id = batch.journalId, VaultID.isValid(id, prefix: "jnl") else {
+            throw VaultError.badRequest("This journal has no id (FindGood on that Mac is older than the base's). Update it, then sync again.")
+        }
+        return id
     }
 
     /// The drive a batch speaks for, and why not when it names one that isn't the token's. Without `tokens`, the one it

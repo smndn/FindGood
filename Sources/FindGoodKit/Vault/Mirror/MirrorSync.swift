@@ -20,11 +20,16 @@ public struct JournalPostRequest: Codable, Equatable, Sendable {
     public var deviceId: String
     public var libraryId: String
     public var entries: [JournalEntry]
+    /// The journal's own id (`MirrorJournal.identity`).
+    public var journalId: String?
+    public var continuesDevice: Bool?
 
-    public init(deviceId: String, libraryId: String, entries: [JournalEntry]) {
+    public init(deviceId: String, libraryId: String, entries: [JournalEntry], journalId: String? = nil, continuesDevice: Bool? = nil) {
         self.deviceId = deviceId
         self.libraryId = libraryId
         self.entries = entries
+        self.journalId = journalId
+        self.continuesDevice = continuesDevice
     }
 }
 
@@ -33,12 +38,18 @@ public protocol MirrorTransport: Sendable {
     func sendJournal(_ entries: [JournalEntry], from deviceId: String) async throws -> ApplyResult
     /// The same, saying which location the mirror is (so a rename there changes only its own path).
     func sendJournal(_ entries: [JournalEntry], from deviceId: String, locationId: String?) async throws -> ApplyResult
+    /// The same, saying which journal they're from (`MirrorJournal.identity`): the base counts seqs per journal.
+    func sendJournal(_ entries: [JournalEntry], from deviceId: String, journal: JournalIdentity?, locationId: String?) async throws -> ApplyResult
     func fetchChanges(since rev: Int) async throws -> ChangeFeed
 }
 
 public extension MirrorTransport {
     func sendJournal(_ entries: [JournalEntry], from deviceId: String, locationId: String?) async throws -> ApplyResult {
         try await sendJournal(entries, from: deviceId)
+    }
+
+    func sendJournal(_ entries: [JournalEntry], from deviceId: String, journal: JournalIdentity?, locationId: String?) async throws -> ApplyResult {
+        try await sendJournal(entries, from: deviceId, locationId: locationId)
     }
 }
 
@@ -73,6 +84,10 @@ public final class DirectTransport: MirrorTransport, @unchecked Sendable {
 
     public func sendJournal(_ entries: [JournalEntry], from deviceId: String, locationId: String?) async throws -> ApplyResult {
         try applier.apply(entries: entries, from: deviceId, mirrorLocationId: locationId)
+    }
+
+    public func sendJournal(_ entries: [JournalEntry], from deviceId: String, journal: JournalIdentity?, locationId: String?) async throws -> ApplyResult {
+        try applier.apply(entries: entries, from: deviceId, journal: journal?.id, continuesDevice: journal?.continuesDevice ?? false, mirrorLocationId: locationId)
     }
 
     /// Records newer than `rev` (every record for `rev` 0, as the base's feed gives them), with the master's registry.
@@ -138,8 +153,13 @@ public struct RemoteTransport: MirrorTransport, Sendable {
     }
 
     public func sendJournal(_ entries: [JournalEntry], from deviceId: String, locationId: String?) async throws -> ApplyResult {
+        try await sendJournal(entries, from: deviceId, journal: nil, locationId: locationId)
+    }
+
+    public func sendJournal(_ entries: [JournalEntry], from deviceId: String, journal: JournalIdentity?, locationId: String?) async throws -> ApplyResult {
         if let client {
-            let answer = try await client.sendJournal(VaultJournalBatch(deviceId: deviceId, entries: entries, locationId: locationId ?? self.locationId))
+            let answer = try await client.sendJournal(VaultJournalBatch(deviceId: deviceId, entries: entries, locationId: locationId ?? self.locationId,
+                                                                        journalId: journal?.id, continuesDevice: journal?.continuesDevice == true ? true : nil))
             return ApplyResult(acknowledgedSeq: answer.appliedThrough, applied: answer.applied ?? [], refused: answer.refused ?? [], newRev: answer.rev)
         }
         guard let postJournal else {
@@ -147,7 +167,8 @@ public struct RemoteTransport: MirrorTransport, Sendable {
                 "RemoteTransport is not wired to an HTTP client yet (expected POST \(Self.journalPath) at \(baseURL.absoluteString))."
             )
         }
-        let body = JournalPostRequest(deviceId: deviceId, libraryId: libraryId, entries: entries)
+        let body = JournalPostRequest(deviceId: deviceId, libraryId: libraryId, entries: entries, journalId: journal?.id,
+                                      continuesDevice: journal?.continuesDevice == true ? true : nil)
         return try await postJournal(baseURL, bearerToken, body)
     }
 
@@ -275,7 +296,7 @@ public final class MirrorSync: @unchecked Sendable {
         let pending = try journal.unacknowledged()
         var applyResult: ApplyResult?
         if !pending.entries.isEmpty {
-            let applied = try await transport.sendJournal(pending.entries, from: journal.deviceId, locationId: locationId)
+            let applied = try await transport.sendJournal(pending.entries, from: journal.deviceId, journal: try journal.identity(), locationId: locationId)
             if applied.acknowledgedSeq > 0 {
                 try journal.acknowledge(seq: applied.acknowledgedSeq)
             }
