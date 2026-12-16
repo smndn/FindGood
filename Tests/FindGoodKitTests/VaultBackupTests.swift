@@ -659,9 +659,92 @@ final class VaultBackupTests: XCTestCase {
         XCTAssertEqual(result.verifiedFiles, ["RawFootage/MAY-26/good.mov"])
         XCTAssertEqual(result.failedFiles.map(\.path), ["RawFootage/MAY-26/bad\nname.mov"])
     }
+
+    // MARK: - H10: external pause mid-batch is preserved and honoured
+
+    func testH10ExternalPauseMidBatchIsNotClobberedAndStopsNextBatch() async throws {
+        try writeFile(under: masterRoot, relativePath: "RawFootage/MAY-26/first.mov", content: "batch-one-bytes")
+        try writeFile(under: masterRoot, relativePath: "RawFootage/APR-26/second.mov", content: "batch-two-bytes")
+
+        let config = BackupConfig(
+            masterRoot: masterRoot,
+            remote: remoteRoot.path,
+            folders: ["RawFootage"],
+            schedule: .anyTime,
+            batchSize: 1
+        )
+        let runner = FakeRcloneRunner(remoteRoot: remoteRoot)
+        let stateDir = self.stateFolder!
+        let externalPauseOnce = OneShotFlag()
+        runner.onCopyStarted = {
+            if externalPauseOnce.fire() {
+                // Simulate another process running `findgood backup pause` while batch 1 is uploading.
+                let externalBackup = DriveBackup(
+                    config: config,
+                    runner: FakeRcloneRunner(remoteRoot: self.remoteRoot),
+                    stateFolder: stateDir
+                )
+                try? externalBackup.pause()
+            }
+        }
+
+        let backup = DriveBackup(config: config, runner: runner, stateFolder: stateFolder)
+        let result = try await backup.run()
+
+        XCTAssertEqual(result.stopReason, .paused, "Expected run() to honour external pause after batch 1, got \(result.stopReason)")
+        XCTAssertEqual(result.verifiedFiles, ["RawFootage/MAY-26/first.mov"])
+        XCTAssertEqual(runner.recordedCalls.filter { $0.first == "copy" }.count, 1, "Batch 2 must not start after external pause")
+        XCTAssertEqual(backup.store.loadLedger()?.paused, true, "ledger.json must keep paused == true")
+        XCTAssertEqual(backup.store.loadStatus()?.paused, true, "status.json must keep paused == true")
+        XCTAssertTrue(backup.status().paused)
+    }
+
+    func testH10ExternalPauseOnFinalBatchIsNotClobbered() async throws {
+        try writeFile(under: masterRoot, relativePath: "RawFootage/MAY-26/only.mov", content: "only-batch-bytes")
+
+        let config = BackupConfig(
+            masterRoot: masterRoot,
+            remote: remoteRoot.path,
+            folders: ["RawFootage"],
+            schedule: .anyTime,
+            batchSize: 1
+        )
+        let runner = FakeRcloneRunner(remoteRoot: remoteRoot)
+        let stateDir = self.stateFolder!
+        let externalPauseOnce = OneShotFlag()
+        runner.onCopyStarted = {
+            if externalPauseOnce.fire() {
+                let externalBackup = DriveBackup(
+                    config: config,
+                    runner: FakeRcloneRunner(remoteRoot: self.remoteRoot),
+                    stateFolder: stateDir
+                )
+                try? externalBackup.pause()
+            }
+        }
+
+        let backup = DriveBackup(config: config, runner: runner, stateFolder: stateFolder)
+        let result = try await backup.run()
+
+        XCTAssertEqual(result.verifiedFiles, ["RawFootage/MAY-26/only.mov"])
+        XCTAssertEqual(backup.store.loadLedger()?.paused, true, "Final batch must not clobber external paused == true in ledger.json")
+        XCTAssertEqual(backup.store.loadStatus()?.paused, true, "Final batch must not clobber external paused == true in status.json")
+        XCTAssertTrue(backup.status().paused)
+    }
 }
 
 // MARK: - Test doubles
+
+private final class OneShotFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fired = false
+    func fire() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if fired { return false }
+        fired = true
+        return true
+    }
+}
 
 private final class MutableClock: @unchecked Sendable {
     private let lock = NSLock()
@@ -685,6 +768,7 @@ private final class FakeRcloneRunner: RcloneRunning, @unchecked Sendable {
     var omitHashForPaths: Set<String> = []
     var simulateUploadLimitOnNextCopy = false
     var simulatedSpeedBytesPerSecond: Double = 5_000_000
+    var onCopyStarted: (@Sendable () -> Void)?
 
     init(remoteRoot: URL) {
         self.remoteRoot = remoteRoot.standardizedFileURL
@@ -697,11 +781,11 @@ private final class FakeRcloneRunner: RcloneRunning, @unchecked Sendable {
 
     func run(arguments: [String], onProgress: (@Sendable (RcloneProgress) -> Void)?) async throws -> RcloneRunResult {
         try Self.validateSafeCommand(arguments)
-        let (shouldHitLimit, omitted, speed) = lock.withLock { () -> (Bool, Set<String>, Double) in
+        let (shouldHitLimit, omitted, speed, copyHook) = lock.withLock { () -> (Bool, Set<String>, Double, (@Sendable () -> Void)?) in
             calls.append(arguments)
             let hit = simulateUploadLimitOnNextCopy && arguments.first == "copy"
             if hit { simulateUploadLimitOnNextCopy = false }
-            return (hit, omitHashForPaths, simulatedSpeedBytesPerSecond)
+            return (hit, omitHashForPaths, simulatedSpeedBytesPerSecond, onCopyStarted)
         }
 
         guard let verb = arguments.first else {
@@ -712,6 +796,7 @@ private final class FakeRcloneRunner: RcloneRunning, @unchecked Sendable {
         case "lsjson":
             return try handleListJSON(arguments: arguments, omitHashForPaths: omitted)
         case "copy":
+            copyHook?()
             if shouldHitLimit {
                 let errLine = #"{"level":"error","msg":"Failed to copy: googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded"}"#
                 return RcloneRunResult(

@@ -216,40 +216,38 @@ public final class DriveBackup: @unchecked Sendable {
     /// Pauses backup, persists the paused state, and cancels any in-flight rclone transfer cleanly.
     public func pause() throws {
         let now = clock()
-        var ledger = loadOrCreateLedger(now: now)
-        ledger.paused = true
-        ledger.updatedAt = now
-        try store.saveLedger(ledger)
+        let updated = try store.withLock { () -> BackupStatus in
+            var ledger = loadOrCreateLedger(now: now)
+            ledger.paused = true
+            ledger.updatedAt = now
+            try store.saveLedger(ledger)
+            return rebuildAndSaveStatus(ledger: ledger, plan: store.loadPlan(), now: now, alreadyLocked: true)
+        }
 
         lock.lock()
         pauseRequested = true
+        cachedStatus = updated
         let running = activeTask
         lock.unlock()
         running?.cancel()
-
-        let updated = rebuildAndSaveStatus(ledger: ledger, plan: store.loadPlan(), now: now)
-        lock.lock()
-        cachedStatus = updated
-        lock.unlock()
     }
 
     /// Resumes backup after a pause, keeping all progress recorded in the ledger.
     public func resume() throws {
         let now = clock()
-        var ledger = loadOrCreateLedger(now: now)
-        ledger.paused = false
-        if ledger.lastProblem == "Paused" {
-            ledger.lastProblem = nil
+        let updated = try store.withLock { () -> BackupStatus in
+            var ledger = loadOrCreateLedger(now: now)
+            ledger.paused = false
+            if ledger.lastProblem == "Paused" {
+                ledger.lastProblem = nil
+            }
+            ledger.updatedAt = now
+            try store.saveLedger(ledger)
+            return rebuildAndSaveStatus(ledger: ledger, plan: store.loadPlan(), now: now, alreadyLocked: true)
         }
-        ledger.updatedAt = now
-        try store.saveLedger(ledger)
 
         lock.lock()
         pauseRequested = false
-        lock.unlock()
-
-        let updated = rebuildAndSaveStatus(ledger: ledger, plan: store.loadPlan(), now: now)
-        lock.lock()
         cachedStatus = updated
         lock.unlock()
     }
@@ -380,9 +378,7 @@ public final class DriveBackup: @unchecked Sendable {
         while index < queue.count {
             let now = clock()
             // Reload paused flag from disk so an external `findgood backup pause` takes effect between batches.
-            if let onDisk = store.loadLedger(), onDisk.paused {
-                ledger.paused = true
-            }
+            syncPauseFromDisk(&ledger)
             if isPaused(ledger: ledger) {
                 let st = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: now)
                 onEvent?(.stopped(.paused, "Paused"))
@@ -420,7 +416,7 @@ public final class DriveBackup: @unchecked Sendable {
                 if now < until {
                     let msg = "Google's daily limit reached, carrying on tomorrow"
                     ledger.lastProblem = msg
-                    try store.saveLedger(ledger)
+                    try saveLedgerPreservingPause(&ledger)
                     let st = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: now)
                     onEvent?(.stopped(.uploadLimitReached, msg))
                     return BackupRunResult(
@@ -484,7 +480,7 @@ public final class DriveBackup: @unchecked Sendable {
                     problem: msg,
                     updatedAt: now
                 )
-                try store.saveLedger(ledger)
+                try saveLedgerPreservingPause(&ledger)
                 onEvent?(.failed(relativePath: nextItem.relativePath, message: msg))
                 index += 1
                 continue
@@ -502,7 +498,7 @@ public final class DriveBackup: @unchecked Sendable {
                         problem: msg,
                         updatedAt: now
                     )
-                    try store.saveLedger(ledger)
+                    try saveLedgerPreservingPause(&ledger)
                     onEvent?(.failed(relativePath: nextItem.relativePath, message: msg))
                     index += 1
                     continue
@@ -552,6 +548,7 @@ public final class DriveBackup: @unchecked Sendable {
                 copyResult = try await copyBatch(batch, onEvent: onEvent)
             } catch is CancellationError {
                 let nowCancel = clock()
+                syncPauseFromDisk(&ledger)
                 if isPaused(ledger: ledger) {
                     let st = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: nowCancel)
                     onEvent?(.stopped(.paused, "Paused"))
@@ -590,7 +587,7 @@ public final class DriveBackup: @unchecked Sendable {
                 let msg = "Google's daily limit reached, carrying on tomorrow"
                 ledger.limitCooldownUntil = batchEnd.addingTimeInterval(24 * 3600)
                 ledger.lastProblem = msg
-                try store.saveLedger(ledger)
+                try saveLedgerPreservingPause(&ledger)
                 let st = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: batchEnd)
                 onEvent?(.stopped(.uploadLimitReached, msg))
                 return BackupRunResult(
@@ -621,7 +618,7 @@ public final class DriveBackup: @unchecked Sendable {
                     )
                     onEvent?(.failed(relativePath: item.relativePath, message: msg))
                 }
-                try store.saveLedger(ledger)
+                try saveLedgerPreservingPause(&ledger)
                 _ = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: batchEnd)
                 continue
             }
@@ -661,7 +658,7 @@ public final class DriveBackup: @unchecked Sendable {
                     let msg = "Google's daily limit reached, carrying on tomorrow"
                     ledger.limitCooldownUntil = verifyNow.addingTimeInterval(24 * 3600)
                     ledger.lastProblem = msg
-                    try store.saveLedger(ledger)
+                    try saveLedgerPreservingPause(&ledger)
                     let st = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: verifyNow)
                     onEvent?(.stopped(.uploadLimitReached, msg))
                     return BackupRunResult(
@@ -803,17 +800,16 @@ public final class DriveBackup: @unchecked Sendable {
             if mismatches.isEmpty && failedFiles.isEmpty && skippedOverwrites.isEmpty {
                 ledger.lastProblem = nil
             }
-            ledger.paused = isPaused(ledger: ledger)
-            try store.saveLedger(ledger)
+            try saveLedgerPreservingPause(&ledger)
             _ = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: clock())
         }
 
         let endNow = clock()
         let hasProblems = !mismatches.isEmpty || !failedFiles.isEmpty || !skippedOverwrites.isEmpty
-        ledger.paused = isPaused(ledger: ledger)
+        syncPauseFromDisk(&ledger)
         if !hasProblems {
             ledger.lastProblem = nil
-            try store.saveLedger(ledger)
+            try saveLedgerPreservingPause(&ledger)
         }
         let finalStatus = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: endNow)
         let stopReason: BackupRunResult.StopReason = hasProblems ? .completedWithProblems : .completed
@@ -953,6 +949,19 @@ public final class DriveBackup: @unchecked Sendable {
         return mem || ledger.paused
     }
 
+    private func syncPauseFromDisk(_ ledger: inout BackupLedger) {
+        if let onDisk = store.loadLedger(), onDisk.paused {
+            ledger.paused = true
+        }
+    }
+
+    private func saveLedgerPreservingPause(_ ledger: inout BackupLedger) throws {
+        if isPaused(ledger: ledger) {
+            ledger.paused = true
+        }
+        try store.saveLedgerPreservingPause(&ledger)
+    }
+
     private func loadOrCreateLedger(now: Date) -> BackupLedger {
         if var existing = store.loadLedger() {
             existing.locationId = locationId
@@ -971,7 +980,7 @@ public final class DriveBackup: @unchecked Sendable {
         return ledger
     }
 
-    private func rebuildAndSaveStatus(ledger: BackupLedger, plan: BackupPlan?, now: Date) -> BackupStatus {
+    private func buildStatus(ledger: BackupLedger, plan: BackupPlan?, now: Date) -> BackupStatus {
         let filesTotal: Int
         let bytesTotal: Int64
         let filesBackedUp: Int
@@ -1005,7 +1014,7 @@ public final class DriveBackup: @unchecked Sendable {
             eta = nil
         }
 
-        let status = BackupStatus(
+        return BackupStatus(
             locationId: ledger.locationId,
             filesTotal: filesTotal,
             filesBackedUp: filesBackedUp,
@@ -1018,7 +1027,26 @@ public final class DriveBackup: @unchecked Sendable {
             bytesPerSecond: speed,
             estimatedSecondsRemaining: eta
         )
-        try? store.saveStatus(status)
+    }
+
+    private func rebuildAndSaveStatus(ledger: BackupLedger, plan: BackupPlan?, now: Date, alreadyLocked: Bool = false) -> BackupStatus {
+        if alreadyLocked {
+            let status = buildStatus(ledger: ledger, plan: plan, now: now)
+            try? store.saveStatus(status)
+            lock.lock()
+            cachedStatus = status
+            lock.unlock()
+            return status
+        }
+        let status: BackupStatus = (try? store.withLock {
+            var effective = ledger
+            if let onDisk = store.loadLedger(), onDisk.paused {
+                effective.paused = true
+            }
+            let st = buildStatus(ledger: effective, plan: plan, now: now)
+            try? store.saveStatus(st)
+            return st
+        }) ?? buildStatus(ledger: ledger, plan: plan, now: now)
         lock.lock()
         cachedStatus = status
         lock.unlock()

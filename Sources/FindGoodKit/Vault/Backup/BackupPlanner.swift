@@ -285,7 +285,7 @@ public struct BackupPlanner: Sendable {
             ledger.lastProblem = "File on Google Drive doesn't match the master copy (different checksum): \(firstMismatch.relativePath)"
         }
         ledger.updatedAt = now
-        try store.saveLedger(ledger)
+        try store.saveLedgerPreservingPause(&ledger)
         try store.savePlan(plan)
 
         let bytesRemaining = max(Int64(0), totalBytes - backedUpBytes)
