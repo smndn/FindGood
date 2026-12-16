@@ -55,6 +55,20 @@ extension Library {
         }
     }
 
+    /// Takes the next revision without saving a record (the base's counter; claimed here first if no base has). A save
+    /// (`write`) gives one as it writes, which is better: nothing can come between the two.
+    public func takeRevision() throws -> Int {
+        if revisionCounter() == nil { try claimRevisions() }
+        return try withCatalogLock {
+            guard var counter = readRevision(), isClaimedHere(counter) else {
+                throw FindGoodError.invalid("\(root.path) isn't where the home base counts this library's changes.")
+            }
+            counter.rev += 1
+            try writeRevision(counter)
+            return counter.rev
+        }
+    }
+
     /// The counter, when this folder is where the base counts (nil on a mirror, a copy, or before a base claimed it).
     public func revisionCounter() -> LibraryRevision? {
         guard let saved = readRevision(), isClaimedHere(saved) else { return nil }

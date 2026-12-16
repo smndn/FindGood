@@ -166,7 +166,38 @@ public final class MirrorFiller: @unchecked Sendable {
         case alreadyPresent(sha256: String)
     }
 
-    /// Copies a single clip from `sourceRoot` into the mirror at the same relative path, with full verification.
+    /// One file of a clip on its way to the mirror: the primary, or another member of a 360 recording.
+    struct BundleFile {
+        var source: URL
+        var destination: URL
+        /// The relative path on the mirror, for messages.
+        var relativePath: String
+        var expected: String?
+    }
+
+    /// The clip's files: its own, and for a 360 recording (`record.capture360`) every other member of the recording,
+    /// which sit beside it (the lens files and the preview). Paths that would leave a folder are refused.
+    func bundleFiles(_ clip: VaultClipRecord, sourceRoot: URL, sourceRelPath: String, relativePath: String,
+                     expected: String?) throws -> [BundleFile] {
+        let source = try VaultPath.file(sourceRelPath, under: sourceRoot)
+        let destination = try VaultPath.file(relativePath, under: mirrorLibrary.root)
+        var files = [BundleFile(source: source, destination: destination, relativePath: relativePath, expected: expected)]
+        guard let bundle = clip.record.capture360?.bundle else { return files }
+        let folder = (relativePath as NSString).deletingLastPathComponent
+        for member in bundle.members where member.relativePath != bundle.id {
+            let name = (member.relativePath as NSString).lastPathComponent
+            guard !name.isEmpty, name != ".", name != "..", !name.hasPrefix(".") else { continue }
+            let path = folder.isEmpty ? name : folder + "/" + name
+            files.append(BundleFile(source: source.deletingLastPathComponent().appendingPathComponent(name),
+                                    destination: try VaultPath.file(path, under: mirrorLibrary.root), relativePath: path,
+                                    expected: member.sha256))
+        }
+        return files
+    }
+
+    /// Copies a single clip from `sourceRoot` into the mirror at the same relative path, with full verification. A
+    /// 360 recording comes over whole: every member is copied to a hidden `.partial`, read back and checked, and only
+    /// when all of them are right are they moved into place. Nothing of it appears if any one fails.
     public func copyClip(
         _ clip: VaultClipRecord,
         from sourceRoot: URL,
@@ -179,109 +210,88 @@ public final class MirrorFiller: @unchecked Sendable {
 
         let relativePath = clip.record.source.relativePath
         let sourceRelPath = sourceLocation?.path ?? relativePath
-        let sourceURL = sourceRoot.appendingPathComponent(sourceRelPath)
-        let destinationURL = mirrorLibrary.root.appendingPathComponent(relativePath)
+        let expectedRecordHash = sourceLocation?.sha256 ?? clip.sha256
+        let files = try bundleFiles(clip, sourceRoot: sourceRoot, sourceRelPath: sourceRelPath, relativePath: relativePath, expected: expectedRecordHash)
         let fm = FileManager.default
 
-        guard fm.fileExists(atPath: sourceURL.path) else {
-            throw FindGoodError.invalid("Source file is missing: \(sourceURL.path)")
+        for file in files where !fm.fileExists(atPath: file.source.path) {
+            throw FindGoodError.invalid(file.relativePath == relativePath ? "Source file is missing: \(file.source.path)"
+                                        : "\(file.relativePath) is missing beside \(relativePath), so the 360 recording isn't whole there.")
         }
+        let totalBytes = files.reduce(Int64(0)) { $0 + Int64((try? $1.source.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
 
-        let sourceValues = try sourceURL.resourceValues(forKeys: [.fileSizeKey])
-        let totalBytes = Int64(sourceValues.fileSize ?? 0)
-        let expectedRecordHash = sourceLocation?.sha256 ?? clip.sha256
-
-        // Never overwrite a different file already sitting at the destination path.
-        if fm.fileExists(atPath: destinationURL.path) {
-            let existingHash = try hasher(destinationURL)
-            let referenceHash = try expectedRecordHash ?? hasher(sourceURL)
-            if existingHash == referenceHash {
-                try finalizeMetadata(
-                    clip: clip,
-                    relativePath: relativePath,
-                    sha256: existingHash,
-                    bytes: totalBytes,
-                    destinationURL: destinationURL,
-                    libraryId: libraryId,
-                    deviceId: deviceId
-                )
-                events(.alreadyPresent(clipId: clip.id, relativePath: relativePath, sha256: existingHash))
-                return .alreadyPresent(sha256: existingHash)
-            } else {
-                throw FindGoodError.invalid("A different file is already at \(relativePath) on the mirror; refusing to overwrite it.")
+        // Never overwrite a different file already sitting at a destination path.
+        var present: [Int: String] = [:]
+        for (index, file) in files.enumerated() where fm.fileExists(atPath: file.destination.path) {
+            let existingHash = try hasher(file.destination)
+            let referenceHash = try file.expected ?? hasher(file.source)
+            guard existingHash == referenceHash else {
+                throw FindGoodError.invalid("A different file is already at \(file.relativePath) on the mirror; refusing to overwrite it.")
             }
+            present[index] = existingHash
+        }
+        if present.count == files.count, let primaryHash = present[0] {
+            try finalizeMetadata(clip: clip, relativePath: relativePath, sha256: primaryHash, bytes: totalBytes,
+                                 destinationURL: files[0].destination, libraryId: libraryId, deviceId: deviceId)
+            events(.alreadyPresent(clipId: clip.id, relativePath: relativePath, sha256: primaryHash))
+            return .alreadyPresent(sha256: primaryHash)
         }
 
         events(.copyStarted(clipId: clip.id, relativePath: relativePath, totalBytes: totalBytes))
 
-        let parentDir = destinationURL.deletingLastPathComponent()
-        try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
-        let partialURL = parentDir.appendingPathComponent(".\(destinationURL.lastPathComponent).partial")
-
-        // Remove any stale hidden partial from a previous interrupted run (never committed media).
-        if fm.fileExists(atPath: partialURL.path) {
-            try? fm.removeItem(at: partialURL)
-        }
-
-        var partialStillExists = true
+        var partials: [(index: Int, partial: URL)] = []
         defer {
-            if partialStillExists, fm.fileExists(atPath: partialURL.path) {
-                try? fm.removeItem(at: partialURL)
+            for item in partials where fm.fileExists(atPath: item.partial.path) { try? fm.removeItem(at: item.partial) }
+        }
+        var hashes = present
+        var copiedBytes: Int64 = 0
+        for (index, file) in files.enumerated() where present[index] == nil {
+            let parentDir = file.destination.deletingLastPathComponent()
+            try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+            let partialURL = parentDir.appendingPathComponent(".\(file.destination.lastPathComponent).partial")
+            // Remove any stale hidden partial from a previous interrupted run (never committed media).
+            if fm.fileExists(atPath: partialURL.path) { try? fm.removeItem(at: partialURL) }
+            partials.append((index, partialURL))
+
+            // Stream source -> hidden .partial in chunks while hashing the source bytes and checking cancellation.
+            let size = Int64((try? file.source.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            let (sourceHash, bytesCopied) = try streamToPartial(clipId: clip.id, from: file.source, to: partialURL, totalBytes: size, events: events)
+            try Task.checkCancellation()
+
+            // If the record already carried an expected SHA-256, confirm the source matched it too.
+            if let expected = file.expected, !expected.isEmpty, sourceHash != expected {
+                throw FindGoodError.invalid("Source file for \(file.relativePath) did not match its expected SHA-256.")
             }
+            // Optional test hook before read-back verification (e.g., to flip a byte in .partial).
+            if let beforeVerifyPartial { try beforeVerifyPartial(partialURL) }
+            try Task.checkCancellation()
+
+            // Read back the full .partial file from disk and compare its SHA-256 with the source's.
+            let copiedHash = try hasher(partialURL)
+            guard copiedHash == sourceHash else {
+                throw FindGoodError.invalid("Copied file for \(file.relativePath) failed SHA-256 verification (corrupted copy).")
+            }
+            hashes[index] = copiedHash
+            copiedBytes += bytesCopied
         }
-
-        // Stream source -> hidden .partial in chunks while hashing the source bytes and checking cancellation.
-        let (sourceHash, bytesCopied) = try streamToPartial(
-            clipId: clip.id,
-            from: sourceURL,
-            to: partialURL,
-            totalBytes: totalBytes,
-            events: events
-        )
-
         try Task.checkCancellation()
 
-        // If the record already carried an expected SHA-256, confirm the source matched it too.
-        if let expectedRecordHash, !expectedRecordHash.isEmpty, sourceHash != expectedRecordHash {
-            throw FindGoodError.invalid("Source file for \(relativePath) did not match its expected SHA-256.")
+        // Every file checked: only now move them into place, never over anything that appeared meanwhile.
+        for item in partials where fm.fileExists(atPath: files[item.index].destination.path) {
+            throw FindGoodError.invalid("A file appeared at \(files[item.index].relativePath) while copying; refusing to overwrite it.")
         }
-
-        // Optional test hook before read-back verification (e.g., to flip a byte in .partial).
-        if let beforeVerifyPartial {
-            try beforeVerifyPartial(partialURL)
+        for item in partials {
+            try fm.moveItem(at: item.partial, to: files[item.index].destination)
         }
+        partials = []
+        let primaryHash = hashes[0] ?? ""
 
-        try Task.checkCancellation()
+        // Sidecar and mirror state are written only AFTER the verified media files are in place.
+        try finalizeMetadata(clip: clip, relativePath: relativePath, sha256: primaryHash, bytes: totalBytes,
+                             destinationURL: files[0].destination, libraryId: libraryId, deviceId: deviceId)
 
-        // Read back the full .partial file from disk and compare its SHA-256 with the source's.
-        let copiedHash = try hasher(partialURL)
-        guard copiedHash == sourceHash else {
-            throw FindGoodError.invalid("Copied file for \(relativePath) failed SHA-256 verification (corrupted copy).")
-        }
-
-        try Task.checkCancellation()
-
-        // Double-check destination did not appear concurrently before moving into place.
-        if fm.fileExists(atPath: destinationURL.path) {
-            throw FindGoodError.invalid("A file appeared at \(relativePath) while copying; refusing to overwrite it.")
-        }
-
-        try fm.moveItem(at: partialURL, to: destinationURL)
-        partialStillExists = false
-
-        // Sidecar and mirror state are written only AFTER the verified media file is in place.
-        try finalizeMetadata(
-            clip: clip,
-            relativePath: relativePath,
-            sha256: copiedHash,
-            bytes: bytesCopied,
-            destinationURL: destinationURL,
-            libraryId: libraryId,
-            deviceId: deviceId
-        )
-
-        events(.copied(clipId: clip.id, relativePath: relativePath, sha256: copiedHash, bytes: bytesCopied))
-        return .copied(sha256: copiedHash, bytes: bytesCopied)
+        events(.copied(clipId: clip.id, relativePath: relativePath, sha256: primaryHash, bytes: copiedBytes))
+        return .copied(sha256: primaryHash, bytes: copiedBytes)
     }
 
     public enum EvictOutcome: Equatable, Sendable {
@@ -311,7 +321,7 @@ public final class MirrorFiller: @unchecked Sendable {
         let relativePath = held?.relativePath
             ?? latest.locations.first(where: { $0.at == mirrorLocationId && $0.role == .original })?.path
             ?? latest.record.source.relativePath
-        let mediaURL = mirrorLibrary.root.appendingPathComponent(relativePath)
+        let mediaURL = try VaultPath.file(relativePath, under: mirrorLibrary.root)
 
         // Determine the SHA-256 to match against another location.
         var expectedHash = held?.sha256
@@ -343,6 +353,15 @@ public final class MirrorFiller: @unchecked Sendable {
         if fm.fileExists(atPath: mediaURL.path) {
             if let trashedMedia = try trashFile(mediaURL) {
                 trashed.append(trashedMedia)
+            }
+        }
+        // A 360 recording leaves whole: its other members beside it go to the Trash too.
+        if let bundle = latest.record.capture360?.bundle {
+            for member in bundle.members where member.relativePath != bundle.id {
+                let name = (member.relativePath as NSString).lastPathComponent
+                guard !name.isEmpty, name != ".", name != "..", !name.hasPrefix(".") else { continue }
+                let url = mediaURL.deletingLastPathComponent().appendingPathComponent(name)
+                if fm.fileExists(atPath: url.path), let gone = try trashFile(url) { trashed.append(gone) }
             }
         }
 
