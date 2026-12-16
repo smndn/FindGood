@@ -214,6 +214,8 @@ import FindGoodKit
                 let base = try await link.pair(address: address, code: code, deviceName: VaultDevice.current().name)
                 model.connection = .connected(name: base.name, route: VaultLink.route(base.url))
                 model.code = ""
+                // An address off this network and the tailnet: said plainly under the connection.
+                model.problem = link.addressWarning
             } catch {
                 model.connection = .failed(error.localizedDescription)
             }
@@ -227,5 +229,6 @@ import FindGoodKit
     func disconnect() {
         link.forget()
         model?.connection = .notConnected
+        model?.problem = nil
     }
 }

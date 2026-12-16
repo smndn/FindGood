@@ -27,16 +27,28 @@ public struct VaultDownload: Sendable, Equatable {
 public final class VaultClient: VaultCalls, @unchecked Sendable {
     public let base: URL
     public let token: String?
+    /// The base id this Mac was paired with (`VaultPairResult.baseId`): a base that says another is refused.
+    public let pinnedBaseId: String?
     let session: URLSession
+    /// Proves the base (`POST /v1/hello`) before the token goes anywhere; nil without a token.
+    let proof: VaultBaseProof?
 
-    public init(base: URL, token: String?, session: URLSession = URLSession(configuration: .ephemeral)) {
-        self.base = base; self.token = token; self.session = session
+    /// With a token, every call first proves the base holds the token's key (and, with `pinnedBaseId`, is the one this
+    /// Mac paired with), once per `VaultBaseProof.lifetime` and again after a call that couldn't reach it (`VaultTrust`).
+    public init(base: URL, token: String?, pinnedBaseId: String? = nil, session: URLSession = URLSession(configuration: .ephemeral)) {
+        self.base = base; self.token = token; self.pinnedBaseId = pinnedBaseId; self.session = session
+        proof = token.map { VaultBaseProof(base: base, token: $0, pinnedBaseId: pinnedBaseId) }
     }
 
-    /// From `FINDGOOD_URL` and `FINDGOOD_TOKEN`; nil without the address.
+    /// From `FINDGOOD_URL`, `FINDGOOD_TOKEN` and (to pin it) `FINDGOOD_BASE_ID`; nil without the address.
     public static func fromEnvironment(_ environment: [String: String] = ProcessInfo.processInfo.environment) -> VaultClient? {
         guard let text = environment["FINDGOOD_URL"], let url = URL(string: text), url.scheme != nil else { return nil }
-        return VaultClient(base: url, token: environment["FINDGOOD_TOKEN"])
+        return VaultClient(base: url, token: environment["FINDGOOD_TOKEN"], pinnedBaseId: environment["FINDGOOD_BASE_ID"])
+    }
+
+    /// Proves the base before the token is sent (no-op without a token, or when proved lately).
+    func proveBase() async throws {
+        try await proof?.ensure(session: session)
     }
 
     // MARK: Plumbing
@@ -71,6 +83,7 @@ public final class VaultClient: VaultCalls, @unchecked Sendable {
     }
 
     func raw(_ request: URLRequest, body: Data? = nil) async throws -> (Data, HTTPURLResponse) {
+        try await proveBase()
         do {
             let result: (Data, URLResponse) = if let body { try await session.upload(for: request, from: body) } else { try await session.data(for: request) }
             guard let http = result.1 as? HTTPURLResponse else { throw VaultError.unavailable("The base didn't answer in HTTP.") }
@@ -78,6 +91,8 @@ public final class VaultClient: VaultCalls, @unchecked Sendable {
         } catch let error as VaultError {
             throw error
         } catch {
+            // The network may have changed: prove the base again before the token goes out next.
+            proof?.forget()
             throw VaultError.unavailable("Couldn't reach the base at \(base.absoluteString): \(error.localizedDescription)")
         }
     }
@@ -219,6 +234,7 @@ public final class VaultClient: VaultCalls, @unchecked Sendable {
 
     func download(path: String, to file: URL, range: Range<Int64>?, resume: Bool, expectedSHA256: String?,
                   progress: (@Sendable (VaultTransferProgress) -> Void)?) async throws -> VaultDownload {
+        try await proveBase()
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         if !resume { try? FileManager.default.removeItem(at: file) }
         if !FileManager.default.fileExists(atPath: file.path) { FileManager.default.createFile(atPath: file.path, contents: nil) }
@@ -270,6 +286,7 @@ public final class VaultClient: VaultCalls, @unchecked Sendable {
 
     /// Uploads a file from disk (streamed by URLSession, never read whole).
     func uploadFile(_ request: URLRequest, file: URL) async throws -> (Data, HTTPURLResponse) {
+        try await proveBase()
         do {
             let (data, response) = try await session.upload(for: request, fromFile: file)
             guard let http = response as? HTTPURLResponse else { throw VaultError.unavailable("The base didn't answer in HTTP.") }
@@ -277,6 +294,7 @@ public final class VaultClient: VaultCalls, @unchecked Sendable {
         } catch let error as VaultError {
             throw error
         } catch {
+            proof?.forget()
             throw VaultError.unavailable("Couldn't send \(file.lastPathComponent) to the base: \(error.localizedDescription)")
         }
     }

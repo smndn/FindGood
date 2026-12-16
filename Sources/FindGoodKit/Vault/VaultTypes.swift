@@ -270,6 +270,9 @@ public struct ArrivalReceipt: Codable, Equatable, Sendable {
     public var fromDevice: String
     public var files: [File]
     public var verifiedAt: Date
+    /// HMAC-SHA256 (hex) over `canonicalData()` with the uploading token's key, put on by the base as it sends the
+    /// receipt (`ArrivalReceipt.signed`). `ClearanceBook` keeps only receipts whose signature checks.
+    public var signature: String?
     public init(batchId: String, libraryId: String, locationId: String, fromDevice: String, files: [File], verifiedAt: Date) {
         schema = Self.currentSchema; self.batchId = batchId; self.libraryId = libraryId; self.locationId = locationId
         self.fromDevice = fromDevice; self.files = files; self.verifiedAt = verifiedAt

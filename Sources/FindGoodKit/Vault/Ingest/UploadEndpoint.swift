@@ -114,6 +114,13 @@ public protocol UploadEndpoint: Sendable {
     func putChunk(uploadId: String, index: Int, data: Data, sha256: String) async throws -> UploadStatus
     func finish(uploadId: String, _ request: UploadFinishRequest) async throws -> UploadStatus
     func status(uploadId: String) async throws -> UploadStatus
+    /// The key the base signs this endpoint's receipts with (`ArrivalReceipt.signed`): a receipt counts only when its
+    /// signature checks with it (`ClearanceBook.add`). Nil: none counts.
+    var receiptKey: Data? { get }
+}
+
+public extension UploadEndpoint {
+    var receiptKey: Data? { nil }
 }
 
 /// JSON for the upload conversation and receipts: ISO 8601 dates, sorted keys.
@@ -132,18 +139,28 @@ public enum IngestWire {
     public static let chunkHashHeader = "X-Chunk-SHA256"
 }
 
-/// Calls the receiver in this process.
+/// Calls the receiver in this process. Its receipts are signed here, with a key of its own made for this endpoint.
 public struct LocalUploadEndpoint: UploadEndpoint {
     public let receiver: IngestReceiver
-    public init(receiver: IngestReceiver) { self.receiver = receiver }
-    public func create(_ request: UploadCreateRequest) async throws -> UploadStatus { try await receiver.create(request) }
+    public let receiptKey: Data?
+    public init(receiver: IngestReceiver) {
+        self.receiver = receiver
+        receiptKey = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
+    }
+    public func create(_ request: UploadCreateRequest) async throws -> UploadStatus { signed(try await receiver.create(request)) }
     public func putChunk(uploadId: String, index: Int, data: Data, sha256: String) async throws -> UploadStatus {
-        try await receiver.putChunk(uploadId: uploadId, index: index, data: data, sha256: sha256)
+        signed(try await receiver.putChunk(uploadId: uploadId, index: index, data: data, sha256: sha256))
     }
     public func finish(uploadId: String, _ request: UploadFinishRequest) async throws -> UploadStatus {
-        try await receiver.finish(uploadId: uploadId, request)
+        signed(try await receiver.finish(uploadId: uploadId, request))
     }
-    public func status(uploadId: String) async throws -> UploadStatus { try await receiver.status(uploadId: uploadId) }
+    public func status(uploadId: String) async throws -> UploadStatus { signed(try await receiver.status(uploadId: uploadId)) }
+    private func signed(_ status: UploadStatus) -> UploadStatus {
+        guard let receipt = status.receipt, let receiptKey else { return status }
+        var status = status
+        status.receipt = receipt.signed(key: receiptKey)
+        return status
+    }
 }
 
 /// The base's upload endpoints over HTTP (LAN or Tailscale address, e.g. `http://studio.local:7788`).
@@ -151,10 +168,17 @@ public struct HTTPUploadEndpoint: UploadEndpoint {
     public var base: URL
     public var token: String?
     public var session: URLSession
+    /// Proves the base (`POST /v1/hello`) before the token goes out (`VaultTrust`); `pinnedBaseId` is the base this Mac
+    /// paired with.
+    let proof: VaultBaseProof?
 
-    public init(base: URL, token: String? = nil, session: URLSession = .shared) {
+    public init(base: URL, token: String? = nil, pinnedBaseId: String? = nil, session: URLSession = .shared) {
         self.base = base; self.token = token; self.session = session
+        proof = token.map { VaultBaseProof(base: base, token: $0, pinnedBaseId: pinnedBaseId) }
     }
+
+    /// The base signs this Mac's receipts with its token's key.
+    public var receiptKey: Data? { token.map(VaultTrust.key(token:)) }
 
     public func create(_ request: UploadCreateRequest) async throws -> UploadStatus {
         try await call("POST", "v1/uploads", body: try IngestWire.encoder.encode(request), json: true)
@@ -174,6 +198,11 @@ public struct HTTPUploadEndpoint: UploadEndpoint {
     }
 
     private func call(_ method: String, _ path: String, body: Data?, json: Bool, headers: [String: String] = [:]) async throws -> UploadStatus {
+        // Nothing (not the token, not a byte of footage) goes to something that hasn't proved it's this Mac's base. It
+        // waits and tries again (the trip stays queued): away from home, the base's Tailscale address answers.
+        do { try await proof?.ensure(session: session) } catch let error as VaultError {
+            throw UploadError.transient(error.message)
+        }
         var request = URLRequest(url: base.appendingPathComponent(path))
         request.httpMethod = method
         request.timeoutInterval = 120
@@ -190,6 +219,7 @@ public struct HTTPUploadEndpoint: UploadEndpoint {
         } catch let error as URLError where error.code == .cancelled {
             throw CancellationError()
         } catch {
+            proof?.forget()
             throw UploadError.transient("Can't reach the home base (\(error.localizedDescription)).")
         }
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0

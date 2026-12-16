@@ -332,6 +332,8 @@ public struct VaultPairResult: Codable, Equatable, Sendable {
     public var name: String
     public var scopes: [VaultScope]
     public var base: String
+    /// The base's own id (`POST /v1/hello` says it again): the client keeps it and trusts no other base with its token.
+    public var baseId: String?
 }
 
 // MARK: - Handlers other parts provide

@@ -152,6 +152,9 @@ struct VaultBaseSettings: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Connected to \(name)").font(.system(size: 13, weight: .semibold))
                         Text("Reaching it \(route). Trips you drop on Ingest go there.").font(.system(size: 11)).foregroundStyle(.secondary)
+                        if let warning = model.problem {
+                            Text(warning).font(.system(size: 11)).foregroundStyle(Tone.danger).fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                     Spacer()
                     Button("Disconnect") { model.service.disconnect() }.controlSize(.small)

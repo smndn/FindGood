@@ -218,7 +218,10 @@ final class VaultIngestTests: XCTestCase {
         // Safe to clear, from the book the queue filled.
         XCTAssertEqual(book.status(for: bundles[0], batchId: plan.batchId, sourceRoot: plan.sourceRoot, jobs: snapshot.jobs), .safeToClear)
         XCTAssertEqual(book.status(for: bundles[1], batchId: plan.batchId, sourceRoot: plan.sourceRoot, jobs: snapshot.jobs), .safeToClear)
-        XCTAssertEqual(ClearanceBook(folder: book.folder).receipts, [receipt])   // kept across launches
+        // Kept across launches: the receipt the base wrote, signed (`ArrivalReceipt.signed`).
+        let kept = ClearanceBook(folder: book.folder).receipts
+        XCTAssertTrue(kept.allSatisfy { $0.signature != nil })
+        XCTAssertEqual(kept.map { var unsigned = $0; unsigned.signature = nil; return unsigned }, [receipt])
         XCTAssertEqual(book.filesToReveal(for: bundles[0], batchId: plan.batchId, sourceRoot: plan.sourceRoot, jobs: snapshot.jobs).count, 2)
 
         // The base is told which videos to index.
@@ -434,10 +437,11 @@ final class VaultIngestTests: XCTestCase {
         _ = try await base.create(req2)
         try await putAll(base, "xfr_b", try Data(contentsOf: b))
         let two = try await base.finish(uploadId: "xfr_b", .init(sha256: try sha(b)))
-        let receipt = try XCTUnwrap(two.receipt)
+        let key = VaultTrust.key(token: "fgt_test")
+        let receipt = try XCTUnwrap(two.receipt).signed(key: key)
         jobs[1].state = .arrived
         XCTAssertNotEqual(status(jobs), .safeToClear)   // the app hasn't got the receipt
-        try book.add(receipt)
+        try book.add(receipt, key: key)
         XCTAssertEqual(status(jobs), .safeToClear)
         XCTAssertEqual(status(jobs).words, "Safe to clear")
         // Another batch's jobs for the same names never speak for these.
@@ -450,9 +454,9 @@ final class VaultIngestTests: XCTestCase {
         // A receipt whose SHA-256 differs from the trip drive's is a mismatch, never safe.
         var wrong = receipt
         wrong.files[0].sha256 = String(repeating: "a", count: 64)
-        try book.add(wrong)
+        try book.add(wrong.signed(key: key), key: key)
         guard case .mismatch = status(jobs) else { return XCTFail("should be a mismatch") }
-        try book.add(receipt)
+        try book.add(receipt, key: key)
 
         // The trip drive's files not here: arrived, but nothing to call safe to clear.
         var gone = jobs
@@ -599,6 +603,9 @@ final class FaultyUploadEndpoint: UploadEndpoint, @unchecked Sendable {
     var lieOnFinish = false
 
     init(_ inner: any UploadEndpoint) { self.inner = inner }
+
+    /// The receipts are the inner endpoint's, signed with its key.
+    var receiptKey: Data? { inner.receiptKey }
 
     var puts: [Int] { lock.withLock { _puts } }
     var attempts: [Int] { lock.withLock { _attempts } }

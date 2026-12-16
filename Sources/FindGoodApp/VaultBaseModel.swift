@@ -13,7 +13,7 @@ struct BaseClient: Identifiable, Equatable {
     var id: String
     var name: String
     var kind: Kind
-    /// Its token's scopes: `read`, `preview`, `original`, `intake`, `suggest`, `admin`.
+    /// Its token's scopes: `read`, `preview`, `original`, `intake`, `suggest`, `mirror`, `admin`.
     var scopes: [String]
     var lastSeen: Date?
 

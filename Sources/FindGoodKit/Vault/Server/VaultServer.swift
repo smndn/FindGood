@@ -130,7 +130,18 @@ public final class VaultServer: @unchecked Sendable {
         add("POST", "/v1/pair", nil, limit: 4096) { request in
             let body = try request.json(VaultPairRequest.self)
             let (secret, token) = try configuration.tokens.pair(code: body.code, deviceName: body.deviceName, asking: body.scopes)
-            return .json(VaultPairResult(token: secret, tokenId: token.id, name: token.name, scopes: token.scopes, base: configuration.name), status: 201)
+            return .json(VaultPairResult(token: secret, tokenId: token.id, name: token.name, scopes: token.scopes, base: configuration.name,
+                                         baseId: configuration.baseLocationId), status: 201)
+        }
+        // No token: a client proves the base before it sends one (`VaultTrust`).
+        add("POST", "/v1/hello", nil, limit: 4096) { request in
+            let body = try request.json(VaultHelloRequest.self)
+            guard VaultTrust.isNonce(body.nonce) else { throw VaultError.badRequest("nonce is 32 to 128 hex characters (lowercase).") }
+            guard VaultHash.isHex(body.keyId), let key = configuration.tokens.list().lazy
+                .compactMap({ VaultTrust.key(hash: $0.hash) }).first(where: { VaultTrust.same(VaultTrust.keyId(key: $0), body.keyId) }) else {
+                throw VaultError.unauthorized("That key isn't paired with this base.")
+            }
+            return .json(VaultHelloResult(baseId: configuration.baseLocationId, proof: VaultTrust.proof(key: key, nonce: body.nonce)))
         }
         add("GET", "/v1/libraries", .read) { _ in .json(try await service.libraries()) }
         add("POST", "/v1/search", .read) { request in .json(try await service.search(try request.json(VaultSearchRequest.self))) }
@@ -183,7 +194,7 @@ public final class VaultServer: @unchecked Sendable {
         add("POST", "/v1/uploads", .intake) { request in
             guard let uploads = configuration.uploads else { throw VaultError.notYet() }
             guard let token = request.token else { throw VaultError.unauthorized() }
-            return .json(try await uploads.start(try request.json(UploadCreateRequest.self), from: token), status: 201)
+            return .json(Self.signed(try await uploads.start(try request.json(UploadCreateRequest.self), from: token), for: token), status: 201)
         }
         add("PUT", "/v1/uploads/{id}/chunks/{n}", .intake, limit: configuration.chunkLimit, streams: true) { request in
             guard let uploads = configuration.uploads else { throw VaultError.notYet() }
@@ -197,23 +208,25 @@ public final class VaultServer: @unchecked Sendable {
                 guard wanted == VaultHash.data(Data()) else {
                     throw VaultError.unprocessable("Chunk \(index) arrived damaged (its SHA-256 doesn't match): send it again.")
                 }
-                return .json(try await Self.withEmptyFile(in: configuration.stateFolder) { file in
+                return .json(Self.signed(try await Self.withEmptyFile(in: configuration.stateFolder) { file in
                     try await uploads.receiveChunk(upload: request.params["id"] ?? "", index: index, file: file, sha256: wanted, from: token)
-                })
+                }, for: token))
             }
             guard let file = request.bodyFile, let arrived = request.bodySHA256 else { throw VaultError.badRequest("The chunk was empty.") }
             guard arrived == wanted else { throw VaultError.unprocessable("Chunk \(index) arrived damaged (its SHA-256 doesn't match): send it again.") }
-            return .json(try await uploads.receiveChunk(upload: request.params["id"] ?? "", index: index, file: file, sha256: arrived, from: token))
+            return .json(Self.signed(try await uploads.receiveChunk(upload: request.params["id"] ?? "", index: index, file: file, sha256: arrived, from: token),
+                                     for: token))
         }
         add("POST", "/v1/uploads/{id}/finish", .intake) { request in
             guard let uploads = configuration.uploads else { throw VaultError.notYet() }
             guard let token = request.token else { throw VaultError.unauthorized() }
-            return .json(try await uploads.finish(upload: request.params["id"] ?? "", try request.json(UploadFinishRequest.self), from: token))
+            return .json(Self.signed(try await uploads.finish(upload: request.params["id"] ?? "", try request.json(UploadFinishRequest.self), from: token),
+                                     for: token))
         }
         add("GET", "/v1/uploads/{id}", .intake) { request in
             guard let uploads = configuration.uploads else { throw VaultError.notYet() }
             guard let token = request.token else { throw VaultError.unauthorized() }
-            return .json(try await uploads.status(upload: request.params["id"] ?? "", from: token))
+            return .json(Self.signed(try await uploads.status(upload: request.params["id"] ?? "", from: token), for: token))
         }
         add("POST", "/v1/journal", .mirror) { request in
             guard let journal = configuration.journal else { throw VaultError.notYet() }
@@ -236,6 +249,15 @@ public final class VaultServer: @unchecked Sendable {
             HTTPResponse.error(VaultError(status: 405, code: "method_not_allowed", message: "This base answers MCP with plain JSON: POST /mcp."))
         }
         return router
+    }
+
+    /// The status with its receipt signed with the uploading token's key (`ArrivalReceipt.signed`): only the base, which
+    /// keeps that key, can say footage arrived.
+    static func signed(_ status: UploadStatus, for token: VaultTokens.Token) -> UploadStatus {
+        guard let receipt = status.receipt, let key = VaultTrust.key(hash: token.hash) else { return status }
+        var status = status
+        status.receipt = receipt.signed(key: key)
+        return status
     }
 
     /// Runs `body` with a new empty file in the server's spool folder, removed after.

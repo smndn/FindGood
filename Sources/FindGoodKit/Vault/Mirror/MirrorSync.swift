@@ -102,7 +102,7 @@ public final class DirectTransport: MirrorTransport, @unchecked Sendable {
 }
 
 /// Syncing with the home base over HTTP: `POST /v1/journal` and `GET /v1/changes?library=…&detail=1` through
-/// `VaultClient` (the mirror's token needs `intake` and `read`). A mirror on the road uses this; `DirectTransport` when
+/// `VaultClient` (the mirror's token needs `mirror` and `read`). A mirror on the road uses this; `DirectTransport` when
 /// the master library is attached to the same Mac. Tests can pass their own closures instead of a client.
 public struct RemoteTransport: MirrorTransport, Sendable {
     public static let journalPath = "/v1/journal"
