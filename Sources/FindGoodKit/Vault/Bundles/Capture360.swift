@@ -38,7 +38,7 @@ public struct Capture360: Codable, Equatable, Sendable {
 
     /// Resolve only siblings of the file the app actually located. A mirror may hold
     /// just the primary and a record may still name the original drive.
-    public func files(beside primary: URL) -> [URL] {
+    func files(beside primary: URL) -> [URL] {
         let folder = primary.deletingLastPathComponent()
         var urls = [primary]
         for member in bundle.members where member.relativePath != bundle.id {
@@ -49,15 +49,30 @@ public struct Capture360: Codable, Equatable, Sendable {
         }
         return urls
     }
-
-    public func playbackURL(beside primary: URL) -> URL? {
-        guard let analysisPath else { return nil }
-        if analysisPath == bundle.id { return primary }
-        return files(beside: primary).first { $0.lastPathComponent == (analysisPath as NSString).lastPathComponent }
-    }
 }
 
 extension ClipRecord {
     public var is360: Bool { source.relativePath.suffix(5).lowercased() == ".insv" }
     public var capture360: Capture360? { facts?.capture360 }
+
+    /// Prefer a complete local copy. If only the primary was copied, the source may
+    /// have the rest. Check on demand, off the main thread, to avoid waking drives.
+    public func filesToReveal(at primary: URL) -> [URL] {
+        guard let capture360 else { return [primary] }
+        let here = capture360.files(beside: primary)
+        guard here.count < capture360.bundle.members.count else { return here }
+        let original = URL(fileURLWithPath: source.root).appendingPathComponent(source.relativePath)
+        guard original.standardizedFileURL != primary.standardizedFileURL,
+              FileManager.default.fileExists(atPath: original.path) else { return here }
+        let there = capture360.files(beside: original)
+        return there.count > here.count ? there : here
+    }
+
+    public func playbackURL(at primary: URL) -> URL? {
+        guard let capture360 else { return primary }
+        guard let path = capture360.analysisPath else { return nil }
+        if path == capture360.bundle.id { return primary }
+        let name = (path as NSString).lastPathComponent
+        return filesToReveal(at: primary).first { $0.lastPathComponent == name }
+    }
 }

@@ -145,7 +145,7 @@ struct HitCard: View {
 /// Check which companions are here only when Finder is requested.
 @MainActor private func revealCapture(_ record: ClipRecord, at url: URL) async {
     let files = await Task.detached(priority: .userInitiated) {
-        record.capture360?.files(beside: url) ?? [url]
+        record.filesToReveal(at: url)
     }.value
     NSWorkspace.shared.activateFileViewerSelecting(files)
 }
@@ -254,8 +254,8 @@ struct ClipDetail: View {
             // A still shows as its picture, not in a player.
             guard (record.media?.durationSeconds ?? 0) > 0 else { return }
             let player: AVPlayer
-            if let capture = record.capture360 {
-                let playback = await Task.detached(priority: .userInitiated) { capture.playbackURL(beside: url) }.value
+            if record.is360 {
+                let playback = await Task.detached(priority: .userInitiated) { record.playbackURL(at: url) }.value
                 guard let playback, !Task.isCancelled else { return }
                 player = AVPlayer(playerItem: AVPlayerItem(asset: Capture360.asset(playback)))
             } else {
