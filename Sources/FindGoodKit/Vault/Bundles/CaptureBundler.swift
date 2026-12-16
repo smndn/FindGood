@@ -53,9 +53,18 @@ public enum CaptureBundler {
             return copy
         }
 
-        /// VID_20240113_205821_00_036 and LRV_20240113_205821_11_036 share a recording.
+        /// VID_20240113_205821_00_036 and LRV_20240113_205821_11_036 share a recording. So do their copies numbered
+        /// alike (`… 2.insv`, `… 2.lrv`: the base files a whole recording under one number when a name is taken), apart
+        /// from the unnumbered ones.
         var insta: (key: String, role: Member.Role)? {
             guard ["insv", "lrv", "insp"].contains(ext) else { return nil }
+            var stem = Substring(self.stem), copy = ""
+            if let space = stem.lastIndex(of: " ") {
+                let number = stem[stem.index(after: space)...]
+                guard !number.isEmpty, number.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+                copy = " " + number
+                stem = stem[..<space]
+            }
             let parts = stem.split(separator: "_", omittingEmptySubsequences: false)
             guard parts.count == 5, parts[1].count == 8, parts[2].count == 6, !parts[4].isEmpty,
                   parts.dropFirst().allSatisfy({ $0.utf8.allSatisfy { (48...57).contains($0) } }) else { return nil }
@@ -67,7 +76,7 @@ public enum CaptureBundler {
             case ("IMG", "insp", _) where parts[3].count == 2: role = .photo
             default: return nil
             }
-            return ("\(parts[1])_\(parts[2])_\(parts[4])", role)
+            return ("\(parts[1])_\(parts[2])_\(parts[4])\(copy)", role)
         }
     }
 
