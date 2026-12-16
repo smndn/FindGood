@@ -179,7 +179,7 @@ final class VaultIngestTests: XCTestCase {
         let sourceBefore = try tree(trip)
         let events = IngestEventLog()
         let book = ClearanceBook(folder: scratch.appendingPathComponent("app/receipts"))
-        XCTAssertEqual(book.status(for: bundles[0], jobs: []), .notSent)
+        XCTAssertEqual(book.status(for: bundles[0], batchId: plan.batchId, sourceRoot: plan.sourceRoot, jobs: []), .notSent)
 
         let sender = queue(LocalUploadEndpoint(receiver: receiver(events: events)), book: book)
         try await sender.add(plan)
@@ -215,10 +215,10 @@ final class VaultIngestTests: XCTestCase {
         XCTAssertTrue(words.contains(try sha(mov)))
 
         // Safe to clear, from the book the queue filled.
-        XCTAssertEqual(book.status(for: bundles[0], jobs: snapshot.jobs), .safeToClear)
-        XCTAssertEqual(book.status(for: bundles[1], jobs: snapshot.jobs), .safeToClear)
+        XCTAssertEqual(book.status(for: bundles[0], batchId: plan.batchId, sourceRoot: plan.sourceRoot, jobs: snapshot.jobs), .safeToClear)
+        XCTAssertEqual(book.status(for: bundles[1], batchId: plan.batchId, sourceRoot: plan.sourceRoot, jobs: snapshot.jobs), .safeToClear)
         XCTAssertEqual(ClearanceBook(folder: book.folder).receipts, [receipt])   // kept across launches
-        XCTAssertEqual(book.filesToReveal(for: bundles[0], jobs: snapshot.jobs).count, 2)
+        XCTAssertEqual(book.filesToReveal(for: bundles[0], batchId: plan.batchId, sourceRoot: plan.sourceRoot, jobs: snapshot.jobs).count, 2)
 
         // The base is told which videos to index.
         XCTAssertEqual(events.all.count, 1)
@@ -343,7 +343,9 @@ final class VaultIngestTests: XCTestCase {
         XCTAssertEqual(snapshot.jobs[0].state, .failed)
         XCTAssertNotNil(snapshot.jobs[0].problem)
         XCTAssertEqual(snapshot.words, "0 of 1 arrived · 1 needs a look")
-        guard case .mismatch = book.status(for: plan.bundles[0], jobs: snapshot.jobs) else { return XCTFail("should be a mismatch") }
+        guard case .mismatch = book.status(for: plan.bundles[0], batchId: plan.batchId, sourceRoot: plan.sourceRoot, jobs: snapshot.jobs) else {
+            return XCTFail("should be a mismatch")
+        }
         XCTAssertFalse(FileManager.default.fileExists(atPath: master.appendingPathComponent("MAY-26/BOM-KUL-ADL/X4/VID_1.insv").path))
 
         // Try again: worked out afresh, started over on the base, filed.
@@ -353,7 +355,7 @@ final class VaultIngestTests: XCTestCase {
         let after = await sender.snapshot
         XCTAssertEqual(after.jobs[0].state, .arrived)
         XCTAssertEqual(try sha(master.appendingPathComponent("MAY-26/BOM-KUL-ADL/X4/VID_1.insv")), try sha(url))
-        XCTAssertEqual(book.status(for: plan.bundles[0], jobs: after.jobs), .safeToClear)
+        XCTAssertEqual(book.status(for: plan.bundles[0], batchId: plan.batchId, sourceRoot: plan.sourceRoot, jobs: after.jobs), .safeToClear)
         XCTAssertTrue(FileManager.default.fileExists(atPath: master.appendingPathComponent(".incoming/\(plan.batchId)/\(plan.jobs[0].id).set-aside-1.part").path))
     }
 
@@ -409,7 +411,11 @@ final class VaultIngestTests: XCTestCase {
         let book = ClearanceBook(folder: scratch.appendingPathComponent("app/receipts"))
         func job(_ id: String, _ url: URL, _ rel: String, state: TransferJob.State) throws -> TransferJob {
             TransferJob(id: id, batchId: "bat_one", bundleId: bundle.id, sourcePath: url.path, destinationPath: "MAY-26/BOM-KUL-ADL/" + rel,
-                        bytes: Int64(try Data(contentsOf: url).count), sha256: try sha(url), chunkSize: Self.chunk, state: state)
+                        bytes: Int64(try Data(contentsOf: url).count), sha256: try sha(url), chunkSize: Self.chunk, state: state,
+                        sourceModified: ClearanceBook.onDisk(url.path)?.modified)
+        }
+        func status(_ jobs: [TransferJob], from root: URL? = nil) -> ClearanceStatus {
+            book.status(for: bundle, batchId: "bat_one", sourceRoot: (root ?? trip).path, jobs: jobs)
         }
         var jobs = [try job("xfr_a", a, "X4/VID_1.insv", state: .arrived), try job("xfr_b", b, "X4/LRV_1.lrv", state: .waiting)]
 
@@ -420,8 +426,8 @@ final class VaultIngestTests: XCTestCase {
         let one = try await base.finish(uploadId: "xfr_a", .init(sha256: try sha(a)))
         XCTAssertEqual(one.state, .filed)
         XCTAssertNil(one.receipt)
-        XCTAssertNotEqual(book.status(for: bundle, jobs: jobs), .safeToClear)
-        guard case .sending = book.status(for: bundle, jobs: jobs) else { return XCTFail("should still be sending") }
+        XCTAssertNotEqual(status(jobs), .safeToClear)
+        guard case .sending = status(jobs) else { return XCTFail("should still be sending") }
 
         var req2 = request("xfr_b", dest: jobs[1].destinationPath, data: try Data(contentsOf: b), batchFiles: 2); req2.sentPath = "X4/LRV_1.lrv"
         _ = try await base.create(req2)
@@ -429,23 +435,29 @@ final class VaultIngestTests: XCTestCase {
         let two = try await base.finish(uploadId: "xfr_b", .init(sha256: try sha(b)))
         let receipt = try XCTUnwrap(two.receipt)
         jobs[1].state = .arrived
-        XCTAssertNotEqual(book.status(for: bundle, jobs: jobs), .safeToClear)   // the app hasn't got the receipt
+        XCTAssertNotEqual(status(jobs), .safeToClear)   // the app hasn't got the receipt
         try book.add(receipt)
-        XCTAssertEqual(book.status(for: bundle, jobs: jobs), .safeToClear)
-        XCTAssertEqual(book.status(for: bundle, jobs: jobs).words, "Safe to clear")
+        XCTAssertEqual(status(jobs), .safeToClear)
+        XCTAssertEqual(status(jobs).words, "Safe to clear")
+        // Another batch's jobs for the same names never speak for these.
+        XCTAssertEqual(book.status(for: bundle, batchId: "bat_other", sourceRoot: trip.path, jobs: jobs), .notSent)
+        // A hash with no date to check the file against proves nothing about the file now on the drive.
+        var undated = jobs
+        undated[0].sourceModified = nil
+        XCTAssertEqual(status(undated), .arrived(receipt))
 
         // A receipt whose SHA-256 differs from the trip drive's is a mismatch, never safe.
         var wrong = receipt
         wrong.files[0].sha256 = String(repeating: "a", count: 64)
         try book.add(wrong)
-        guard case .mismatch = book.status(for: bundle, jobs: jobs) else { return XCTFail("should be a mismatch") }
+        guard case .mismatch = status(jobs) else { return XCTFail("should be a mismatch") }
         try book.add(receipt)
 
         // The trip drive's files not here: arrived, but nothing to call safe to clear.
         var gone = jobs
         gone[0].sourcePath = scratch.appendingPathComponent("unplugged/X4/VID_1.insv").path
         gone[1].sourcePath = scratch.appendingPathComponent("unplugged/X4/LRV_1.lrv").path
-        XCTAssertEqual(book.status(for: bundle, jobs: gone), .arrived(receipt))
+        XCTAssertEqual(status(gone, from: scratch.appendingPathComponent("unplugged")), .arrived(receipt))
         // The book never deleted anything.
         XCTAssertTrue(FileManager.default.fileExists(atPath: a.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: b.path))

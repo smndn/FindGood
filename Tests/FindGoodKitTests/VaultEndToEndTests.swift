@@ -123,7 +123,9 @@ final class VaultEndToEndTests: XCTestCase {
         let receipt = try XCTUnwrap(book.receipt(batchId: plan.batchId))
         XCTAssertEqual(receipt.libraryId, libraryId)
         XCTAssertEqual(receipt.files.count, 6)
-        for bundle in plan.bundles { XCTAssertEqual(book.status(for: bundle, jobs: snapshot.jobs), .safeToClear, bundle.id) }
+        for bundle in plan.bundles {
+            XCTAssertEqual(book.status(for: bundle, batchId: plan.batchId, sourceRoot: plan.sourceRoot, jobs: snapshot.jobs), .safeToClear, bundle.id)
+        }
 
         // The master is registered (add-only) and the base never wrote its own state on it.
         let registry = try library.locations()

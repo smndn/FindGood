@@ -235,11 +235,15 @@ public struct TransferJob: Codable, Equatable, Identifiable, Sendable {
     public var chunksDone: [Int]
     public var state: State
     public var problem: String?
+    /// When the file on the trip drive last changed (seconds since 1970, from the file system) as its `sha256` was worked
+    /// out: Safe to clear needs it unchanged since.
+    public var sourceModified: Double?
     public init(id: String = VaultID.make("xfr"), batchId: String, bundleId: String, sourcePath: String, destinationPath: String,
-                bytes: Int64, sha256: String? = nil, chunkSize: Int = 64 << 20, chunksDone: [Int] = [], state: State = .waiting, problem: String? = nil) {
+                bytes: Int64, sha256: String? = nil, chunkSize: Int = 64 << 20, chunksDone: [Int] = [], state: State = .waiting, problem: String? = nil,
+                sourceModified: Double? = nil) {
         self.id = id; self.batchId = batchId; self.bundleId = bundleId; self.sourcePath = sourcePath
         self.destinationPath = destinationPath; self.bytes = bytes; self.sha256 = sha256; self.chunkSize = chunkSize
-        self.chunksDone = chunksDone; self.state = state; self.problem = problem
+        self.chunksDone = chunksDone; self.state = state; self.problem = problem; self.sourceModified = sourceModified
     }
     public var chunkCount: Int { bytes == 0 ? 1 : Int((bytes + Int64(chunkSize) - 1) / Int64(chunkSize)) }
 }
