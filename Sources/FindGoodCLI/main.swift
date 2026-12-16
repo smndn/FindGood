@@ -70,8 +70,10 @@ Google Drive backup (plain mirror via rclone, upload-only):
   findgood backup run    --master <root> --remote <remote:path> [--folders RawFootage] [--dry-run]
                          [--library <folder>] [--bwlimit 4M] [--budget-gb 700] [--hours 23-8 | --any-time]
                          [--allow-overwrite] [--rclone <path>]
-      Copy missing files in batches, verify each SHA-256, respect the 24 h budget and schedule.
-  findgood backup status --master <root> [--remote <remote:path>]
+      Copy missing files in batches, verify each SHA-256, respect the 24 h budget and schedule. With --library, its
+      catalogue gets the Drive location and each verified clip's copy there (catalogue only, sidecars untouched).
+      The ledger, plan and status live in the home base's state folder (--state; never on the master).
+  findgood backup status --master <root> [--remote <remote:path>] [--state <folder>]
       Show how far the backup has got, bytes sent in the last 24 h, speed, ETA, and any problem.
   findgood backup pause  --master <root>
   findgood backup resume --master <root>
@@ -129,10 +131,16 @@ if command == "backup" {
     let budgetGB = option("--budget-gb").flatMap(Double.init)
     let rclonePath = option("--rclone")
     let libraryPath = option("--library")
+    let state = option("--state").map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath, isDirectory: true) } ?? VaultServer.defaultStateFolder
+    // With --library: its catalogue hears what was verified, and its Drive location (same remote) names the backup.
+    let backupLibrary = libraryPath.map { Library(root: folder($0)) }
     let locationId = option("--location-id")
+        ?? backupLibrary.flatMap { library in (try? library.locations())?.locations.first { $0.kind == .googleDrive && $0.root == remoteArg }?.id }
+    let catalogue = backupLibrary.map { BackupCatalogue(libraries: [$0]) }
 
     do {
-        let store = BackupLedgerStore(masterRoot: master)
+        // The ledger lives in the home base's state folder (never on the master).
+        let store = BackupLedgerStore.locate(masterRoot: master, remote: remoteArg, locationId: locationId, stateFolder: state).store
         let savedLedger = store.loadLedger()
         let schedule: BackupSchedule
         if anyTime {
@@ -150,7 +158,7 @@ if command == "backup" {
             let config = BackupConfig(masterRoot: master, remote: resolvedRemote, folders: folders, locationId: locationId,
                                       dailyBudgetBytes: budgetBytes, schedule: schedule, bandwidthLimit: bwlimit, allowOverwrite: allowOverwrite)
             let runner = (try? RcloneRunner.detect(configuredPath: rclonePath)) ?? RcloneRunner(executableURL: URL(fileURLWithPath: "/usr/bin/false"))
-            let backup = DriveBackup(config: config, runner: runner)
+            let backup = DriveBackup(config: config, runner: runner, stateFolder: state, catalogue: catalogue)
             let st = backup.status()
             print(st.summaryText)
             print("Files: \(st.filesBackedUp) of \(st.filesTotal) · Sent in last 24 h: \(size(st.bytesToday)) of \(size(budgetBytes))")
@@ -166,14 +174,14 @@ if command == "backup" {
 
         case "pause":
             let config = BackupConfig(masterRoot: master, remote: resolvedRemote, folders: folders, locationId: locationId)
-            let backup = DriveBackup(config: config, runner: RcloneRunner(executableURL: URL(fileURLWithPath: "/usr/bin/false")))
+            let backup = DriveBackup(config: config, runner: RcloneRunner(executableURL: URL(fileURLWithPath: "/usr/bin/false")), stateFolder: state)
             try backup.pause()
             print("Paused.")
             exit(0)
 
         case "resume":
             let config = BackupConfig(masterRoot: master, remote: resolvedRemote, folders: folders, locationId: locationId)
-            let backup = DriveBackup(config: config, runner: RcloneRunner(executableURL: URL(fileURLWithPath: "/usr/bin/false")))
+            let backup = DriveBackup(config: config, runner: RcloneRunner(executableURL: URL(fileURLWithPath: "/usr/bin/false")), stateFolder: state)
             try backup.resume()
             print("Resumed. Run `findgood backup run` to carry on.")
             exit(0)
@@ -185,7 +193,7 @@ if command == "backup" {
             let runner = try RcloneRunner.detect(configuredPath: rclonePath)
             let config = BackupConfig(masterRoot: master, remote: resolvedRemote, folders: folders, locationId: locationId,
                                       dailyBudgetBytes: budgetBytes, schedule: schedule, bandwidthLimit: bwlimit, allowOverwrite: allowOverwrite)
-            let backup = DriveBackup(config: config, runner: runner)
+            let backup = DriveBackup(config: config, runner: runner, stateFolder: state, catalogue: catalogue)
             let plan = try await backup.plan()
             print("Planned \(plan.totalFiles) files (\(size(plan.totalBytes))).")
             print("Already backed up: \(plan.alreadyBackedUpFiles) files (\(size(plan.alreadyBackedUpBytes))).")
@@ -209,8 +217,8 @@ if command == "backup" {
             let runner = try RcloneRunner.detect(configuredPath: rclonePath)
             let config = BackupConfig(masterRoot: master, remote: resolvedRemote, folders: folders, locationId: locationId,
                                       dailyBudgetBytes: budgetBytes, schedule: schedule, bandwidthLimit: bwlimit, allowOverwrite: allowOverwrite)
-            let backup = DriveBackup(config: config, runner: runner)
-            let clips: [ClipRecord] = libraryPath.map { Library(root: folder($0)).loadRecords() } ?? []
+            let backup = DriveBackup(config: config, runner: runner, stateFolder: state, catalogue: catalogue)
+            let clips: [ClipRecord] = backupLibrary?.loadRecords() ?? []
             setvbuf(stdout, nil, _IOLBF, 0)
             let runTask = Task {
                 try await backup.run(clips: clips, dryRun: dryRun) { event in

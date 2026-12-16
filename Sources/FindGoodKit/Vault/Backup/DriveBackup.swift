@@ -115,13 +115,18 @@ public enum BackupEvent: Sendable {
 }
 
 /// Manages planning, scheduled budgeted uploads, SHA-256 verification, pause/resume, and status
-/// for FindGood's plain Google Drive mirror.
+/// for FindGood's plain Google Drive mirror. Its ledger, plan and status live in the home base's state folder
+/// (`BackupLedgerStore.locate`), never on the master.
 public final class DriveBackup: @unchecked Sendable {
     public let config: BackupConfig
     public let runner: any RcloneRunning
     public let store: BackupLedgerStore
+    /// The Drive location's id (`loc_…`): the config's, else the one kept for this master and remote.
+    public let locationId: String
     public let calendar: Calendar
     public let clock: @Sendable () -> Date
+    /// The libraries whose catalogues hear what each run verified (`BackupCatalogue`); nil leaves them alone.
+    public let catalogue: BackupCatalogue?
 
     private let lock = NSLock()
     private var cachedStatus: BackupStatus
@@ -129,21 +134,28 @@ public final class DriveBackup: @unchecked Sendable {
     private var activeTask: Task<Void, Never>?
     private var pauseRequested = false
 
+    /// `stateFolder`: the home base's (`VaultServer.defaultStateFolder`); the ledger goes in its `backup/<location id>/`.
     public init(
         config: BackupConfig,
         runner: any RcloneRunning,
+        stateFolder: URL = VaultServer.defaultStateFolder,
+        catalogue: BackupCatalogue? = nil,
         calendar: Calendar = .current,
         clock: @Sendable @escaping () -> Date = { Date() }
     ) {
         self.config = config
         self.runner = runner
-        self.store = BackupLedgerStore(masterRoot: config.masterRoot)
+        self.catalogue = catalogue
+        let located = BackupLedgerStore.locate(masterRoot: config.masterRoot, remote: config.remote.isEmpty ? nil : config.remote,
+                                               locationId: config.locationId, stateFolder: stateFolder)
+        self.store = located.store
+        self.locationId = located.locationId
         self.calendar = calendar
         self.clock = clock
 
         let now = clock()
         let ledger = store.loadLedger()
-        let locationId = config.locationId ?? ledger?.locationId ?? VaultID.make("loc")
+        let locationId = located.locationId
         if var persisted = store.loadStatus() {
             persisted.locationId = locationId
             if let ledger {
@@ -176,7 +188,7 @@ public final class DriveBackup: @unchecked Sendable {
         lock.unlock()
 
         if let ledger {
-            current.locationId = config.locationId ?? ledger.locationId
+            current.locationId = locationId
             current.paused = ledger.paused
             current.bytesToday = ledger.bytesSent(before: now)
             current.lastProblem = ledger.lastProblem
@@ -271,9 +283,10 @@ public final class DriveBackup: @unchecked Sendable {
             remote: config.remote,
             folders: config.folders,
             runner: runner,
+            store: store,
             clock: clock
         )
-        let plan = try await planner.buildPlan(locationId: config.locationId)
+        let plan = try await planner.buildPlan(locationId: locationId)
         let now = clock()
         let ledger = loadOrCreateLedger(now: now)
         let updated = rebuildAndSaveStatus(ledger: ledger, plan: plan, now: now)
@@ -283,11 +296,28 @@ public final class DriveBackup: @unchecked Sendable {
 
     /// Runs a backup pass: plans (unless an existing plan is provided), uploads in batches with `rclone copy`,
     /// respects daily budget, schedule, pause/resume, and Google's upload limits, and verifies every file by SHA-256.
+    /// Then (not on a dry run) the `catalogue`'s libraries get the Drive location and every verified clip's copy there.
     public func run(
         clips: [ClipRecord] = [],
         existingPlan: BackupPlan? = nil,
         dryRun: Bool = false,
         onEvent: (@Sendable (BackupEvent) -> Void)? = nil
+    ) async throws -> BackupRunResult {
+        var result = try await pass(clips: clips, existingPlan: existingPlan, dryRun: dryRun, onEvent: onEvent)
+        guard !dryRun, let catalogue else { return result }
+        do {
+            try catalogue.record(self)
+        } catch {
+            result.message += " The catalogue couldn't be updated: \((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)"
+        }
+        return result
+    }
+
+    private func pass(
+        clips: [ClipRecord],
+        existingPlan: BackupPlan?,
+        dryRun: Bool,
+        onEvent: (@Sendable (BackupEvent) -> Void)?
     ) async throws -> BackupRunResult {
         let startNow = clock()
         var ledger = loadOrCreateLedger(now: startNow)
@@ -900,19 +930,20 @@ public final class DriveBackup: @unchecked Sendable {
 
     private func loadOrCreateLedger(now: Date) -> BackupLedger {
         if var existing = store.loadLedger() {
-            if let explicitId = config.locationId, !explicitId.isEmpty {
-                existing.locationId = explicitId
-            }
-            existing.remote = config.remote
+            existing.locationId = locationId
+            if !config.remote.isEmpty { existing.remote = config.remote }
+            existing.masterRoot = config.masterRoot.path
             existing.folders = config.folders
             return existing
         }
-        return BackupLedger(
-            locationId: config.locationId ?? VaultID.make("loc"),
+        var ledger = BackupLedger(
+            locationId: locationId,
             remote: config.remote,
             folders: config.folders,
             updatedAt: now
         )
+        ledger.masterRoot = config.masterRoot.path
+        return ledger
     }
 
     private func rebuildAndSaveStatus(ledger: BackupLedger, plan: BackupPlan?, now: Date) -> BackupStatus {

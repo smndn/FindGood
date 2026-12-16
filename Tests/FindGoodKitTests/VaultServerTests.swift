@@ -580,9 +580,9 @@ private final class FakeUploads: UploadReceiving, @unchecked Sendable {
     private let lock = NSLock()
     private var received: [Data] = []
     var chunks: [Data] { lock.withLock { received } }
-    func receiveChunk(upload: String, index: Int, file: URL, sha256: String) async throws -> VaultUploadStatus {
+    func receiveChunk(upload: String, index: Int, file: URL, sha256: String) async throws -> UploadStatus {
         let data = try Data(contentsOf: file)
         lock.withLock { received.append(data) }
-        return VaultUploadStatus(id: upload, state: .sending, bytes: Int64(data.count), chunkSize: data.count, chunksDone: [index])
+        return UploadStatus(uploadId: upload, batchId: "bat_1", state: .receiving, chunkCount: 2, chunksReceived: [index], missingChunks: [])
     }
 }

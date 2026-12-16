@@ -135,6 +135,41 @@ public actor IngestReceiver {
         return try status(of: upload)
     }
 
+    /// A chunk that arrived as a file (the home base's server spools each body to disk): its bytes are copied into the
+    /// upload's copy at their place, hashed as they go, before this returns (the server deletes the file after).
+    public func putChunk(uploadId: String, index: Int, file: URL, sha256: String) throws -> UploadStatus {
+        guard var upload = try loadUpload(uploadId) else { throw UploadError.notFound("The base doesn't know that upload.") }
+        switch upload.state {
+        case .filed, .checking: return try status(of: upload)
+        case .mismatch: throw UploadError.refused("That file didn't match when it was checked. Start it over.")
+        case .receiving: break
+        }
+        guard upload.chunkHashes.indices.contains(index) else { throw UploadError.refused("There is no piece \(index) of that file.") }
+        let offset = Int64(index) * Int64(upload.request.chunkSize)
+        let expected = min(Int64(upload.request.chunkSize), max(0, upload.request.bytes - offset))
+        let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value ?? -1
+        guard size == expected else {
+            throw UploadError.chunkRejected("Piece \(index) arrived the wrong size (\(size) bytes, not \(expected)); send it again.")
+        }
+        guard let input = FileHandle(forReadingAtPath: file.path) else { throw UploadError.transient("The base couldn't read the piece it was sent.") }
+        defer { try? input.close() }
+        var hasher = ContentHash.Running()
+        var done: Int64 = 0
+        while done < expected {
+            guard let piece = try input.read(upToCount: Int(min(Int64(ContentHash.readSize), expected - done))), !piece.isEmpty else { break }
+            hasher.update(piece)
+            try write(piece, at: offset + done, to: partURL(upload))
+            done += Int64(piece.count)
+        }
+        guard done == expected, hasher.hex == sha256.lowercased() else {
+            throw UploadError.chunkRejected("Piece \(index) arrived damaged; send it again.")
+        }
+        upload.chunkHashes[index] = sha256.lowercased()
+        upload.problem = nil
+        try save(upload)
+        return try status(of: upload)
+    }
+
     public func finish(uploadId: String, _ request: UploadFinishRequest) async throws -> UploadStatus {
         guard var upload = try loadUpload(uploadId) else { throw UploadError.notFound("The base doesn't know that upload.") }
         if let files = request.batchFiles, var batch = try loadBatch(upload.request.batchId), batch.batchFiles != files {
@@ -463,5 +498,41 @@ public actor IngestReceiver {
         guard rename(temp.path, url.path) == 0 else {
             throw UploadError.transient("The base couldn't save \(url.lastPathComponent) (\(String(cString: strerror(errno)))).")
         }
+    }
+}
+
+// MARK: - The home base's `/v1/uploads…`
+
+extension IngestReceiver: UploadReceiving {
+    public func start(_ request: UploadCreateRequest, from token: VaultTokens.Token) async throws -> UploadStatus {
+        try Self.answer { try create(request) }
+    }
+
+    public func receiveChunk(upload: String, index: Int, file: URL, sha256: String) async throws -> UploadStatus {
+        try Self.answer { try putChunk(uploadId: upload, index: index, file: file, sha256: sha256) }
+    }
+
+    public func finish(upload: String, _ request: UploadFinishRequest) async throws -> UploadStatus {
+        do { return try await finish(uploadId: upload, request) } catch { throw Self.vaultError(error) }
+    }
+
+    public func status(upload: String) async throws -> UploadStatus {
+        try Self.answer { try status(uploadId: upload) }
+    }
+
+    private static func answer(_ body: () throws -> UploadStatus) throws -> UploadStatus {
+        do { return try body() } catch { throw vaultError(error) }
+    }
+
+    /// The base's error for an upload problem: its status and plain words.
+    static func vaultError(_ error: Error) -> Error {
+        guard let upload = error as? UploadError else { return error }
+        let code = switch upload {
+        case .refused: "refused"
+        case .notFound: "not_found"
+        case .chunkRejected: "unprocessable"
+        case .transient: "unavailable"
+        }
+        return VaultError(status: upload.httpStatus, code: code, message: upload.errorDescription ?? "That didn't work.")
     }
 }

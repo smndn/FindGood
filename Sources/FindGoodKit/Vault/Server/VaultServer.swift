@@ -176,7 +176,7 @@ public final class VaultServer: @unchecked Sendable {
         add("POST", "/v1/uploads", .intake) { request in
             guard let uploads = configuration.uploads else { throw VaultError.notYet() }
             guard let token = request.token else { throw VaultError.unauthorized() }
-            return .json(try await uploads.start(try request.json(VaultUploadStart.self), from: token), status: 201)
+            return .json(try await uploads.start(try request.json(UploadCreateRequest.self), from: token), status: 201)
         }
         add("PUT", "/v1/uploads/{id}/chunks/{n}", .intake, limit: configuration.chunkLimit, streams: true) { request in
             guard let uploads = configuration.uploads else { throw VaultError.notYet() }
@@ -190,7 +190,7 @@ public final class VaultServer: @unchecked Sendable {
         }
         add("POST", "/v1/uploads/{id}/finish", .intake) { request in
             guard let uploads = configuration.uploads else { throw VaultError.notYet() }
-            return .json(try await uploads.finish(upload: request.params["id"] ?? ""))
+            return .json(try await uploads.finish(upload: request.params["id"] ?? "", try request.json(UploadFinishRequest.self)))
         }
         add("GET", "/v1/uploads/{id}", .intake) { request in
             guard let uploads = configuration.uploads else { throw VaultError.notYet() }

@@ -53,7 +53,8 @@ public struct Pipeline: Sendable {
 
     public init(library: Library, options: Options = Options()) { self.library = library; self.options = options }
 
-    public func run(source: URL, filter: (SourceFile) -> Bool = { _ in true }, limit: Int? = nil,
+    /// `within`: only these folders under the source (relative paths, e.g. the trip folders a batch was filed into).
+    public func run(source: URL, within: [String]? = nil, filter: (SourceFile) -> Bool = { _ in true }, limit: Int? = nil,
                     events: @escaping @Sendable (Event) -> Void) async throws {
         try library.refuseIfMusic("classify footage into")
         try library.prepare()
@@ -78,7 +79,7 @@ public struct Pipeline: Sendable {
         var known: [String: String] = [:]
         for record in library.loadRecords() { known[Self.key(record.source)] = record.id }
         let seen = known
-        let found = try SourceScan.scan(root: source).filter(filter)
+        let found = try SourceScan.scan(root: source, within: within).filter(filter)
         let files = limit.map { Array(found.prefix($0)) } ?? found
         events(.scanned(files: files.count, bytes: files.reduce(0) { $0 + $1.source.byteSize }))
 
