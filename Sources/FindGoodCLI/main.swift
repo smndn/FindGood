@@ -72,7 +72,7 @@ Google Drive backup (plain mirror via rclone, upload-only):
                          [--allow-overwrite] [--rclone <path>]
       Copy missing files in batches, verify each SHA-256, respect the 24 h budget and schedule. With --library, its
       catalogue gets the Drive location and each verified clip's copy there (catalogue only, sidecars untouched).
-      The ledger, plan and status live in the home base's state folder (--state; never on the master).
+      The ledger, plan and status live in the home base's state folder (--state, else the one Settings › Home base chose; never on the master).
   findgood backup status --master <root> [--remote <remote:path>] [--state <folder>]
       Show how far the backup has got, bytes sent in the last 24 h, speed, ETA, and any problem.
   findgood backup pause  --master <root>
@@ -131,7 +131,8 @@ if command == "backup" {
     let budgetGB = option("--budget-gb").flatMap(Double.init)
     let rclonePath = option("--rclone")
     let libraryPath = option("--library")
-    let state = option("--state").map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath, isDirectory: true) } ?? VaultServer.defaultStateFolder
+    // The app's "Base state folder" when --state isn't given, so pause, the run lock and the ledger are the app's.
+    let state = HomeBaseSettings.workingStateFolder(explicit: option("--state"))
     // With --library: its catalogue hears what was verified, and its Drive location (same remote) names the backup.
     let backupLibrary = libraryPath.map { Library(root: folder($0)) }
     let locationId = option("--location-id")

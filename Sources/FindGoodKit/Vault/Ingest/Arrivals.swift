@@ -162,15 +162,17 @@ public struct ArrivalFiling: Sendable {
             // Only this copy and hash are laid over the record as it is now (a classification or a use saved meanwhile stays).
             try library.save(updated, changedFrom: record)
         }
-        // A 360 recording's other files: their hashes, from the same receipt, on its bundle.
+        // A 360 recording's other files: their hashes, from the same receipt, on its bundle. Each member is found by the
+        // name it was *sent* under, beside the primary as sent (a member filed as "… 2.insv" because the name was taken
+        // is still this recording's; the file that kept the plain name is another's).
         guard var latest = (try? library.record(record.id)) ?? nil, var capture = latest.capture360 else { return }
         let read = latest
-        let folder = (file.filedPath as NSString).deletingLastPathComponent
+        let folder = (file.sentPath as NSString).deletingLastPathComponent
         var changed = false
         for index in capture.bundle.members.indices where capture.bundle.members[index].sha256 == nil {
             let name = (capture.bundle.members[index].relativePath as NSString).lastPathComponent
             let path = folder.isEmpty ? name : folder + "/" + name
-            if let member = receipt.files.first(where: { $0.filedPath == path }), member.bytes == capture.bundle.members[index].bytes {
+            if let member = receipt.files.first(where: { $0.sentPath == path }), member.bytes == capture.bundle.members[index].bytes {
                 capture.bundle.members[index].sha256 = member.sha256
                 changed = true
             }

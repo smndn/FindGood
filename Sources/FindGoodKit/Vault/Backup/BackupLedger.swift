@@ -148,6 +148,20 @@ public struct BackupLedger: Codable, Equatable, Sendable {
         }
     }
 
+    /// When the rolling window has room for `bytes` again under `budget`: the moment enough of the window's uploads
+    /// have aged out of it. Nil when there is room now, or never (`bytes` alone is over the budget).
+    public func budgetRoom(for bytes: Int64, budget: Int64, window: TimeInterval = 86_400, now: Date) -> Date? {
+        guard bytes <= budget else { return nil }
+        var sent = bytesSent(inLast: window, before: now)
+        guard sent + bytes > budget else { return nil }
+        let cutoff = now.addingTimeInterval(-window)
+        for sample in transfers.filter({ $0.at > cutoff && $0.at <= now }).sorted(by: { $0.at < $1.at }) {
+            sent -= sample.bytes
+            if sent + bytes <= budget { return sample.at.addingTimeInterval(window) }
+        }
+        return now.addingTimeInterval(window)
+    }
+
     /// Records a completed upload, updates the rolling speed estimate, and prunes samples older than 7 days.
     public mutating func recordTransfer(bytes: Int64, durationSeconds: Double, at now: Date) {
         if bytes > 0 {
@@ -284,16 +298,23 @@ public struct BackupLedgerStore: Sendable {
     }
 
     /// Tries to acquire the non-blocking exclusive `flock` for a backup run on this Drive location.
-    /// Returns `nil` when another run (in this process or another, e.g. app + CLI) already holds it.
-    public func tryAcquireRunLock() throws -> RunLock? {
+    /// Returns `nil` when another run (in this process or another, e.g. app + CLI) already holds it. A lock held only
+    /// for a moment (`isRunLockHeld` probing it for the status line) is waited out: it tries again for up to
+    /// `patience` before saying another run has it, so a page refresh never makes a run say "already running".
+    public func tryAcquireRunLock(patience: TimeInterval = 0.25) throws -> RunLock? {
         try FileManager.default.createDirectory(at: backupDirectory, withIntermediateDirectories: true)
         let fd = Darwin.open(runLockURL.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else {
             throw FindGoodError.invalid("FindGood couldn't open \(runLockURL.path) to lock the backup.")
         }
+        let giveUp = Date().addingTimeInterval(patience)
         while flock(fd, LOCK_EX | LOCK_NB) != 0 {
-            if errno == EINTR { continue }
             let err = errno
+            if err == EINTR { continue }
+            if (err == EWOULDBLOCK || err == EAGAIN) && Date() < giveUp {
+                usleep(10_000)
+                continue
+            }
             Darwin.close(fd)
             if err == EWOULDBLOCK || err == EAGAIN { return nil }
             throw FindGoodError.invalid("FindGood couldn't lock \(runLockURL.path).")
@@ -301,13 +322,14 @@ public struct BackupLedgerStore: Sendable {
         return RunLock(fd: fd)
     }
 
-    /// True when any process currently holds the backup run lock for this Drive location.
+    /// True when any process currently holds the backup run lock for this Drive location. Probes with a shared lock
+    /// for an instant (a run's `tryAcquireRunLock` waits that out).
     public func isRunLockHeld() -> Bool {
         guard FileManager.default.fileExists(atPath: runLockURL.path) else { return false }
         let fd = Darwin.open(runLockURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return false }
         defer { Darwin.close(fd) }
-        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+        while flock(fd, LOCK_SH | LOCK_NB) != 0 {
             if errno == EINTR { continue }
             return errno == EWOULDBLOCK || errno == EAGAIN
         }

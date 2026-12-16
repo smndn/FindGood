@@ -158,6 +158,8 @@ enum VaultFixtures {
             model.isBase = true
             model.isAdmin = true
             model.running = true
+            // A running base files trips somewhere (a path shown, never read).
+            model.masterRoot = "/Volumes/LocalRAID/FlightFormula/RawFootage"
             model.since = Date().addingTimeInterval(-3 * 86_400)
             model.addresses = [("On this network", "192.168.1.20"), ("Over Tailscale", "simons-mac-studio.tail2b4c.ts.net")]
             model.stateFolder = "/Volumes/SimonBotStudioSSD/FindGoodBase"

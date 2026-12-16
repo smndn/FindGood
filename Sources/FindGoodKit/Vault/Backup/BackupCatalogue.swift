@@ -50,12 +50,7 @@ public struct BackupCatalogue: Sendable {
                 // A 360 recording counts only when all of it is on Drive.
                 if let bundle = found.capture360?.bundle {
                     let folder = (path as NSString).deletingLastPathComponent
-                    let whole = bundle.members.allSatisfy { member in
-                        let name = (member.relativePath as NSString).lastPathComponent
-                        let memberPath = folder.isEmpty ? name : folder + "/" + name
-                        guard let there = verified[memberPath] else { return false }
-                        return member.sha256 == nil || member.sha256 == there.localSha256
-                    }
+                    let whole = bundle.members.allSatisfy { Self.memberOnDrive($0, folder: folder, verified: verified) }
                     guard whole else { continue }
                 }
                 guard var record = (try? library.record(found.id)) ?? nil else { continue }
@@ -90,6 +85,22 @@ public struct BackupCatalogue: Sendable {
             }
         }
         return changed
+    }
+
+    /// True when a 360 recording's member file is verified on Drive, in the folder its primary is in on the master. A
+    /// member with a known hash is found by that hash (it may have been filed under another name, "… 2.insv", when
+    /// its own was taken, and the file holding the plain name is another recording's). One with none yet is found by
+    /// its name, and must be its size too.
+    static func memberOnDrive(_ member: CaptureBundle.Member, folder: String, verified: [String: BackupLedgerEntry]) -> Bool {
+        if let hash = member.sha256?.lowercased() {
+            return verified.contains { path, entry in
+                (path as NSString).deletingLastPathComponent == folder && entry.localSha256?.lowercased() == hash
+                    && entry.remoteSha256?.lowercased() == hash
+            }
+        }
+        let name = (member.relativePath as NSString).lastPathComponent
+        guard let there = verified[folder.isEmpty ? name : folder + "/" + name] else { return false }
+        return there.bytes == member.bytes
     }
 
     /// The clip's file on the master as a path under the backup's master folder: its master copy when the record has

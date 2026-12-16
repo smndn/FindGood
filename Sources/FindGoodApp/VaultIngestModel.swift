@@ -155,6 +155,9 @@ struct IngestCamera: Identifiable, Equatable {
 
 /// A dropped trip folder.
 struct IngestTrip: Equatable {
+    /// What the page says once the folder is clear. It speaks for the folder FindGood looked at, never for the cards:
+    /// a file never copied from a card to the trip drive is something FindGood never saw.
+    static let allSafeWords = "Every recording FindGood found on this folder is safe to clear."
     /// "MAY-26 · MEL-MLE": editable; the base files into `RawFootage/MAY-26/MEL-MLE/<camera>/`.
     var name: String
     /// What FindGood suggested from the dates and folder names.
@@ -165,7 +168,7 @@ struct IngestTrip: Equatable {
     /// Where it is filed, for the receipt: "LocalRAID on Simon's Mac Studio".
     var filedOn: String?
     /// The kit says every recording on the folder now is Safe to clear (`TripCheck.allSafe`): only then does the page
-    /// say the cards can be cleared, or offer to show the folder in Finder.
+    /// say the folder is safe to clear, or offer to show the folder in Finder.
     var clearable = false
     /// Why the folder isn't clear when no recording says so: something in it that isn't sent, a drive that can't be read.
     var note: String?

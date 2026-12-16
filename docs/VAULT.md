@@ -273,6 +273,17 @@ an app), `admin`, and a kind: `device` (FindGood on a Mac: made by pairing; sign
 Bearer) or `app` (`findgood tokens add`: CutGood, PilotGood, an agent; may also be sent as Bearer until it signs). A
 token from before kinds counts as `device`. The open-source default listens only on 127.0.0.1.
 
+State: the base's identity (`identity.json`) and its settings stay in the fixed folder,
+`Application Support/FindGood/HomeBase/`, beside the tokens. Settings › Home base › Base state folder moves only the
+working state (export jobs, upload spools, the backup's ledger, pause flag and run lock, the to-index list); choosing,
+changing or clearing it never makes the base a new base. The command line (`findgood backup …`, `serve`,
+`vault-index-arrivals`) works in the folder the app chose unless `--state` says otherwise
+(`HomeBaseSettings.workingStateFolder`), so `findgood backup pause` pauses the app's backup and the two share one run
+lock. Housekeeping (hourly, and at start) deletes only what FindGood made: `jobs/job_…` folders whose `job.json` names
+that job and says done or failed, a day after they finished, and the server's own `incoming-bodies/body-<uuid>` /
+`intake-<uuid>` spools after seven days (all of them at start). Symlinks are never followed; anything else in the
+folder is left alone.
+
 Trust (docs/API.md, "Trust"): the base keeps K = SHA-256 of each token, and FindGood's own clients never send the token
 after pairing:
 
@@ -316,6 +327,7 @@ after pairing:
 | `POST /v1/journal` | A mirror's journal entries (scope `mirror`; `journalId` required) |
 | `POST /v1/uploads`, `PUT /v1/uploads/{id}/chunks/{n}`, `POST /v1/uploads/{id}/finish`, `GET /v1/uploads/{id}` | Resumable trip upload → `ArrivalReceipt` |
 | `GET /v1/jobs/{id}` | Job state |
+| `GET /v1/jobs/{id}/result` | The export, Range supported, as often as asked; kept a day after it was made, then 410 "expired" (never removed for being read) |
 | `POST /mcp` | MCP over streamable HTTP; `findgood mcp` gives the same over stdio |
 
 MCP tools (small results unless asked): `findgood_search`, `findgood_clip`, `findgood_sheet`, `findgood_transcript`,
@@ -376,7 +388,7 @@ The vault pages run on the real kit; made-up data only with `--vault-fixture` an
   is `IngestBundleState.derive` over the kit's `TripCheck` (each recording on the folder now, by `ClearanceBook.status`
   in its own batch: same batch, exact paths, every member's SHA-256 in the receipt, size and date on the card unchanged
   since hashing); the screen only adds waiting, sending, paused, checking, not sent and problem from the jobs. A card file
-  changed or gone is never Safe to clear; the trip line "the cards can be cleared" and Reveal in Finder show only when
+  changed or gone is never Safe to clear; the trip line "Every recording FindGood found on this folder is safe to clear" (it speaks for the folder, never the cards) and Reveal in Finder show only when
   `TripCheck.allSafe`, otherwise the bar says why (`attention`). Dropping the folder again (or Send New) sends what's new on
   it; Send Again resends a recording changed since it was sent (whole, beside the old copy) or a trip begun before pairing
   again. A new pairing (the pass's fingerprint in `Destination.key`) remakes the queue.

@@ -53,6 +53,16 @@ public struct HomeBaseSettings: Codable, Equatable, Sendable {
 
     public func save() throws { try save(to: Self.defaultURL) }
 
+    /// The state folder a command line tool works in: `explicit` (`--state`) when given, else the one the saved
+    /// settings at `settingsURL` choose (the app's "Base state folder"), so `findgood backup …`, `serve` and
+    /// `vault-index-arrivals` share the app's pause flag, run lock, ledger and arrivals.
+    public static func workingStateFolder(explicit: String?, settingsURL: URL = defaultURL) -> URL {
+        if let explicit = explicit?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            return URL(fileURLWithPath: (explicit as NSString).expandingTildeInPath, isDirectory: true).standardizedFileURL
+        }
+        return load(from: settingsURL).resolvedStateFolder
+    }
+
     public func save(to url: URL) throws {
         try FileIO.writeAtomically(try FileIO.encoder.encode(self), to: url)
     }
@@ -98,7 +108,8 @@ public actor HomeBase {
     public static let shared = HomeBase()
 
     public nonisolated let tokens: VaultTokens
-    /// Jobs, upload scratch, the backup ledger, the to-index list.
+    /// The fixed folder: the base's identity, and the default for jobs, upload scratch, the backup ledger and the
+    /// to-index list (which move to `HomeBaseSettings.stateFolder` when one is chosen).
     public nonisolated let stateFolder: URL
     /// The name other devices see ("Studio").
     public nonisolated let name: String
@@ -106,6 +117,8 @@ public actor HomeBase {
     private let routeSpeeds: RouteSpeeds
     /// Overrides the settings' schedule when given (tests).
     private let backupSchedule: BackupSchedule?
+    /// Overrides the rolling 24-hour upload budget when given (tests).
+    private let dailyBudgetBytes: Int64?
     private let calendar: Calendar
     private let clock: @Sendable () -> Date
     private let backupPollInterval: TimeInterval
@@ -117,6 +130,9 @@ public actor HomeBase {
     private var rcloneAvailable = false
     private var backupLoop: Task<Void, Never>?
     private var backupSleep: Task<Void, Never>?
+    /// With the day's budget spent: when it has room again. Until then the loop neither lists Drive nor walks the
+    /// master; an arrival doesn't wake it, only Simon (Start the Backup, Resume) or a restart does.
+    private var budgetWaitUntil: Date?
     private var housekeepingLoop: Task<Void, Never>?
     private var activeStateFolder: URL
     private var current = HomeBaseStatus(running: false)
@@ -126,7 +142,7 @@ public actor HomeBase {
     /// given, is when Drive uploads may run whatever the settings say; nil (the default) takes the settings'.
     public init(stateFolder: URL = VaultServer.defaultStateFolder, tokens: VaultTokens = VaultTokens(url: VaultTokens.defaultURL),
                 name: String = Host.current().localizedName ?? "FindGood base", routeSpeeds: RouteSpeeds = .shared,
-                backupSchedule: BackupSchedule? = nil, rclone: (@Sendable () throws -> any RcloneRunning)? = nil,
+                backupSchedule: BackupSchedule? = nil, dailyBudgetBytes: Int64? = nil, rclone: (@Sendable () throws -> any RcloneRunning)? = nil,
                 calendar: Calendar = .current, clock: (@Sendable () -> Date)? = nil,
                 backupPollInterval: TimeInterval = 60, backupRecheckInterval: TimeInterval = 900) {
         self.stateFolder = stateFolder
@@ -135,6 +151,7 @@ public actor HomeBase {
         self.name = name
         self.routeSpeeds = routeSpeeds
         self.backupSchedule = backupSchedule
+        self.dailyBudgetBytes = dailyBudgetBytes
         self.makeRclone = rclone ?? { try RcloneRunner.detect() }
         self.calendar = calendar
         self.clock = clock ?? { Date() }
@@ -177,11 +194,11 @@ public actor HomeBase {
             effectiveStateFolder = stateFolder
         }
         activeStateFolder = effectiveStateFolder
-        // Clean expired export results (> 24 h or downloaded) and abandoned spools (> 7 days) before starting.
+        // Clean expired export results (> 24 h) and abandoned spools (> 7 days) before starting: FindGood's own only.
         _ = HomeBaseHousekeeping.clean(stateFolder: effectiveStateFolder, now: clock())
 
         let footage = libraries.filter { $0.info()?.kind.isFootage == true }
-        let baseLocationId = try baseLocationIdentity(in: effectiveStateFolder)
+        let baseLocationId = try baseLocationIdentity(working: effectiveStateFolder)
 
         var configuration = VaultServer.Configuration(libraries: libraries, name: name, port: settings.port, listen: listen,
                                                       stateFolder: effectiveStateFolder, tokens: tokens)
@@ -212,7 +229,7 @@ public actor HomeBase {
                                            applier: appliers[libraryId], toIndex: toIndex)
                 let receiver = IngestReceiver(masterRoot: masterRoot, libraryId: libraryId, locationId: location.id) { [weak self] filed in
                     filing.handle(filed)
-                    Task { await self?.nudgeBackup() }
+                    Task { await self?.nudgeBackup(byHand: false) }
                 }
                 configuration.uploads = receiver
                 ingest = receiver
@@ -230,7 +247,8 @@ public actor HomeBase {
                 let known = footage.lazy.compactMap { (try? $0.locations())?.locations.first { $0.kind == .googleDrive && $0.root == remote } }.first
                 let masterURL = URL(fileURLWithPath: root, isDirectory: true)
                 let config = BackupConfig(masterRoot: masterURL, remote: remote, folders: Self.backupFolders(settings.backupFolders, masterRoot: masterURL),
-                                          locationId: known?.id, schedule: backupSchedule ?? settings.backupSchedule)
+                                          locationId: known?.id, dailyBudgetBytes: dailyBudgetBytes ?? BackupConfig.defaultDailyBudgetBytes,
+                                          schedule: backupSchedule ?? settings.backupSchedule)
                 let runner: any RcloneRunning
                 do {
                     runner = try makeRclone()
@@ -298,6 +316,7 @@ public actor HomeBase {
         ingest = nil
         drive = nil
         rcloneAvailable = false
+        budgetWaitUntil = nil
         current = HomeBaseStatus(running: false)
     }
 
@@ -317,7 +336,10 @@ public actor HomeBase {
     }
 
     /// Wakes the background Drive backup scheduler immediately (e.g. after Resume, Start the Backup, or new arrivals).
-    public func nudgeBackup() {
+    /// `byHand` (Simon's own press) also ends a wait for the day's budget; an arrival's nudge (`false`) doesn't, so a
+    /// trip coming in while the budget is spent never makes it list Drive and walk the master again for nothing.
+    public func nudgeBackup(byHand: Bool = true) {
+        if byHand { budgetWaitUntil = nil } else if budgetWaitUntil != nil { return }
         backupSleep?.cancel()
         backupSleep = nil
     }
@@ -351,6 +373,14 @@ public actor HomeBase {
                 await sleepBackup(seconds: wait)
                 continue
             }
+            // The day's budget is spent: wait (in short sleeps, without listing or walking) until it has room again.
+            if let until = budgetWaitUntil {
+                if now < until {
+                    await sleepBackup(seconds: min(backupPollInterval, max(0.05, until.timeIntervalSince(now))))
+                    continue
+                }
+                budgetWaitUntil = nil
+            }
             if !backup.config.schedule.isAllowed(at: now, calendar: calendar) {
                 let next = backup.config.schedule.nextWindowStart(after: now, calendar: calendar)
                 let wait = min(backupPollInterval, max(0.05, next.timeIntervalSince(now)))
@@ -363,7 +393,9 @@ public actor HomeBase {
                 switch result.stopReason {
                 case .completed, .completedWithProblems:
                     await sleepBackup(seconds: backupRecheckInterval)
-                case .paused, .outsideSchedule, .budgetReached, .uploadLimitReached, .alreadyRunning, .dryRun:
+                case .budgetReached:
+                    budgetWaitUntil = result.budgetFreesAt ?? clock().addingTimeInterval(backupRecheckInterval)
+                case .paused, .outsideSchedule, .uploadLimitReached, .alreadyRunning, .dryRun:
                     await sleepBackup(seconds: backupPollInterval)
                 case .cancelled:
                     break
@@ -422,17 +454,22 @@ public actor HomeBase {
         return out.isEmpty || out.contains("") ? [""] : out
     }
 
-    /// The base's own location id, kept in the state folder so every library names the base the same.
-    private func baseLocationIdentity(in folder: URL) throws -> String {
+    /// The base's own location id. It lives in the fixed folder (`stateFolder`, beside `settings.json`), never in the
+    /// chosen "Base state folder", so choosing, changing or clearing that folder (or a drive mounting late) never makes
+    /// the base a new base: paired Macs pin this id. An id made in a chosen folder by an earlier FindGood is adopted.
+    private func baseLocationIdentity(working: URL) throws -> String {
         struct Identity: Codable { var baseLocationId: String }
-        let url = folder.appendingPathComponent("identity.json")
-        if let data = try? Data(contentsOf: url), let saved = try? VaultJSON.decoder.decode(Identity.self, from: data),
-           VaultID.isValid(saved.baseLocationId, prefix: "loc") {
+        func read(_ folder: URL) -> String? {
+            guard let data = try? Data(contentsOf: folder.appendingPathComponent("identity.json")),
+                  let saved = try? VaultJSON.decoder.decode(Identity.self, from: data),
+                  VaultID.isValid(saved.baseLocationId, prefix: "loc") else { return nil }
             return saved.baseLocationId
         }
-        let identity = Identity(baseLocationId: VaultID.make("loc"))
-        try FileIO.writeAtomically(try FileIO.encoder.encode(identity), to: url)
-        return identity.baseLocationId
+        if let id = read(stateFolder) { return id }
+        let id = (working.standardizedFileURL != stateFolder.standardizedFileURL ? read(working) : nil) ?? VaultID.make("loc")
+        try FileManager.default.createDirectory(at: stateFolder, withIntermediateDirectories: true)
+        try FileIO.writeAtomically(try FileIO.encoder.encode(Identity(baseLocationId: id)), to: stateFolder.appendingPathComponent("identity.json"))
+        return id
     }
 
     /// The library's master location for `root`: the registered one when its folder is this, else a new add-only

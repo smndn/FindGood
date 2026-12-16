@@ -85,8 +85,8 @@ public final class VaultServer: @unchecked Sendable {
         case .all: (nil, { _ in true })
         }
         let options = HTTPServer.Options(host: host, port: configuration.port, spoolFolder: configuration.stateFolder.appendingPathComponent("incoming-bodies", isDirectory: true), accepts: accepts)
-        // Bodies left from a run that stopped mid-upload.
-        try? FileManager.default.removeItem(at: options.spoolFolder)
+        // Bodies left from a run that stopped mid-upload (only the server's own files; nothing else in the folder).
+        HomeBaseHousekeeping.clearSpools(in: options.spoolFolder)
         let server = HTTPServer(router: routes(), options: options) { request, route in
             guard let scope = route.scope else { return nil }
             let header = request.header("authorization")
@@ -198,13 +198,8 @@ public final class VaultServer: @unchecked Sendable {
         add("GET", "/v1/jobs/{id}/result", .original) { request in
             let id = request.params["id"] ?? ""
             let (file, type) = try service.jobResult(id)
-            var response = HTTPResponse.file(file, type: type, range: request.header("range"))
-            if request.method != "HEAD", case .file(let url, let offset, let length) = response.body,
-               let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value,
-               offset + length >= size {
-                response.onSent = { service.markJobDownloaded(id) }
-            }
-            return response
+            // Kept until it is a day old, however it is read (in parts, again, resumed): never removed on a read.
+            return HTTPResponse.file(file, type: type, range: request.header("range"))
         }
         add("POST", "/v1/clips/{id}/usage", .suggest) { request in
             .json(try await service.recordUse(clipId(request), try request.json(VaultUsageRequest.self)))

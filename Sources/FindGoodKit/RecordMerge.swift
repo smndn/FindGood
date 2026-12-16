@@ -11,6 +11,7 @@ import Foundation
 /// - `locations` go copy by copy (by location and role): a copy this writer added, changed or removed, and no other;
 /// - `usage` and the classification's `tags` are lists: what this writer added is added, what it removed is removed;
 /// - the classification's other fields go one by one, so a tag added meanwhile survives a reclassification of the rest;
+/// - `facts` go as deep as they go (`nested`): a 360 bundle's member hashes written meanwhile survive a new index pass;
 /// - `rev` is never taken from either: the save gives the next one.
 enum RecordMerge {
     static func merge(original: ClipRecord?, mine: ClipRecord, current: ClipRecord) throws -> ClipRecord {
@@ -30,6 +31,8 @@ enum RecordMerge {
                 now[key] = list(was, wants, now[key], key: text)
             case "classification":
                 now[key] = classification(was, wants, now[key])
+            case "facts":
+                now[key] = nested(was, wants, now[key])
             default:
                 now[key] = wants
             }
@@ -74,7 +77,10 @@ enum RecordMerge {
         for item in after {
             let k = key(item)
             if let old = oldItems[k], same(old, item) { continue }
-            if let at = result.firstIndex(where: { key($0) == k }) { result[at] = item } else { result.append(item) }
+            if let at = result.firstIndex(where: { key($0) == k }) { result[at] = item }
+            // An item this writer only changed, which another writer took away meanwhile, stays away (a location a
+            // journal's evict removed doesn't come back because a verify pass touched it).
+            else if oldItems[k] == nil { result.append(item) }
         }
         for item in before where newItems[key(item)] == nil {
             let k = key(item)
@@ -82,6 +88,38 @@ enum RecordMerge {
         }
         if result.isEmpty, wants == nil { return nil }
         return result
+    }
+
+    /// A value laid over as deep as it goes: objects key by key (only what this writer changed), lists of objects named
+    /// by `relativePath` (a 360 bundle's members) item by item, anything else whole. So an index pass refreshing `facts`
+    /// keeps the member hashes an arrival wrote meanwhile.
+    static func nested(_ was: Any?, _ wants: Any?, _ now: Any?) -> Any? {
+        if same(was, now) { return wants }
+        if same(was, wants) { return now }
+        if let before = was as? [String: Any], let after = wants as? [String: Any], var current = now as? [String: Any] {
+            for key in Set(before.keys).union(after.keys) where !same(before[key], after[key]) {
+                current[key] = nested(before[key], after[key], current[key])
+            }
+            return current
+        }
+        func named(_ value: Any?) -> [String: Any]? {
+            guard let items = value as? [[String: Any]], !items.isEmpty, items.allSatisfy({ $0["relativePath"] is String }) else { return nil }
+            return Dictionary(items.map { ($0["relativePath"] as! String, $0 as Any) }, uniquingKeysWith: { a, _ in a })
+        }
+        if let after = wants as? [[String: Any]], let wanted = named(wants), let current = named(now) {
+            let before = named(was) ?? [:]
+            var out: [Any] = after.map { item in
+                let path = item["relativePath"] as! String
+                return nested(before[path], item, current[path] ?? item) ?? item
+            }
+            // Added by another writer meanwhile: kept.
+            for item in (now as? [[String: Any]]) ?? [] {
+                let path = item["relativePath"] as! String
+                if wanted[path] == nil, before[path] == nil { out.append(item) }
+            }
+            return out
+        }
+        return wants
     }
 
     /// The classification field by field (its `tags` as a list). A classification made or taken away whole is taken whole.

@@ -1,7 +1,8 @@
 import Foundation
 
 /// Background work on the base (exports): each job in `jobs/<id>/` with its `job.json` and its result file. A job left
-/// running when the base stopped reads as failed.
+/// running when the base stopped reads as failed. A result stays until it is 24 hours old (`HomeBaseHousekeeping`),
+/// however often or in however many parts it is read.
 final class VaultJobs: @unchecked Sendable {
     let folder: URL
     private let lock = NSLock()
@@ -32,22 +33,6 @@ final class VaultJobs: @unchecked Sendable {
 
     /// The finished job's file.
     func resultFile(_ id: String) -> URL? { lock.withLock { jobs[id]?.state == .done ? files[id] : nil } }
-
-    /// Notes that a finished export result was completely downloaded, removes its media file to free disk space,
-    /// and writes a marker so housekeeping removes the job folder too.
-    func markDownloaded(_ id: String) {
-        let file: URL? = lock.withLock {
-            let f = files.removeValue(forKey: id)
-            return f
-        }
-        let dir = folder.appendingPathComponent(id, isDirectory: true)
-        if FileManager.default.fileExists(atPath: dir.path) {
-            FileManager.default.createFile(atPath: dir.appendingPathComponent(HomeBaseHousekeeping.downloadedMarker).path, contents: Data())
-        }
-        if let file {
-            try? FileManager.default.removeItem(at: file)
-        }
-    }
 
     /// Queues `work`, which writes its file into the folder it is given and says what it made.
     func start(kind: String, clipId: String?, request: VaultExportRequest?,
