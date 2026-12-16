@@ -737,13 +737,34 @@ case "prune":
     let apply = flag("--apply")
     if apply { try RunLock.take(library, what: "pruning") }
     defer { if apply { RunLock.release(library) } }
-    let found = Pruning.candidates(library.loadRecords(), policy: policy)
+    let plan = Pruning.plan(library.loadRecords(), in: library, policy: policy)
     var freed: Int64 = 0
-    for candidate in found {
-        print("\(apply ? "Trashed" : "Could go"): \(candidate.record.library?.relativePath ?? candidate.record.id) · \(candidate.reason) · \(size(candidate.record.source.byteSize))")
-        if apply { freed += (try? Pruning.trash(candidate.record, in: library)) ?? 0 } else { freed += candidate.record.source.byteSize }
+    var trashed = 0
+    for candidate in plan.allowed {
+        if apply {
+            do {
+                freed += try Pruning.trash(candidate.record, in: library)
+                trashed += 1
+                print("Trashed: \(candidate.record.library?.relativePath ?? candidate.record.id) · \(candidate.reason) · \(size(candidate.record.source.byteSize))")
+            } catch {
+                print("Skipped: \(candidate.record.library?.relativePath ?? candidate.record.id) · \(error.localizedDescription)")
+            }
+        } else {
+            freed += candidate.record.source.byteSize
+            print("Could go: \(candidate.record.library?.relativePath ?? candidate.record.id) · \(candidate.reason) · \(size(candidate.record.source.byteSize))")
+        }
     }
-    print(found.isEmpty ? "Nothing to prune." : "\(found.count) clips, \(size(freed))\(apply ? " moved to the Trash." : ". Run again with --apply to move them to the Trash.")")
+    for item in plan.skipped {
+        print("Skipped: \(item.record.library?.relativePath ?? item.record.id) · \(item.reason)")
+    }
+    let skipNote = plan.skipped.isEmpty ? "" : " \(plan.skipped.count) skipped (protected by vault rules)."
+    if plan.allowed.isEmpty {
+        print("Nothing to prune.\(skipNote)")
+    } else if apply {
+        print("\(trashed) clip\(trashed == 1 ? "" : "s"), \(size(freed)) moved to the Trash.\(skipNote)")
+    } else {
+        print("\(plan.allowed.count) clip\(plan.allowed.count == 1 ? "" : "s"), \(size(freed)). Run again with --apply to move them to the Trash.\(skipNote)")
+    }
 
 case "music":
     let used = flag("--used"), unused = flag("--unused")

@@ -402,6 +402,78 @@ final class VaultHomeBaseSettingsTests: XCTestCase {
         try VaultNeedsALook.resolveDelete(id: "del_master", delete: false, in: masterLib)
         XCTAssertTrue(try VaultNeedsALook.loadDeleteRequests(in: masterLib).isEmpty)
     }
+
+    func testPruneNeverTrashesOnlyVerifiedCopy() throws {
+        let overlay = Library(root: scratch.appendingPathComponent("Overlay", isDirectory: true))
+        try overlay.label(.overlay, name: "Overlay")
+        let here = VaultLocation(name: "Overlay SSD", kind: .volume, role: .master, root: overlay.root.path, addOnly: false)
+        let drive = VaultLocation(name: "Google Drive", kind: .googleDrive, role: .backup, root: "gdrive:Overlay")
+        try overlay.saveLocations(LocationRegistry(locations: [here, drive]))
+
+        let relOnly = "Found/intake/only.mov"
+        let onlyFile = overlay.root.appendingPathComponent(relOnly)
+        try FileManager.default.createDirectory(at: onlyFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("only-copy-bytes".utf8).write(to: onlyFile)
+        let onlyHash = try ContentHash.sha256(of: onlyFile)
+        var onlyRec = ClipRecord(id: "fg1-pruneonly000000000000001",
+                                 source: .init(root: overlay.root.path, relativePath: relOnly, byteSize: 15, modified: Date()))
+        onlyRec.library = .init(relativePath: relOnly, copiedAt: Date())
+        onlyRec.origin = .init(url: "https://example.com/1", fetched: Date().addingTimeInterval(-365 * 86_400))
+        onlyRec.review = .init(decision: .reject)
+        onlyRec.sha256 = onlyHash
+        onlyRec.locations = [ClipLocation(at: here.id, role: .original, sha256: onlyHash, bytes: 15, verified: Date())]
+        try overlay.save(onlyRec)
+
+        // A second clip that IS verified on Google Drive as well: safe to prune.
+        let relBackedUp = "Found/intake/backedup.mov"
+        let backedUpFile = overlay.root.appendingPathComponent(relBackedUp)
+        try Data("backed-up-bytes".utf8).write(to: backedUpFile)
+        let backedUpHash = try ContentHash.sha256(of: backedUpFile)
+        var backedUpRec = ClipRecord(id: "fg1-pruneback000000000000002",
+                                     source: .init(root: overlay.root.path, relativePath: relBackedUp, byteSize: 15, modified: Date()))
+        backedUpRec.library = .init(relativePath: relBackedUp, copiedAt: Date())
+        backedUpRec.origin = .init(url: "https://example.com/2", fetched: Date().addingTimeInterval(-365 * 86_400))
+        backedUpRec.review = .init(decision: .reject)
+        backedUpRec.sha256 = backedUpHash
+        backedUpRec.locations = [
+            ClipLocation(at: here.id, role: .original, sha256: backedUpHash, bytes: 15, verified: Date()),
+            ClipLocation(at: drive.id, role: .original, sha256: backedUpHash, bytes: 15, verified: Date())
+        ]
+        try overlay.save(backedUpRec)
+
+        let plan = Pruning.plan(overlay.loadRecords(), in: overlay)
+        XCTAssertEqual(plan.skipped.map(\.record.id), [onlyRec.id])
+        XCTAssertTrue(plan.skipped.first?.reason.lowercased().contains("only verified copy") == true,
+                      "Expected plain reason explaining why it was skipped, got: \(plan.skipped.first?.reason ?? "")")
+        XCTAssertEqual(plan.allowed.map(\.record.id), [backedUpRec.id])
+
+        // Attempting to trash the only verified copy must fail and leave the file intact.
+        XCTAssertThrowsError(try Pruning.trash(onlyRec, in: overlay))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: onlyFile.path), "Only verified copy must never be trashed by prune")
+
+        // The clip with a verified copy on Drive can be moved to the Trash cleanly.
+        let freed = try Pruning.trash(backedUpRec, in: overlay)
+        XCTAssertEqual(freed, 15)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backedUpFile.path))
+
+        // A pre-vault library (no locations.json, no record.locations) still allows pruning as before.
+        let preVault = Library(root: scratch.appendingPathComponent("PreVaultOverlay", isDirectory: true))
+        try preVault.label(.overlay, name: "Pre-vault Overlay")
+        let relOld = "Found/old.mov"
+        let oldFile = preVault.root.appendingPathComponent(relOld)
+        try FileManager.default.createDirectory(at: oldFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("old-bytes".utf8).write(to: oldFile)
+        var oldRec = ClipRecord(id: "fg1-pruneold0000000000000003",
+                                source: .init(root: preVault.root.path, relativePath: relOld, byteSize: 9, modified: Date()))
+        oldRec.library = .init(relativePath: relOld, copiedAt: Date())
+        oldRec.origin = .init(url: "https://example.com/3", fetched: Date().addingTimeInterval(-365 * 86_400))
+        oldRec.review = .init(decision: .reject)
+        try preVault.save(oldRec)
+        let prePlan = Pruning.plan(preVault.loadRecords(), in: preVault)
+        XCTAssertEqual(prePlan.allowed.map(\.record.id), [oldRec.id])
+        XCTAssertTrue(prePlan.skipped.isEmpty)
+        XCTAssertEqual(try Pruning.trash(oldRec, in: preVault), 9)
+    }
 }
 
 /// Pairing codes cancelled on the base, and a saved upload queue read without making one.
