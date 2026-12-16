@@ -17,9 +17,11 @@ public enum RoutePlanner {
     /// `estimatedSeconds` stays nil.
     public static let assumed: [VaultRoute.Kind: Double] = [.local: 400e6, .base: 40e6, .drive: 8e6]
 
+    /// `baseHasCopy` says whether the base can send the clip; nil leaves it to the record (its master copy). The base
+    /// answering for itself sets it from the file it has.
     public static func routes(for record: ClipRecord, section: ClosedRange<Double>? = nil, locations: [VaultLocation],
                               attached: [AttachedLocation], baseReachable: Bool, driveAvailable: Bool,
-                              speeds: RouteSpeeds.Table = RouteSpeeds.Table()) -> RouteChoice {
+                              speeds: RouteSpeeds.Table = RouteSpeeds.Table(), baseHasCopy: Bool? = nil) -> RouteChoice {
         let whole = max(0, record.source.byteSize)
         let part = sectionBytes(record, section)
         let byId = Dictionary(locations.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -44,11 +46,12 @@ public enum RoutePlanner {
 
         let masterCopy = copies.first { byId[$0.at]?.role == .master && byId[$0.at]?.kind == .volume }
         let bases = locations.filter { $0.kind == .base }
-        if baseReachable, let masterCopy {
+        let baseOffers = baseHasCopy ?? (masterCopy != nil)
+        if baseReachable, baseOffers {
             for base in bases {
                 candidates.append(Candidate(route: VaultRoute(kind: .base, locationId: base.id, address: base.addresses?.first ?? "", canSendSection: true,
                                                               bytes: part, estimatedSeconds: estimate(.base, base.id, part)),
-                                            verified: masterCopy.verified != nil && record.sha256 != nil, mirror: false, name: base.name))
+                                            verified: masterCopy?.verified != nil && record.sha256 != nil, mirror: false, name: base.name))
             }
         }
 
@@ -81,7 +84,7 @@ public enum RoutePlanner {
         guard sorted.isEmpty else { return RouteChoice(clipId: record.id, routes: sorted) }
         return RouteChoice(clipId: record.id, routes: [],
                            unavailable: unavailable(record, copies: copies, byId: byId, attached: Set(mountedAt.keys), locations: locations,
-                                                    baseReachable: baseReachable, hasBaseRoute: masterCopy != nil && !bases.isEmpty,
+                                                    baseReachable: baseReachable, hasBaseRoute: baseOffers && !bases.isEmpty,
                                                     driveAvailable: driveAvailable))
     }
 

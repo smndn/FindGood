@@ -1,0 +1,343 @@
+import Foundation
+import Darwin
+
+/// Settings › Home base, as saved: whether this Mac is the home base, how it is reached, which libraries it serves,
+/// the RawFootage folder trips are filed into, and the Google Drive mirror it backs up to. Kept in
+/// `Application Support/FindGood/HomeBase/settings.json`.
+public struct HomeBaseSettings: Codable, Equatable, Sendable {
+    public var isOn: Bool
+    /// Default 7788.
+    public var port: UInt16
+    /// `local` (this Mac only), `lan` (the local network and Tailscale; the default) or `all`.
+    public var listen: String
+    public var libraryFolders: [String]
+    /// The RawFootage folder trips are filed into (the master's root).
+    public var masterRoot: String?
+    /// The rclone remote and folder the master is mirrored to, e.g. `gdrive:FlightFormula/RawFootage`.
+    public var driveRemote: String?
+
+    public init(isOn: Bool = false, port: UInt16 = 7788, listen: String = "lan", libraryFolders: [String] = [], masterRoot: String? = nil,
+                driveRemote: String? = nil) {
+        self.isOn = isOn; self.port = port; self.listen = listen; self.libraryFolders = libraryFolders
+        self.masterRoot = masterRoot; self.driveRemote = driveRemote
+    }
+
+    /// `Application Support/FindGood/HomeBase/settings.json`.
+    public static var defaultURL: URL { VaultServer.defaultStateFolder.appendingPathComponent("settings.json") }
+
+    /// The saved settings, or the defaults (off) when there are none or they can't be read.
+    public static func load() -> HomeBaseSettings { load(from: defaultURL) }
+
+    public static func load(from url: URL) -> HomeBaseSettings {
+        (try? Data(contentsOf: url)).flatMap { try? VaultJSON.decoder.decode(HomeBaseSettings.self, from: $0) } ?? HomeBaseSettings()
+    }
+
+    public func save() throws { try save(to: Self.defaultURL) }
+
+    public func save(to url: URL) throws {
+        try FileIO.writeAtomically(try FileIO.encoder.encode(self), to: url)
+    }
+
+    private enum CodingKeys: String, CodingKey { case isOn, port, listen, libraryFolders, masterRoot, driveRemote }
+
+    /// A file missing a field (from an older or newer FindGood) takes the default for it.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        isOn = try c.decodeIfPresent(Bool.self, forKey: .isOn) ?? false
+        port = try c.decodeIfPresent(UInt16.self, forKey: .port) ?? 7788
+        listen = try c.decodeIfPresent(String.self, forKey: .listen) ?? "lan"
+        libraryFolders = try c.decodeIfPresent([String].self, forKey: .libraryFolders) ?? []
+        masterRoot = try c.decodeIfPresent(String.self, forKey: .masterRoot)
+        driveRemote = try c.decodeIfPresent(String.self, forKey: .driveRemote)
+    }
+}
+
+/// How the home base is doing, for Settings › Home base and `findgood serve`.
+public struct HomeBaseStatus: Equatable, Sendable {
+    public var running: Bool
+    public var port: UInt16?
+    /// Where other Macs reach it: `http://192.168.1.20:7788`, `http://studio.tail1234.ts.net:7788`.
+    public var addresses: [String]
+    /// What's wrong, in plain words (it may still be running: "rclone isn't installed, so Drive backup can't run.").
+    public var problem: String?
+
+    public init(running: Bool, port: UInt16? = nil, addresses: [String] = [], problem: String? = nil) {
+        self.running = running; self.port = port; self.addresses = addresses; self.problem = problem
+    }
+}
+
+/// The home base (docs/VAULT.md, "The home base service"): one switch that runs `VaultServer` with every part wired
+/// in for the libraries chosen. Trip uploads are filed into the master (`IngestReceiver`, receipts, arrivals onto the
+/// catalogue and the to-index list), mirrors' journals are applied (`JournalApplier` per library), the Drive mirror's
+/// state is served and each run's verified copies reach the catalogue (`DriveBackup`). The app's home base mode and
+/// `findgood serve` both run through here, so they behave the same.
+public actor HomeBase {
+    public static let shared = HomeBase()
+
+    public nonisolated let tokens: VaultTokens
+    /// Jobs, upload scratch, the backup ledger, the to-index list.
+    public nonisolated let stateFolder: URL
+    /// The name other devices see ("Studio").
+    public nonisolated let name: String
+    private let makeRclone: @Sendable () throws -> any RcloneRunning
+    private let routeSpeeds: RouteSpeeds
+    private let backupSchedule: BackupSchedule
+
+    private var server: VaultServer?
+    private var ingest: IngestReceiver?
+    private var drive: DriveBackup?
+    private var current = HomeBaseStatus(running: false)
+
+    /// `rclone` makes the Drive backup's runner (tests pass a fake; by default rclone is looked for where it's
+    /// usually installed). `routeSpeeds` orders routes (by default this Mac's measurements). `backupSchedule` is when
+    /// Drive uploads may run (overnight unless told otherwise).
+    public init(stateFolder: URL = VaultServer.defaultStateFolder, tokens: VaultTokens = VaultTokens(url: VaultTokens.defaultURL),
+                name: String = Host.current().localizedName ?? "FindGood base", routeSpeeds: RouteSpeeds = .shared,
+                backupSchedule: BackupSchedule = .overnight, rclone: (@Sendable () throws -> any RcloneRunning)? = nil) {
+        self.stateFolder = stateFolder
+        self.tokens = tokens
+        self.name = name
+        self.routeSpeeds = routeSpeeds
+        self.backupSchedule = backupSchedule
+        self.makeRclone = rclone ?? { try RcloneRunner.detect() }
+    }
+
+    /// Starts serving (stopping first if it was running). Settings that are off just stop it. Throws, in plain words,
+    /// when it can't start at all: no library, a folder that isn't one, a master that doesn't fit, a port taken.
+    @discardableResult
+    public func start(_ settings: HomeBaseSettings) async throws -> HomeBaseStatus {
+        await stop()
+        guard settings.isOn else { return current }
+        guard let listen = VaultServer.Configuration.Listen(rawValue: settings.listen) else {
+            throw VaultError.badRequest("Listen is local, lan or all, not “\(settings.listen)”.")
+        }
+        var problems: [String] = []
+        let libraries = try settings.libraryFolders.map { path -> Library in
+            let library = Library(root: URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true))
+            guard library.info() != nil else { throw VaultError.notFound("\(library.root.path) is not a FindGood library. Is the drive connected?") }
+            // The base gives each library its permanent id (written once), so uploads and mirrors can name it.
+            try library.ensureIdentity()
+            return library
+        }
+        guard !libraries.isEmpty else { throw VaultError.badRequest("Choose at least one library for the home base to serve.") }
+        let footage = libraries.filter { $0.info()?.kind.isFootage == true }
+        let baseLocationId = try baseLocationIdentity()
+
+        var configuration = VaultServer.Configuration(libraries: libraries, name: name, port: settings.port, listen: listen,
+                                                      stateFolder: stateFolder, tokens: tokens)
+        configuration.routeSpeeds = routeSpeeds
+        configuration.baseLocationId = baseLocationId
+
+        // Mirrors' journals: one applier per library.
+        var appliers: [String: JournalApplier] = [:]
+        for library in libraries {
+            guard let id = library.info()?.id else { continue }
+            appliers[id] = JournalApplier(library: library)
+        }
+        configuration.journal = VaultJournals(appliers: appliers)
+
+        // Trip uploads, filed into the master for the B-roll library.
+        var ingestLibrary: Library?
+        var master: VaultLocation?
+        if let root = settings.masterRoot?.trimmingCharacters(in: .whitespacesAndNewlines), !root.isEmpty {
+            let masterRoot = URL(fileURLWithPath: (root as NSString).expandingTildeInPath, isDirectory: true).standardizedFileURL
+            guard FileManager.default.fileExists(atPath: masterRoot.path) else {
+                throw VaultError.unavailable("The footage folder \(masterRoot.path) isn't there. Is the drive connected?")
+            }
+            let library = footage.first { $0.info()?.kind == .broll } ?? footage.first
+            if let library, let libraryId = library.info()?.id {
+                let location = try Self.registerMaster(masterRoot, in: library)
+                let toIndex = ArrivalIndexList(stateFolder: stateFolder)
+                let filing = ArrivalFiling(library: library, libraryId: libraryId, masterRoot: masterRoot, masterLocationId: location.id,
+                                           applier: appliers[libraryId], toIndex: toIndex)
+                let receiver = IngestReceiver(masterRoot: masterRoot, libraryId: libraryId, locationId: location.id) { filed in
+                    filing.handle(filed)
+                }
+                configuration.uploads = receiver
+                ingest = receiver
+                ingestLibrary = library
+                master = location
+            } else {
+                problems.append("There's no footage library to file trips into, so uploads are off.")
+            }
+        }
+
+        // The Google Drive mirror of the master.
+        if let remote = settings.driveRemote?.trimmingCharacters(in: .whitespacesAndNewlines), !remote.isEmpty {
+            if let master, let root = master.root {
+                let known = footage.lazy.compactMap { (try? $0.locations())?.locations.first { $0.kind == .googleDrive && $0.root == remote } }.first
+                let config = BackupConfig(masterRoot: URL(fileURLWithPath: root, isDirectory: true), remote: remote, folders: [""], locationId: known?.id,
+                                          schedule: backupSchedule)
+                let runner: any RcloneRunning
+                do { runner = try makeRclone() } catch {
+                    problems.append("rclone isn't installed, so the Drive backup can't run (brew install rclone).")
+                    runner = RcloneRunner(executableURL: URL(fileURLWithPath: "/usr/bin/false"))
+                }
+                let catalogue = BackupCatalogue(libraries: ingestLibrary.map { [$0] } ?? footage)
+                let backup = DriveBackup(config: config, runner: runner, stateFolder: stateFolder, catalogue: catalogue)
+                try catalogue.register(backup)
+                configuration.backup = backup
+                drive = backup
+            } else {
+                problems.append("Choose the footage folder too: the Drive mirror is a copy of it.")
+            }
+        }
+
+        let server = VaultServer(configuration: configuration)
+        let port: UInt16
+        do { port = try await server.start() } catch {
+            ingest = nil
+            drive = nil
+            throw VaultError.unavailable("The home base couldn't start on port \(settings.port): \((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)")
+        }
+        self.server = server
+        let addresses = Self.addresses(port: port, listen: listen)
+        // Mirrors learn how to reach the base from the library's registry (synced with each change feed).
+        if listen != .local {
+            let reachable = addresses.filter { !$0.contains("127.0.0.1") }
+            for library in libraries where !reachable.isEmpty {
+                var registry = (try? library.locations()) ?? LocationRegistry()
+                var base = registry.base ?? VaultLocation(id: baseLocationId, name: name, kind: .base, role: .master)
+                base.name = name
+                base.addresses = reachable
+                registry.upsert(base)
+                try? library.saveLocations(registry)
+            }
+        }
+        current = HomeBaseStatus(running: true, port: port, addresses: addresses, problem: problems.isEmpty ? nil : problems.joined(separator: " "))
+        return current
+    }
+
+    /// Stops serving. Uploads in flight pick up where they stopped next time.
+    public func stop() async {
+        server?.stop()
+        server = nil
+        ingest = nil
+        drive = nil
+        current = HomeBaseStatus(running: false)
+    }
+
+    public func status() -> HomeBaseStatus { current }
+
+    /// The Drive backup, when the base has one (Settings › Backup drives it: plan, run, pause, status).
+    public func backup() -> DriveBackup? { drive }
+
+    /// The trip upload receiver, when the base files trips into a master.
+    public func receiver() -> IngestReceiver? { ingest }
+
+    /// The running service, for in-process calls (tests, the app's own reads).
+    public func service() -> VaultService? { server?.service }
+
+    // MARK: - Pieces
+
+    /// The base's own location id, kept in the state folder so every library names the base the same.
+    private func baseLocationIdentity() throws -> String {
+        struct Identity: Codable { var baseLocationId: String }
+        let url = stateFolder.appendingPathComponent("identity.json")
+        if let data = try? Data(contentsOf: url), let saved = try? VaultJSON.decoder.decode(Identity.self, from: data),
+           VaultID.isValid(saved.baseLocationId, prefix: "loc") {
+            return saved.baseLocationId
+        }
+        let identity = Identity(baseLocationId: VaultID.make("loc"))
+        try FileIO.writeAtomically(try FileIO.encoder.encode(identity), to: url)
+        return identity.baseLocationId
+    }
+
+    /// The library's master location for `root`: the registered one when its folder is this, else a new add-only
+    /// master. A library whose master is another folder is refused (it never gets a second one).
+    static func registerMaster(_ root: URL, in library: Library) throws -> VaultLocation {
+        var registry = try library.locations()
+        if let existing = registry.master {
+            guard VaultInit.samePath(existing.root, root.path) else {
+                throw VaultError.conflict("\(library.info()?.name ?? library.root.lastPathComponent)'s master is \(existing.name) at \(existing.root ?? "?"), not \(root.path). Choose that folder, or change it with findgood vault-init.")
+            }
+            return existing
+        }
+        let master = VaultLocation(name: VolumeLookup.volumeName(root.path) ?? VaultInit.volumeNameFromPath(root.path), kind: .volume, role: .master,
+                                   root: root.path, volumeUUID: VolumeLookup.system.uuidOfVolume(root.path), addOnly: true)
+        registry.upsert(master)
+        try library.saveLocations(registry)
+        return master
+    }
+
+    /// Where other Macs reach the base: 127.0.0.1 for `local`; else every local network address (10/8, 172.16/12,
+    /// 192.168/16) and Tailscale's (100.64/10), with Tailscale's MagicDNS name when `tailscale` can say it.
+    static func addresses(port: UInt16, listen: VaultServer.Configuration.Listen) -> [String] {
+        guard listen != .local else { return ["http://127.0.0.1:\(port)"] }
+        var lan: [String] = [], tailnet: [String] = []
+        for address in interfaceAddresses() {
+            if isTailscale(address) { tailnet.append(address) } else if isPrivate(address) || listen == .all { lan.append(address) }
+        }
+        var out = lan.sorted().map { "http://\($0):\(port)" }
+        if !tailnet.isEmpty, let dns = tailscaleName() { out.append("http://\(dns):\(port)") }
+        out += tailnet.sorted().map { "http://\($0):\(port)" }
+        return out
+    }
+
+    /// This Mac's IPv4 addresses on interfaces that are up (not loopback).
+    static func interfaceAddresses() -> [String] {
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0, let first = list else { return [] }
+        defer { freeifaddrs(list) }
+        var out: [String] = []
+        for pointer in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            let entry = pointer.pointee
+            guard let address = entry.ifa_addr, address.pointee.sa_family == UInt8(AF_INET),
+                  entry.ifa_flags & UInt32(IFF_UP) != 0, entry.ifa_flags & UInt32(IFF_LOOPBACK) == 0 else { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(address, socklen_t(address.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
+            let text = String(cString: host)
+            if !out.contains(text) { out.append(text) }
+        }
+        return out
+    }
+
+    static func octets(_ address: String) -> [Int]? {
+        let parts = address.split(separator: ".").compactMap { Int($0) }
+        return parts.count == 4 && parts.allSatisfy({ (0...255).contains($0) }) ? parts : nil
+    }
+
+    /// 100.64.0.0/10.
+    static func isTailscale(_ address: String) -> Bool {
+        guard let o = octets(address) else { return false }
+        return o[0] == 100 && (64...127).contains(o[1])
+    }
+
+    /// 10/8, 172.16/12, 192.168/16.
+    static func isPrivate(_ address: String) -> Bool {
+        guard let o = octets(address) else { return false }
+        return o[0] == 10 || (o[0] == 172 && (16...31).contains(o[1])) || (o[0] == 192 && o[1] == 168)
+    }
+
+    /// The MagicDNS name from `tailscale status --json` (`Self.DNSName`), when the command is installed and answers
+    /// within two seconds; else nil, quietly.
+    static func tailscaleName() -> String? {
+        let candidates = ["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale"]
+        guard let tool = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { return nil }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: tool)
+        process.arguments = ["status", "--json"]
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return nil }
+        final class Box: @unchecked Sendable { var data = Data() }
+        let box = Box()
+        let finished = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in finished.signal() }
+        let read = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .utility).async {
+            box.data = output.fileHandleForReading.readDataToEndOfFile()
+            read.signal()
+        }
+        guard finished.wait(timeout: .now() + 2) == .success else {
+            process.terminate()
+            return nil
+        }
+        guard read.wait(timeout: .now() + 1) == .success, process.terminationStatus == 0,
+              let json = try? JSONSerialization.jsonObject(with: box.data) as? [String: Any],
+              let me = json["Self"] as? [String: Any], var dns = me["DNSName"] as? String, !dns.isEmpty else { return nil }
+        if dns.hasSuffix(".") { dns.removeLast() }
+        return dns
+    }
+}

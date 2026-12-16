@@ -253,21 +253,35 @@ public struct VaultSuggestResult: Codable, Equatable, Sendable {
 }
 
 public struct VaultChange: Codable, Equatable, Sendable {
+    /// The library's revision of the record (`ClipRecord.rev`); 0 for one from before the base counted.
     public var rev: Int
+    /// When the base saved it.
     public var at: Date
     public var libraryId: String
     public var clipId: String
-    /// `changed`, `added`, `usage`.
+    /// `changed`, or `added` for a record from before the base counted revisions.
     public var what: String
+    /// The whole record (catalogue fields too: `rev`, `sha256`, `locations`), when asked for with `detail=1`.
+    public var record: ClipRecord?
+
+    public init(rev: Int, at: Date, libraryId: String, clipId: String, what: String, record: ClipRecord? = nil) {
+        self.rev = rev; self.at = at; self.libraryId = libraryId; self.clipId = clipId; self.what = what; self.record = record
+    }
 }
 
 public struct VaultChanges: Codable, Equatable, Sendable {
     public var since: Int
-    /// The newest revision: ask with `since` this next time.
+    /// Ask with `since` this next time (and `after`, when there's more).
     public var rev: Int
     public var changes: [VaultChange]
-    /// More waiting past `rev` of the last change here.
+    /// More waiting: ask again with `since` = `rev` and `after`.
     public var more: Bool
+    /// With `more`: where this answer stopped within revision `rev` (`<libraryId>/<clipId>`).
+    public var after: String?
+
+    public init(since: Int, rev: Int, changes: [VaultChange], more: Bool, after: String? = nil) {
+        self.since = since; self.rev = rev; self.changes = changes; self.more = more; self.after = after
+    }
 }
 
 /// Where found footage came from, sent with an intake.
@@ -319,61 +333,33 @@ public struct VaultPairResult: Codable, Equatable, Sendable {
 
 // MARK: - Handlers other parts provide
 
-/// `POST /v1/uploads`: one file of a trip on its way to the base (`TransferJob` on the sending side).
-public struct VaultUploadStart: Codable, Equatable, Sendable {
-    public var batchId: String
-    public var bundleId: String
-    public var libraryId: String
-    /// Where it goes under the master root.
-    public var destinationPath: String
-    /// As sent (the trip SSD's relative path).
-    public var sentPath: String?
-    public var bytes: Int64
-    public var sha256: String?
-    public var chunkSize: Int
-    public var fromDevice: String?
-    public init(batchId: String, bundleId: String, libraryId: String, destinationPath: String, sentPath: String? = nil, bytes: Int64,
-                sha256: String? = nil, chunkSize: Int = 64 << 20, fromDevice: String? = nil) {
-        self.batchId = batchId; self.bundleId = bundleId; self.libraryId = libraryId; self.destinationPath = destinationPath; self.sentPath = sentPath
-        self.bytes = bytes; self.sha256 = sha256; self.chunkSize = chunkSize; self.fromDevice = fromDevice
-    }
-}
-
-public struct VaultUploadStatus: Codable, Equatable, Sendable {
-    public var id: String
-    public var state: TransferJob.State
-    public var bytes: Int64
-    public var chunkSize: Int
-    public var chunksDone: [Int]
-    public var problem: String?
-    /// Once the batch is filed and checked.
-    public var receipt: ArrivalReceipt?
-    public init(id: String, state: TransferJob.State, bytes: Int64, chunkSize: Int, chunksDone: [Int] = [], problem: String? = nil, receipt: ArrivalReceipt? = nil) {
-        self.id = id; self.state = state; self.bytes = bytes; self.chunkSize = chunkSize; self.chunksDone = chunksDone; self.problem = problem; self.receipt = receipt
-    }
-}
-
-/// Takes trip uploads (the ingest part implements it). A chunk arrives as a file whose SHA-256 the server has already
-/// checked against `X-Chunk-SHA256`.
+/// Takes trip uploads (the ingest part's `IngestReceiver` implements it), in the ingest wire shapes
+/// (`UploadCreateRequest`, `UploadFinishRequest`, `UploadStatus`, Vault/Ingest/UploadEndpoint.swift). A chunk arrives as
+/// a file whose SHA-256 the server has already checked against `X-Chunk-SHA256`; the server deletes that file once it
+/// has answered, so a receiver copies the bytes before it returns.
 public protocol UploadReceiving: Sendable {
-    func start(_ request: VaultUploadStart, from token: VaultTokens.Token) async throws -> VaultUploadStatus
-    func receiveChunk(upload: String, index: Int, file: URL, sha256: String) async throws -> VaultUploadStatus
-    func finish(upload: String) async throws -> VaultUploadStatus
-    func status(upload: String) async throws -> VaultUploadStatus
+    func start(_ request: UploadCreateRequest, from token: VaultTokens.Token) async throws -> UploadStatus
+    func receiveChunk(upload: String, index: Int, file: URL, sha256: String) async throws -> UploadStatus
+    func finish(upload: String, _ request: UploadFinishRequest) async throws -> UploadStatus
+    func status(upload: String) async throws -> UploadStatus
 }
 
 public extension UploadReceiving {
-    func start(_ request: VaultUploadStart, from token: VaultTokens.Token) async throws -> VaultUploadStatus { throw VaultError.notYet() }
-    func receiveChunk(upload: String, index: Int, file: URL, sha256: String) async throws -> VaultUploadStatus { throw VaultError.notYet() }
-    func finish(upload: String) async throws -> VaultUploadStatus { throw VaultError.notYet() }
-    func status(upload: String) async throws -> VaultUploadStatus { throw VaultError.notYet() }
+    func start(_ request: UploadCreateRequest, from token: VaultTokens.Token) async throws -> UploadStatus { throw VaultError.notYet() }
+    func receiveChunk(upload: String, index: Int, file: URL, sha256: String) async throws -> UploadStatus { throw VaultError.notYet() }
+    func finish(upload: String, _ request: UploadFinishRequest) async throws -> UploadStatus { throw VaultError.notYet() }
+    func status(upload: String) async throws -> UploadStatus { throw VaultError.notYet() }
 }
 
 /// `POST /v1/journal`.
 public struct VaultJournalBatch: Codable, Equatable, Sendable {
     public var deviceId: String
     public var entries: [JournalEntry]
-    public init(deviceId: String, entries: [JournalEntry]) { self.deviceId = deviceId; self.entries = entries }
+    /// The mirror's own location (`VaultLocation.id`), so a rename on it changes only its path.
+    public var locationId: String?
+    public init(deviceId: String, entries: [JournalEntry], locationId: String? = nil) {
+        self.deviceId = deviceId; self.entries = entries; self.locationId = locationId
+    }
 }
 
 public struct VaultJournalResult: Codable, Equatable, Sendable {
@@ -381,9 +367,15 @@ public struct VaultJournalResult: Codable, Equatable, Sendable {
     public var appliedThrough: Int
     /// Entries set aside for Simon (`Needs a look`), by `seq`.
     public var needsALook: [Int]
-    /// The base's revision after applying them.
+    /// The base's revision after applying them (the newest of the libraries the entries were for).
     public var rev: Int
-    public init(appliedThrough: Int, needsALook: [Int] = [], rev: Int) { self.appliedThrough = appliedThrough; self.needsALook = needsALook; self.rev = rev }
+    /// Entries newly applied, by `seq`.
+    public var applied: [Int]?
+    /// Entries refused, with why (an eviction of the only copy, a clip the base doesn't have).
+    public var refused: [RefusedEntry]?
+    public init(appliedThrough: Int, needsALook: [Int] = [], rev: Int, applied: [Int]? = nil, refused: [RefusedEntry]? = nil) {
+        self.appliedThrough = appliedThrough; self.needsALook = needsALook; self.rev = rev; self.applied = applied; self.refused = refused
+    }
 }
 
 /// Applies a mirror's journal (the mirror part implements it).

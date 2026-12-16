@@ -148,18 +148,23 @@ public final class VaultClient: VaultCalls, @unchecked Sendable {
         try await send("POST", "/v1/clips/\(Self.segment(id))/suggest", json: suggestion, as: VaultSuggestResult.self)
     }
 
-    public func changes(since: Int, limit: Int? = nil) async throws -> VaultChanges {
+    /// The change feed (see `VaultService.changes`): `library` to follow one library, `after` to go on from a long
+    /// answer, `detail` for whole records.
+    public func changes(since: Int, limit: Int? = nil, library: String? = nil, after: String? = nil, detail: Bool = false) async throws -> VaultChanges {
         var query = ["since": String(since)]
         if let limit { query["limit"] = String(limit) }
+        if let library { query["library"] = library }
+        if let after { query["after"] = after }
+        if detail { query["detail"] = "1" }
         return try await send(request("GET", "/v1/changes", query: query), as: VaultChanges.self)
     }
 
-    public func startUpload(_ start: VaultUploadStart) async throws -> VaultUploadStatus {
-        try await send("POST", "/v1/uploads", json: start, as: VaultUploadStatus.self)
+    public func startUpload(_ start: UploadCreateRequest) async throws -> UploadStatus {
+        try await send("POST", "/v1/uploads", json: start, as: UploadStatus.self)
     }
 
     /// Sends one chunk (a file on disk, or a stretch of one) with its SHA-256; the base refuses a chunk that arrives damaged.
-    public func sendChunk(upload: String, index: Int, file: URL, range: Range<Int64>? = nil) async throws -> VaultUploadStatus {
+    public func sendChunk(upload: String, index: Int, file: URL, range: Range<Int64>? = nil) async throws -> UploadStatus {
         var request = request("PUT", "/v1/uploads/\(Self.segment(upload))/chunks/\(index)")
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         var source = file
@@ -174,15 +179,15 @@ public final class VaultClient: VaultCalls, @unchecked Sendable {
         request.setValue(try VaultHash.file(source).hex, forHTTPHeaderField: "X-Chunk-SHA256")
         let (data, response) = try await uploadFile(request, file: source)
         guard (200..<300).contains(response.statusCode) else { throw Self.error(data, status: response.statusCode) }
-        return try VaultJSON.decoder.decode(VaultUploadStatus.self, from: data)
+        return try VaultJSON.decoder.decode(UploadStatus.self, from: data)
     }
 
-    public func finishUpload(_ id: String) async throws -> VaultUploadStatus {
-        try await send(request("POST", "/v1/uploads/\(Self.segment(id))/finish"), as: VaultUploadStatus.self)
+    public func finishUpload(_ id: String, _ finish: UploadFinishRequest) async throws -> UploadStatus {
+        try await send("POST", "/v1/uploads/\(Self.segment(id))/finish", json: finish, as: UploadStatus.self)
     }
 
-    public func uploadStatus(_ id: String) async throws -> VaultUploadStatus {
-        try await send(request("GET", "/v1/uploads/\(Self.segment(id))"), as: VaultUploadStatus.self)
+    public func uploadStatus(_ id: String) async throws -> UploadStatus {
+        try await send(request("GET", "/v1/uploads/\(Self.segment(id))"), as: UploadStatus.self)
     }
 
     public func sendJournal(_ batch: VaultJournalBatch) async throws -> VaultJournalResult {

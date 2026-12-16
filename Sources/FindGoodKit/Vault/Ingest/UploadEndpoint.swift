@@ -197,8 +197,10 @@ public struct HTTPUploadEndpoint: UploadEndpoint {
             do { return try IngestWire.decoder.decode(UploadStatus.self, from: data) }
             catch { throw UploadError.transient("The home base sent an answer FindGood couldn't read.") }
         }
-        struct Problem: Decodable { let error: String }
-        let why = (try? JSONDecoder().decode(Problem.self, from: data))?.error ?? "The home base said \(code)."
+        // The base answers `{"error": "<code>", "message": "<plain words>"}`; an older one sent the words as `error`.
+        struct Problem: Decodable { let error: String; let message: String? }
+        let problem = try? JSONDecoder().decode(Problem.self, from: data)
+        let why = problem?.message ?? problem?.error ?? "The home base said \(code)."
         switch code {
         case 400, 403, 409, 413: throw UploadError.refused(why)
         case 401: throw UploadError.refused("The home base didn't accept this Mac's pass. Pair it again in Settings › Home base.")

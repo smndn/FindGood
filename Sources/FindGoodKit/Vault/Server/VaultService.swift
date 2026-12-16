@@ -21,8 +21,10 @@ public protocol VaultCalls: Sendable {
 }
 
 /// The base's work, apart from HTTP: reads the libraries through FindGoodKit (`Library`, `SearchCatalog`), writes only
-/// what the API allows (a use, an intake, a suggestion line), and keeps its own state (jobs, the change feed, known
-/// hashes) in its state folder.
+/// what the API allows (a use, an intake, a suggestion line), and keeps its own state (jobs) in its state folder.
+///
+/// Identity is core's: a library is its `LibraryInfo.id` (with its org and former names), its places are its
+/// `locations.json`, and a clip's revision, hash and copies are the record's own `rev`, `sha256` and `locations`.
 public final class VaultService: VaultCalls, @unchecked Sendable {
     /// One library this base serves.
     struct Entry {
@@ -31,11 +33,11 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
         var info: LibraryInfo?
         var kind: LibraryInfo.Kind { info?.kind ?? .broll }
         var name: String { info?.name ?? library.root.lastPathComponent }
+        /// `.findgood/locations.json`; empty before the library is in the vault.
+        var registry: LocationRegistry { (try? library.locations()) ?? LocationRegistry() }
     }
 
     public let configuration: VaultServer.Configuration
-    let adapter: VaultIdentityAdapter
-    let changes: VaultChangeLog
     let jobs: VaultJobs
     /// The name suggestions and uses are made under when no token is behind them (in-process MCP).
     var actor = "FindGood"
@@ -48,13 +50,36 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
     public init(configuration: VaultServer.Configuration) {
         self.configuration = configuration
         try? FileManager.default.createDirectory(at: configuration.stateFolder, withIntermediateDirectories: true)
-        adapter = VaultIdentityAdapter(stateFolder: configuration.stateFolder)
-        changes = VaultChangeLog(stateFolder: configuration.stateFolder)
         jobs = VaultJobs(folder: configuration.stateFolder.appendingPathComponent("jobs", isDirectory: true))
     }
 
     var entries: [Entry] {
-        configuration.libraries.map { Entry(id: adapter.libraryId($0), library: $0, info: $0.info()) }
+        configuration.libraries.map { library in
+            let info = library.info()
+            return Entry(id: info?.id ?? Self.standInId(library), library: library, info: info)
+        }
+    }
+
+    /// A library from before the vault has no id until FindGood next writes `library.json` (the base gives it one when
+    /// it starts). Read-only callers (`findgood mcp --library`) never write it, so they name it by its folder meanwhile.
+    static func standInId(_ library: Library) -> String {
+        "lib_" + VaultID.base32(Array(ContentHash.sha256(Data(("library:" + library.root.standardizedFileURL.path).utf8)).utf8.prefix(16)).map { $0 })
+    }
+
+    /// The location the library's own folder is: the registry's, else a stand-in for a library not in the vault yet.
+    static func hereLocation(_ entry: Entry, registry: LocationRegistry) -> VaultLocation {
+        registry.location(of: entry.library)
+            ?? VaultLocation(id: "loc_" + String(entry.id.dropFirst(4)), name: entry.name, kind: .volume, role: .mirror, root: entry.library.root.path)
+    }
+
+    /// Gives each library its permanent id and makes this base the one that counts revisions in it, carrying on above
+    /// `floor` (the change feed's revision from before the vault's own counter). The home base does this when it starts.
+    func claim(floor: Int = 0) throws {
+        for library in configuration.libraries where FileManager.default.fileExists(atPath: library.root.path) {
+            guard library.info() != nil else { continue }
+            try library.ensureIdentity()
+            try library.claimRevisions(floor: floor)
+        }
     }
 
     // MARK: Health and libraries
@@ -64,7 +89,14 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
         guard let scopes, !scopes.isEmpty else { return health }
         health.scopes = scopes
         health.libraries = (try? await libraries()) ?? []
-        health.locationsOnline = entries.filter { FileManager.default.fileExists(atPath: $0.library.root.path) }.map { adapter.hereLocation($0.library).id }
+        var online: [String] = []
+        for entry in entries where FileManager.default.fileExists(atPath: entry.library.root.path) {
+            let registry = entry.registry
+            for id in [Self.hereLocation(entry, registry: registry).id] + registry.attached(volumes: configuration.volumes).map(\.location.id) where !online.contains(id) {
+                online.append(id)
+            }
+        }
+        health.locationsOnline = online
         var queues = ["jobs": jobs.waiting]
         if let backup = configuration.backup, let statuses = try? await backup.backupStatus() {
             queues["backupFilesWaiting"] = statuses.reduce(0) { $0 + max(0, $1.filesTotal - $1.filesBackedUp) }
@@ -87,9 +119,10 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
         entries.map { entry in
             let online = FileManager.default.fileExists(atPath: entry.library.root.path)
             let onDrive = online ? onDriveRecords(entry) : []
-            return VaultLibrarySummary(id: entry.id, kind: entry.kind.rawValue, name: entry.name, org: adapter.org(entry.library),
+            let registry = entry.registry
+            return VaultLibrarySummary(id: entry.id, kind: entry.kind.rawValue, name: entry.name, org: entry.info?.org,
                                        clips: onDrive.count, bytes: onDrive.reduce(0) { $0 + $1.source.byteSize }, online: online,
-                                       locations: adapter.locations(entry.library), formerNames: adapter.formerNames(entry.library))
+                                       locations: registry.locations.isEmpty ? nil : registry.locations, formerNames: entry.info?.formerNames)
         }
     }
 
@@ -100,7 +133,7 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
         if let found = all.first(where: { $0.id == key }) ?? all.first(where: { $0.name.lowercased() == lower })
             ?? all.first(where: { "\($0.kind.rawValue):\($0.name)".lowercased() == lower })
             ?? all.first(where: { $0.kind.rawValue == lower })
-            ?? all.first(where: { (adapter.formerNames($0.library) ?? []).contains { $0.lowercased() == lower || lower.hasSuffix(":" + $0.lowercased()) } }) {
+            ?? all.first(where: { ($0.info?.formerNames ?? []).contains { $0.lowercased() == lower || lower.hasSuffix(":" + $0.lowercased()) } }) {
             return found
         }
         throw VaultError.notFound("This base has no library “\(key)”.")
@@ -247,23 +280,48 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
     public func clip(_ id: String, detail: Bool) async throws -> VaultClip {
         let (entry, record) = try find(id)
         let file = try? originalFile(record, entry: entry)
-        let here = adapter.hereLocation(entry.library)
-        let hash = try? adapter.sha256(clipId: id, file: file, compute: false)
-        var location = ClipLocation(at: here.id, path: record.library?.relativePath, role: .original, sha256: hash, bytes: record.source.byteSize)
-        if record.library == nil { location.path = record.source.relativePath }
+        let wheres = whereabouts(record, entry: entry, file: file)
         let shots = ClipSearch.shots(record, root: entry.library.root).enumerated().map { index, span in
             VaultClip.Shot(id: Self.shotId(span, in: record, root: entry.library.root) ?? "c\(index + 1)", startSec: span.start, endSec: span.end,
                            description: span.description, size: span.size.isEmpty ? nil : span.size, quality: span.quality)
         }
         let c = record.classification
-        return VaultClip(id: id, libraryId: entry.id, rev: changes.rev(of: id), sha256: hash, path: record.library?.relativePath ?? record.source.relativePath,
+        return VaultClip(id: id, libraryId: entry.id, rev: record.rev, sha256: record.sha256, path: record.library?.relativePath ?? record.source.relativePath,
                          bytes: record.source.byteSize, durationSec: record.media?.durationSeconds, width: record.media?.width, height: record.media?.height,
                          fps: record.media?.fps, codec: record.media?.codec, recorded: record.media?.recorded,
                          description: c?.description ?? record.origin?.title, tags: c?.tags, tier: c?.tier.rawValue, review: record.review?.decision.rawValue,
                          rating: record.rating, camera: record.facts?.camera, places: record.places.map { [$0.airport, $0.city, $0.countryName].compactMap { $0 }.joined(separator: ", ") },
                          origin: record.origin, usage: record.usage, shots: shots, sheetPages: record.sheet?.pages ?? (FileManager.default.fileExists(atPath: entry.library.sheetURL(id).path) ? 1 : 0),
-                         hasTranscript: record.hasTranscript, locations: [VaultClip.Where(location: location, name: here.name, online: file != nil)],
+                         hasTranscript: record.hasTranscript, locations: wheres,
                          record: detail ? record : nil)
+    }
+
+    /// Where the clip's bytes are, from the record's `locations` and the library's registry, each with whether this
+    /// base can reach it now. A record from before the vault lists only the file here.
+    func whereabouts(_ record: ClipRecord, entry: Entry, file: URL?) -> [VaultClip.Where] {
+        let registry = entry.registry
+        let attached = Dictionary(registry.attached(volumes: configuration.volumes).map { ($0.location.id, $0.root) }, uniquingKeysWith: { a, _ in a })
+        var out: [VaultClip.Where] = (record.locations ?? []).map { copy in
+            let location = registry.location(copy.at)
+            var online = false
+            switch location?.kind {
+            case .volume?:
+                if let location, let root = attached[location.id], let url = try? location.url(for: record, root: root) {
+                    online = FileManager.default.fileExists(atPath: url.path)
+                }
+            case .googleDrive?: online = configuration.backup != nil
+            case .base?: online = true
+            case .remote?, nil: online = false
+            }
+            return VaultClip.Where(location: copy, name: location?.name, online: online)
+        }
+        if out.isEmpty {
+            let here = Self.hereLocation(entry, registry: registry)
+            out.append(VaultClip.Where(location: ClipLocation(at: here.id, path: record.library?.relativePath ?? record.source.relativePath, role: .original,
+                                                              sha256: record.sha256, bytes: record.source.byteSize),
+                                       name: here.name, online: file != nil))
+        }
+        return out
     }
 
     /// The contact sheet page's file: in `.findgood/sheets`, else beside the library copy.
@@ -352,39 +410,94 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
 
     public func resolve(_ request: VaultResolveRequest) async throws -> RouteChoice { try await resolve(request, baseAddress: nil) }
 
-    /// Every way to the clip's bytes this base knows: the file on this Mac, and the base itself when it's asked over
-    /// HTTP (`baseAddress`). With `sha256`, the bytes here must be those bytes, or it's refused.
-    /// INTEGRATION: core's `RoutePlanner` adds the other locations (mirror, Drive) and measured speeds.
+    /// Every way to the clip's bytes this base knows (`RoutePlanner`, ordered by the speeds measured on this Mac,
+    /// `RouteSpeeds`): its copies on drives attached here, the base itself when asked over HTTP (`baseAddress`), and the
+    /// Google Drive mirror when the base backs up to it. With `sha256`, the bytes must be those bytes, or it's refused
+    /// (409) and nothing is offered.
     func resolve(_ request: VaultResolveRequest, baseAddress: String?) async throws -> RouteChoice {
-        let (entry, record) = try find(request.clipId)
+        let (entry, found) = try find(request.clipId)
+        var record = found
         let file = try? originalFile(record, entry: entry)
         if let wanted = request.sha256?.lowercased() {
             guard VaultHash.isHex(wanted) else { throw VaultError.badRequest("sha256 must be 64 hex characters.") }
-            guard let have = try adapter.sha256(clipId: record.id, file: file, compute: true) else {
+            let have = try record.sha256 ?? hashHere(&record, entry: entry, file: file)
+            guard let have else {
                 throw VaultError.unavailable("\(record.source.filename) isn't attached, so its bytes can't be checked against that sha256.")
             }
             guard have == wanted else {
                 throw VaultError.conflict("Clip \(record.id) is here, but its bytes aren't the ones asked for (its sha256 is \(have.prefix(12))…, not \(wanted.prefix(12))…). It's a different file: nothing was sent.")
             }
         }
-        let size = record.source.byteSize
-        let duration = record.media?.durationSeconds ?? 0
-        var sectionBytes = size
-        if let start = request.startSec, let end = request.endSec, duration > 0, end > start {
-            sectionBytes = Int64(Double(size) * min(1, (end - start) / duration))
-        }
         let rendition = request.rendition ?? .original
-        let here = adapter.hereLocation(entry.library)
-        var routes: [VaultRoute] = []
-        if let file, rendition == .original {
-            routes.append(VaultRoute(kind: .local, locationId: here.id, address: file.path, canSendSection: false, bytes: size))
+        var registry = entry.registry
+        let here = Self.hereLocation(entry, registry: registry)
+        if registry.location(here.id) == nil { registry.upsert(here) }
+        // A record from before the vault lists no copies: the file here stands for its copy.
+        if record.location(at: here.id) == nil, let copy = record.library, file != nil {
+            record.setLocation(ClipLocation(at: here.id, path: copy.relativePath == record.source.relativePath ? nil : copy.relativePath, role: .original))
         }
-        if file != nil, let baseAddress {
-            let path = rendition == .original ? "original" : "preview"
-            routes.append(VaultRoute(kind: .base, locationId: "base", address: "\(baseAddress)/v1/clips/\(record.id)/\(path)", canSendSection: true, bytes: sectionBytes))
+        var locations = registry.locations
+        if let baseAddress {
+            var base = registry.base ?? VaultLocation(id: configuration.baseLocationId, name: configuration.name, kind: .base, role: .master)
+            base.addresses = [baseAddress] + (base.addresses ?? []).filter { $0 != baseAddress }
+            locations.removeAll { $0.kind == .base }
+            locations.append(base)
+        } else {
+            locations.removeAll { $0.kind == .base }
         }
-        return RouteChoice(clipId: record.id, routes: routes,
-                           unavailable: routes.isEmpty ? "\(record.source.filename) is on \(entry.name), which isn't attached to this base right now." : nil)
+        if rendition != .original {
+            // Only the base makes browse copies: no file route stands in for one.
+            locations.removeAll { $0.kind != .base }
+        }
+        let section: ClosedRange<Double>? = request.startSec.flatMap { start in request.endSec.flatMap { end in end > start ? start...end : nil } }
+        var choice = RoutePlanner.routes(for: record, section: section, locations: locations, attached: registry.attached(volumes: configuration.volumes),
+                                         baseReachable: baseAddress != nil, driveAvailable: configuration.backup != nil,
+                                         speeds: configuration.routeSpeeds.table, baseHasCopy: file != nil)
+        // The base's route is its API: the original (or browse copy) of this clip. A file's is its real path.
+        choice.routes = choice.routes.map { route in
+            var route = route
+            if route.kind == .local {
+                route.address = GoodJunkWorker.realPath(URL(fileURLWithPath: route.address)) ?? route.address
+            } else if route.kind == .base, let address = route.address.isEmpty ? baseAddress : route.address {
+                route.address = "\(address)/v1/clips/\(record.id)/\(rendition == .original ? "original" : "preview")"
+            }
+            return route
+        }
+        if choice.routes.isEmpty, choice.unavailable == nil {
+            choice.unavailable = "\(record.source.filename) is on \(entry.name), which isn't attached to this base right now."
+        }
+        return choice
+    }
+
+    /// The SHA-256 of the clip's bytes here, for a record that has none yet: read in full by `LocationVerifier` at the
+    /// drive location that holds it, and noted on the record (the base writes its catalogue). From the master's copy
+    /// that is the record's own hash; any other copy's is only noted. A library not in the vault yet is just read.
+    func hashHere(_ record: inout ClipRecord, entry: Entry, file: URL?) throws -> String? {
+        guard let file else { return nil }
+        let registry = entry.registry
+        for attached in registry.attached(volumes: configuration.volumes) {
+            guard let url = try? attached.location.url(for: record, root: attached.root),
+                  url.resolvingSymlinksInPath() == file.resolvingSymlinksInPath() else { continue }
+            let outcome = try LocationVerifier.verify(record, at: attached.location, root: attached.root)
+            guard outcome.result != .missing else { break }
+            if outcome.record != record { record = try entry.library.write(outcome.record, sidecar: outcome.result == .firstHash) }
+            return outcome.entry.sha256
+        }
+        // Not at a registered location. When the file is the clip's own source (the original it was found as), read in
+        // full with its fingerprint checked, its hash is the clip's.
+        let source = URL(fileURLWithPath: record.source.root, isDirectory: true)
+        if record.sha256 == nil, let original = try? VaultPath.file(record.source.relativePath, under: source),
+           original.resolvingSymlinksInPath() == file.resolvingSymlinksInPath() {
+            let origin = VaultLocation(id: "loc_source", name: entry.name, kind: .volume, role: .master, root: source.path)
+            let outcome = try LocationVerifier.verify(record, at: origin, root: source)
+            if outcome.result == .firstHash, let hash = outcome.record.sha256 {
+                record.sha256 = hash
+                record = try entry.library.write(record)
+                return hash
+            }
+            return outcome.entry.sha256
+        }
+        return try ContentHash.sha256(of: file)
     }
 
     // MARK: Exports
@@ -454,10 +567,8 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
         var record = found
         let usage = ClipRecord.Usage(project: project, at: use.at ?? Date(), videoId: use.videoId, segmentId: use.segmentId, segmentTitle: use.segmentTitle, how: use.how)
         record.usage = (record.usage ?? []) + [usage]
-        try entry.library.save(record)
-        let modified = try? entry.library.recordURL(id).resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
-        let rev = changes.append(libraryId: entry.id, clipId: id, what: "usage", modified: modified)
-        return VaultUsageResult(clipId: id, uses: record.usage?.count ?? 0, rev: rev)
+        let saved = try entry.library.write(record)
+        return VaultUsageResult(clipId: id, uses: saved.usage?.count ?? 0, rev: saved.rev)
     }
 
     public func suggest(_ id: String, _ suggestion: VaultSuggestion) async throws -> VaultSuggestResult { try suggest(id, suggestion, from: actor) }
@@ -486,9 +597,44 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
         return VaultSuggestResult(id: line.id, clipId: id, queued: true)
     }
 
-    public func changes(since: Int, limit: Int) -> VaultChanges {
-        changes.scan(entries.filter { FileManager.default.fileExists(atPath: $0.library.root.path) }.map { ($0.id, $0.library) })
-        return changes.changes(since: max(0, since), limit: min(max(limit, 1), 5000))
+    /// The change feed: records whose revision is after `since`, oldest first. Each library counts its own revisions
+    /// (`ClipRecord.rev`, given by the base as it saves), so a mirror follows one library (`library`); without it,
+    /// `since` is compared with each library's own revisions. A record from before the base counted has revision 0, so
+    /// `since` 0 lists every record. A long answer goes on from `after` (the last change's library and clip) at the
+    /// same `since`. `detail` puts each record in the answer, whole, so a mirror needs no second call.
+    public func changes(since: Int, limit: Int, library key: String? = nil, after: String? = nil, detail: Bool = false) throws -> VaultChanges {
+        let chosen = try key.map { [try entry($0)] } ?? entries
+        let limit = min(max(limit, 1), detail ? 500 : 5000)
+        let mark = after.flatMap { text -> (String, String)? in
+            let parts = text.split(separator: "/", maxSplits: 1).map(String.init)
+            return parts.count == 2 ? (parts[0], parts[1]) : nil
+        }
+        var all: [(rev: Int, record: ClipRecord, entry: Entry)] = []
+        var latest = 0
+        for entry in chosen where FileManager.default.fileExists(atPath: entry.library.root.path) {
+            latest = max(latest, entry.library.latestRevision())
+            for record in entry.library.loadRecords() {
+                let rev = record.rev ?? 0
+                let take = rev > since || (rev == since && (mark.map { (entry.id, record.id) > $0 } ?? (since <= 0)))
+                if take { all.append((rev, record, entry)) }
+            }
+        }
+        all.sort { ($0.rev, $0.entry.id, $0.record.id) < ($1.rev, $1.entry.id, $1.record.id) }
+        let page = all.prefix(limit).map { item in
+            var change = VaultChange(rev: item.rev, at: Self.saved(item.entry.library, item.record.id) ?? item.record.source.modified,
+                                     libraryId: item.entry.id, clipId: item.record.id, what: item.record.rev == nil ? "added" : "changed")
+            if detail { change.record = (try? item.entry.library.record(item.record.id)) ?? item.record }
+            return change
+        }
+        guard all.count > limit, let last = page.last else {
+            return VaultChanges(since: since, rev: max(latest, since), changes: page, more: false)
+        }
+        return VaultChanges(since: since, rev: last.rev, changes: page, more: true, after: "\(last.libraryId)/\(last.clipId)")
+    }
+
+    /// When the record's catalog entry was last written.
+    static func saved(_ library: Library, _ id: String) -> Date? {
+        try? library.recordURL(id).resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
     }
 
     // MARK: Intake
@@ -516,8 +662,9 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
         return try intakeLock.withLock {
             let id = try Fingerprint.id(of: file, byteSize: bytes)
             if let existing = try entry.library.record(id) {
+                var known = existing
                 let existingFile = try? originalFile(existing, entry: entry)
-                guard let theirs = try adapter.sha256(clipId: id, file: existingFile, compute: true) else {
+                guard let theirs = try existing.sha256 ?? hashHere(&known, entry: entry, file: existingFile) else {
                     throw VaultError.conflict("\(id) is in \(entry.name), but its file isn't there to compare with. Nothing was written.")
                 }
                 guard theirs == hash else {
@@ -554,11 +701,13 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
             origin.project = provenance.project
             origin.foundBy = "Sent to the base by \(from)"
             record.origin = origin
+            // Read back in full just now: the copy in the library is the original, and its hash is the clip's.
+            record.sha256 = hash
+            if let here = entry.registry.location(of: entry.library) {
+                record.setLocation(ClipLocation(at: here.id, role: .original, sha256: hash, bytes: bytes, verified: Date()))
+            }
             try entry.library.prepare()
-            try entry.library.save(record)
-            adapter.remember(clipId: id, sha256: hash, bytes: bytes, modified: modified)
-            let saved = try? entry.library.recordURL(id).resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
-            changes.append(libraryId: entry.id, clipId: id, what: "added", modified: saved)
+            try entry.library.write(record)
             return VaultIntakeResult(clipId: id, sha256: hash, bytes: bytes, libraryId: entry.id, path: relative, existed: false)
         }
     }

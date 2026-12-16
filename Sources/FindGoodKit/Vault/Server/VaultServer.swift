@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 
 /// The home base's service (docs/VAULT.md, docs/API.md): the vault's HTTP API and MCP on one port, run by
 /// `findgood serve` and by the app's home base mode. Listens only on this Mac unless told otherwise.
@@ -26,6 +25,12 @@ public final class VaultServer: @unchecked Sendable {
         public var journal: (any JournalApplying)?
         public var backup: (any BackupReporting)?
         public var previews: (any PreviewMaking)?
+        /// How fast each route has been on this Mac, for ordering routes (`resolve`).
+        public var routeSpeeds: RouteSpeeds = .shared
+        /// How drives are found (tests pass their own).
+        public var volumes: VolumeLookup = .system
+        /// The base's own location id, when a library's `locations.json` doesn't list the base yet.
+        public var baseLocationId = "loc_base"
         /// The biggest JSON body taken.
         public var jsonLimit: Int64 = 16 << 20
         /// The biggest upload chunk taken (chunks are 64 MB).
@@ -60,9 +65,12 @@ public final class VaultServer: @unchecked Sendable {
         service = VaultService(configuration: configuration)
     }
 
-    /// Starts listening. Returns the port (useful with port 0).
+    /// Starts listening. Returns the port (useful with port 0). First gives each library its permanent id and makes this
+    /// base the one that counts revisions in it (`Library.claimRevisions`), carrying on above the change feed of a base
+    /// from before the counter.
     @discardableResult
     public func start() async throws -> UInt16 {
+        try service.claim(floor: VaultStateMigration.run(stateFolder: configuration.stateFolder, libraries: configuration.libraries))
         let tokens = configuration.tokens
         let (host, accepts): (String?, @Sendable (String) -> Bool) = switch configuration.listen {
         case .local: ("127.0.0.1", { _ in true })
@@ -157,7 +165,8 @@ public final class VaultServer: @unchecked Sendable {
         }
         add("GET", "/v1/changes", .read) { request in
             let since = Int(request.query["since"] ?? "0") ?? 0
-            return .json(service.changes(since: since, limit: Int(request.query["limit"] ?? "") ?? 1000))
+            return .json(try service.changes(since: since, limit: Int(request.query["limit"] ?? "") ?? 1000, library: request.query["library"],
+                                             after: request.query["after"], detail: ["1", "true", "yes"].contains(request.query["detail"] ?? "")))
         }
         add("POST", "/v1/intake", .intake, limit: configuration.intakeLimit, streams: true) { request in
             try await Self.intake(request, service: service)
@@ -167,7 +176,7 @@ public final class VaultServer: @unchecked Sendable {
         add("POST", "/v1/uploads", .intake) { request in
             guard let uploads = configuration.uploads else { throw VaultError.notYet() }
             guard let token = request.token else { throw VaultError.unauthorized() }
-            return .json(try await uploads.start(try request.json(VaultUploadStart.self), from: token), status: 201)
+            return .json(try await uploads.start(try request.json(UploadCreateRequest.self), from: token), status: 201)
         }
         add("PUT", "/v1/uploads/{id}/chunks/{n}", .intake, limit: configuration.chunkLimit, streams: true) { request in
             guard let uploads = configuration.uploads else { throw VaultError.notYet() }
@@ -181,7 +190,7 @@ public final class VaultServer: @unchecked Sendable {
         }
         add("POST", "/v1/uploads/{id}/finish", .intake) { request in
             guard let uploads = configuration.uploads else { throw VaultError.notYet() }
-            return .json(try await uploads.finish(upload: request.params["id"] ?? ""))
+            return .json(try await uploads.finish(upload: request.params["id"] ?? "", try request.json(UploadFinishRequest.self)))
         }
         add("GET", "/v1/uploads/{id}", .intake) { request in
             guard let uploads = configuration.uploads else { throw VaultError.notYet() }
@@ -373,7 +382,7 @@ enum Multipart {
         defer { try? output.close() }
         try input.seek(toOffset: UInt64(part.offset))
         var left = part.length
-        var hasher = CryptoKitSHA()
+        var hasher = ContentHash.Running()
         while left > 0 {
             guard let chunk = try input.read(upToCount: Int(min(left, 4 << 20))), !chunk.isEmpty else { break }
             try output.write(contentsOf: chunk)
@@ -382,11 +391,4 @@ enum Multipart {
         }
         return hasher.hex
     }
-}
-
-/// SHA-256 as hex, one piece at a time.
-struct CryptoKitSHA {
-    private var hasher = SHA256()
-    mutating func update(_ data: Data) { hasher.update(data: data) }
-    var hex: String { HTTPConnection.hex(hasher.finalize()) }
 }

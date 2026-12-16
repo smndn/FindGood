@@ -161,17 +161,27 @@ public struct ApplyResult: Codable, Equatable, Sendable {
 }
 
 /// Base-side merge engine for mirror journal entries (docs/VAULT.md, "Mirror sync").
-/// Plain Swift so the home base HTTP service (`JournalApplying` / `POST /v1/journal`) and `DirectTransport`
-/// both call `apply(entries:from:) -> ApplyResult`.
+/// The home base's HTTP service (`JournalApplying`, `POST /v1/journal`) and `DirectTransport` both call
+/// `apply(entries:from:mirrorLocationId:) -> ApplyResult`. Every change it saves goes through the store's `commit`, so
+/// each changed record gets the library's next revision as it is written.
 public final class JournalApplier: @unchecked Sendable {
     public let store: MirrorRecordStore
     public let needsALookURL: URL
     public let pendingDeletesURL: URL
     public let stateURL: URL
-    /// Location IDs known to be master locations (never renamed or evicted by a mirror journal).
+    /// The library on the base, when the applier was made for one: its `locations.json` adds its master locations.
+    public let library: Library?
+    /// Location IDs given as master locations (never renamed or evicted by a mirror journal). The library's
+    /// `locations.json` adds its own (`effectiveMasterLocationIds`).
     public let masterLocationIds: Set<String>
     /// Optional mapping from device ID (`dev_…`) to that mirror's `VaultLocation.id` (`loc_…`).
     public let deviceLocations: [String: String]
+
+    /// The given master locations and the library's (`locations.json`, role `master`).
+    public var effectiveMasterLocationIds: Set<String> {
+        let registered = (try? library?.locations())?.locations.filter { $0.role == .master }.map(\.id) ?? []
+        return masterLocationIds.union(registered)
+    }
 
     private let lock = NSLock()
 
@@ -202,12 +212,14 @@ public final class JournalApplier: @unchecked Sendable {
         deviceLocations: [String: String] = [:]
     ) {
         self.store = store ?? FileMirrorRecordStore(library: library)
+        self.library = library
         self.needsALookURL = library.workspace.appendingPathComponent("needs-a-look.json")
         let mirrorDir = library.workspace.appendingPathComponent("mirror", isDirectory: true)
         self.pendingDeletesURL = mirrorDir.appendingPathComponent("pending-deletes.json")
         self.stateURL = mirrorDir.appendingPathComponent("applier-state.json")
         self.masterLocationIds = masterLocationIds
         self.deviceLocations = deviceLocations
+        self.store.noteMasterLocations(effectiveMasterLocationIds)
     }
 
     public init(
@@ -217,17 +229,23 @@ public final class JournalApplier: @unchecked Sendable {
         deviceLocations: [String: String] = [:]
     ) {
         self.store = store
+        self.library = nil
         self.needsALookURL = workspace.appendingPathComponent("needs-a-look.json")
         let mirrorDir = workspace.appendingPathComponent("mirror", isDirectory: true)
         self.pendingDeletesURL = mirrorDir.appendingPathComponent("pending-deletes.json")
         self.stateURL = mirrorDir.appendingPathComponent("applier-state.json")
         self.masterLocationIds = masterLocationIds
         self.deviceLocations = deviceLocations
+        self.store.noteMasterLocations(masterLocationIds)
     }
 
     /// Applies mirror journal entries in sequence order. Applying the same entries twice changes nothing.
-    public func apply(entries: [JournalEntry], from deviceId: String) throws -> ApplyResult {
-        try lock.withLock {
+    /// `mirrorLocationId` is the sending mirror's own location (a rename changes only its path there).
+    public func apply(entries: [JournalEntry], from deviceId: String, mirrorLocationId: String? = nil) throws -> ApplyResult {
+        let masters = effectiveMasterLocationIds
+        store.noteMasterLocations(masters)
+        let mirrorLocationId = mirrorLocationId.flatMap { masters.contains($0) ? nil : $0 }
+        return try lock.withLock {
             var state = try loadStateLocked()
             var needsALookList = try loadNeedsALookLocked()
             var pendingDeletesList = try loadPendingDeletesLocked()
@@ -274,9 +292,10 @@ public final class JournalApplier: @unchecked Sendable {
                         result: &result
                     )
                 case .renameLocal(let fromPath, let toPath):
-                    try applyRenameLocal(from: fromPath, to: toPath, entry: entry, deviceId: deviceId, result: &result)
+                    try applyRenameLocal(from: fromPath, to: toPath, entry: entry, deviceId: deviceId, mirrorLocationId: mirrorLocationId,
+                                         masters: masters, result: &result)
                 case .evictLocal(let locationId):
-                    try applyEvictLocal(locationId: locationId, entry: entry, result: &result)
+                    try applyEvictLocal(locationId: locationId, entry: entry, masters: masters, result: &result)
                 case .requestDelete(let reason):
                     let request = DeleteRequest(
                         libraryId: entry.libraryId,
@@ -313,8 +332,7 @@ public final class JournalApplier: @unchecked Sendable {
             }
 
             result.acknowledgedSeq = ackSeq
-            let allRecords = try store.all()
-            result.newRev = allRecords.map(\.rev).max() ?? result.newRev
+            result.newRev = try store.latestRev()
             return result
         }
     }
@@ -337,8 +355,7 @@ public final class JournalApplier: @unchecked Sendable {
             snapshotUnseenFields(from: clip, baseRev: nil, into: &meta)
             let stampDate = Date(timeIntervalSince1970: Double(stamp.ms) / 1000.0)
             clip.record.review = decision.map { ClipRecord.Review(decision: $0, at: stampDate) }
-            clip.rev = try store.nextRev()
-            try store.put(clip)
+            clip = try store.commit(clip)
             meta.reviewStamp = stamp
             meta.reviewChangedAtRev = clip.rev
             meta.hasSeenReview = true
@@ -367,8 +384,7 @@ public final class JournalApplier: @unchecked Sendable {
             var meta = state.clips[clipId] ?? ClipMergeMeta()
             snapshotUnseenFields(from: clip, baseRev: nil, into: &meta)
             clip.record.rating = rating
-            clip.rev = try store.nextRev()
-            try store.put(clip)
+            clip = try store.commit(clip)
             meta.ratingStamp = stamp
             meta.ratingChangedAtRev = clip.rev
             meta.hasSeenRating = true
@@ -408,18 +424,20 @@ public final class JournalApplier: @unchecked Sendable {
                 tags.removeAll { $0 == tag }
             }
             setTags(tags, on: &clip)
-            clip.rev = try store.nextRev()
-            try store.put(clip)
+            clip = try store.commit(clip)
             state.clips[clipId] = meta
             try saveStateLocked(state)
             return clip
         }
     }
 
-    /// Records an arrival receipt on the base: adds the verified master location and clears `onlyCopy`.
+    /// Records an arrival receipt on the base: adds the verified master location, which ends `onlyCopy`. With
+    /// `masterRoot` (where the master is on the base), a clip the base knew only from a mirror's `addClip` takes the
+    /// filed file as its source.
     @discardableResult
-    public func markArrived(clipId: String, masterLocation: ClipLocation) throws -> VaultClipRecord {
-        try lock.withLock {
+    public func markArrived(clipId: String, masterLocation: ClipLocation, masterRoot: URL? = nil) throws -> VaultClipRecord {
+        store.noteMasterLocations([masterLocation.at])
+        return try lock.withLock {
             guard var clip = try store.get(clipId: clipId) else {
                 throw FindGoodError.invalid("Clip \(clipId) was not found.")
             }
@@ -427,10 +445,15 @@ public final class JournalApplier: @unchecked Sendable {
             if clip.sha256 == nil { clip.sha256 = masterLocation.sha256 }
             if masterLocation.isVerifiedOriginal, let hash = masterLocation.sha256, clip.sha256 == nil || clip.sha256 == hash {
                 clip.onlyCopy = false
+                if let masterRoot, !clip.record.source.root.hasPrefix("/"), let path = masterLocation.path ?? Optional(clip.record.source.relativePath) {
+                    clip.record.source = ClipRecord.Source(root: masterRoot.standardizedFileURL.path, relativePath: path,
+                                                           byteSize: masterLocation.bytes ?? clip.record.source.byteSize, modified: clip.record.source.modified)
+                    if path == clip.record.source.relativePath, let at = clip.locations.firstIndex(where: { $0.at == masterLocation.at && $0.role == .original }) {
+                        clip.locations[at].path = nil
+                    }
+                }
             }
-            clip.rev = try store.nextRev()
-            try store.put(clip)
-            return clip
+            return try store.commit(clip)
         }
     }
 
@@ -458,8 +481,7 @@ public final class JournalApplier: @unchecked Sendable {
                     let decision = item.mirrorValue.flatMap(ClipRecord.Review.Decision.init(rawValue:))
                     let date = Date(timeIntervalSince1970: Double(stamp.ms) / 1000.0)
                     clip.record.review = decision.map { ClipRecord.Review(decision: $0, at: date) }
-                    clip.rev = try store.nextRev()
-                    try store.put(clip)
+                    clip = try store.commit(clip)
                     meta.reviewStamp = stamp
                     meta.reviewChangedAtRev = clip.rev
                     meta.hasSeenReview = true
@@ -467,8 +489,7 @@ public final class JournalApplier: @unchecked Sendable {
                 case .rating:
                     let rating = item.mirrorValue.flatMap(Int.init)
                     clip.record.rating = rating
-                    clip.rev = try store.nextRev()
-                    try store.put(clip)
+                    clip = try store.commit(clip)
                     meta.ratingStamp = stamp
                     meta.ratingChangedAtRev = clip.rev
                     meta.hasSeenRating = true
@@ -515,8 +536,7 @@ public final class JournalApplier: @unchecked Sendable {
         state.clips[entry.clipId] = meta
         if changed {
             setTags(tags, on: &clip)
-            clip.rev = try store.nextRev()
-            try store.put(clip)
+            clip = try store.commit(clip)
         }
         result.applied.append(entry.seq)
     }
@@ -554,8 +574,7 @@ public final class JournalApplier: @unchecked Sendable {
         state.clips[entry.clipId] = meta
         if changed {
             setTags(tags, on: &clip)
-            clip.rev = try store.nextRev()
-            try store.put(clip)
+            clip = try store.commit(clip)
         }
         result.applied.append(entry.seq)
     }
@@ -650,9 +669,8 @@ public final class JournalApplier: @unchecked Sendable {
         meta.lastReviewDecision = incoming
 
         if currentDecision != incoming {
-            clip.rev = try store.nextRev()
+            clip = try store.commit(clip)
             meta.reviewChangedAtRev = clip.rev
-            try store.put(clip)
         }
         state.clips[entry.clipId] = meta
         result.applied.append(entry.seq)
@@ -733,9 +751,8 @@ public final class JournalApplier: @unchecked Sendable {
         meta.lastRating = incoming
 
         if currentRating != incoming {
-            clip.rev = try store.nextRev()
+            clip = try store.commit(clip)
             meta.ratingChangedAtRev = clip.rev
-            try store.put(clip)
         }
         state.clips[entry.clipId] = meta
         result.applied.append(entry.seq)
@@ -746,6 +763,8 @@ public final class JournalApplier: @unchecked Sendable {
         to newPath: String,
         entry: JournalEntry,
         deviceId: String,
+        mirrorLocationId: String?,
+        masters: Set<String>,
         result: inout ApplyResult
     ) throws {
         guard var clip = try store.get(clipId: entry.clipId) else {
@@ -753,11 +772,15 @@ public final class JournalApplier: @unchecked Sendable {
             return
         }
 
-        let targetLocationId = deviceLocations[deviceId] ?? deviceId
+        guard VaultPath.isSafe(newPath) else {
+            result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "\(newPath) isn't a path inside the mirror's folder."))
+            return
+        }
+        let targetLocationId = deviceLocations[deviceId] ?? mirrorLocationId ?? deviceId
         let index: Int? = clip.locations.firstIndex(where: {
-            $0.at == targetLocationId && !masterLocationIds.contains($0.at)
+            $0.at == targetLocationId && !masters.contains($0.at)
         }) ?? clip.locations.firstIndex(where: {
-            !masterLocationIds.contains($0.at) && ($0.path ?? clip.record.source.relativePath) == oldPath
+            !masters.contains($0.at) && ($0.path ?? clip.record.source.relativePath) == oldPath
         })
 
         guard let idx = index else {
@@ -768,8 +791,7 @@ public final class JournalApplier: @unchecked Sendable {
         // Only the mirror location's path changes; master location and clip source path stay untouched.
         if clip.locations[idx].path != newPath {
             clip.locations[idx].path = newPath
-            clip.rev = try store.nextRev()
-            try store.put(clip)
+            clip = try store.commit(clip)
         }
         result.applied.append(entry.seq)
     }
@@ -777,13 +799,14 @@ public final class JournalApplier: @unchecked Sendable {
     private func applyEvictLocal(
         locationId: String,
         entry: JournalEntry,
+        masters: Set<String>,
         result: inout ApplyResult
     ) throws {
         guard var clip = try store.get(clipId: entry.clipId) else {
             result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "Clip \(entry.clipId) was not found in the catalogue."))
             return
         }
-        if masterLocationIds.contains(locationId) {
+        if masters.contains(locationId) {
             result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "Cannot evict from master location \(locationId)."))
             return
         }
@@ -806,8 +829,7 @@ public final class JournalApplier: @unchecked Sendable {
         clip.locations.removeAll { $0.at == locationId }
         clip.onlyCopy = false
         if clip.locations.count != before {
-            clip.rev = try store.nextRev()
-            try store.put(clip)
+            clip = try store.commit(clip)
         }
         result.applied.append(entry.seq)
     }
@@ -818,12 +840,15 @@ public final class JournalApplier: @unchecked Sendable {
         result: inout ApplyResult
     ) throws {
         let stampDate = Date(timeIntervalSince1970: Double(entry.stamp.ms) / 1000.0)
+        guard location.path.map(VaultPath.isSafe) ?? true else {
+            result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "\(location.path ?? "") isn't a path inside the mirror's folder."))
+            return
+        }
         if var existing = try store.get(clipId: entry.clipId) {
             upsertLocation(location, in: &existing.locations)
             if existing.sha256 == nil { existing.sha256 = location.sha256 }
             existing.onlyCopy = !existing.hasOtherVerifiedOriginal(excluding: location.at, matching: location.sha256)
-            existing.rev = try store.nextRev()
-            try store.put(existing)
+            try store.commit(existing)
         } else {
             let source = ClipRecord.Source(
                 root: location.at,
@@ -834,12 +859,11 @@ public final class JournalApplier: @unchecked Sendable {
             let record = ClipRecord(id: entry.clipId, source: source)
             let newClip = VaultClipRecord(
                 record: record,
-                rev: try store.nextRev(),
                 sha256: location.sha256,
                 locations: [location],
                 onlyCopy: true
             )
-            try store.put(newClip)
+            try store.commit(newClip)
         }
         result.applied.append(entry.seq)
     }
@@ -917,5 +941,48 @@ public final class JournalApplier: @unchecked Sendable {
     private func savePendingDeletesLocked(_ list: PendingDeleteList) throws {
         let data = try FileIO.encoder.encode(list)
         try FileIO.writeIfChanged(data, to: pendingDeletesURL)
+    }
+}
+
+// MARK: - The home base's `POST /v1/journal`
+
+extension JournalApplier: JournalApplying {
+    /// A mirror's batch, applied to this library. Answers what was taken (the mirror drops its lines up to
+    /// `appliedThrough`), what waits for Simon, and what was refused.
+    public func apply(_ batch: VaultJournalBatch, from token: VaultTokens.Token) async throws -> VaultJournalResult {
+        let result = try apply(entries: batch.entries, from: batch.deviceId, mirrorLocationId: batch.locationId)
+        return VaultJournalResult(appliedThrough: result.acknowledgedSeq, needsALook: result.needsALook.map(\.entrySeq), rev: result.newRev,
+                                  applied: result.applied, refused: result.refused)
+    }
+}
+
+/// The base's journal endpoint for every library it serves: a batch's entries go to the applier for their library
+/// (`JournalEntry.libraryId`). Entries for a library this base doesn't have are refused, never applied elsewhere.
+public final class VaultJournals: JournalApplying, @unchecked Sendable {
+    public let appliers: [String: JournalApplier]
+
+    /// One applier per library, by `LibraryInfo.id`.
+    public init(appliers: [String: JournalApplier]) { self.appliers = appliers }
+
+    public func apply(_ batch: VaultJournalBatch, from token: VaultTokens.Token) async throws -> VaultJournalResult {
+        guard batch.entries.allSatisfy({ IngestReceiver.isSafeId($0.libraryId) }), IngestReceiver.isSafeId(batch.deviceId) else {
+            throw VaultError.badRequest("A journal batch needs a device id and library ids (letters, digits, _ and -).")
+        }
+        var appliedThrough = 0, rev = 0
+        var needsALook: [Int] = [], applied: [Int] = [], refused: [RefusedEntry] = []
+        for (libraryId, entries) in Dictionary(grouping: batch.entries, by: \.libraryId).sorted(by: { $0.key < $1.key }) {
+            guard let applier = appliers[libraryId] else {
+                refused += entries.map { RefusedEntry(seq: $0.seq, clipId: $0.clipId, reason: "This base has no library \(libraryId).") }
+                appliedThrough = max(appliedThrough, entries.map(\.seq).max() ?? 0)
+                continue
+            }
+            let result = try applier.apply(entries: entries, from: batch.deviceId, mirrorLocationId: batch.locationId)
+            appliedThrough = max(appliedThrough, result.acknowledgedSeq)
+            rev = max(rev, result.newRev)
+            needsALook += result.needsALook.map(\.entrySeq)
+            applied += result.applied
+            refused += result.refused
+        }
+        return VaultJournalResult(appliedThrough: appliedThrough, needsALook: needsALook.sorted(), rev: rev, applied: applied.sorted(), refused: refused)
     }
 }

@@ -335,8 +335,10 @@ final class VaultServerTests: XCTestCase {
         let choice = try await client.resolve(VaultResolveRequest(clipId: clipId, sha256: right, startSec: 0, endSec: 1.5))
         XCTAssertEqual(choice.routes.map(\.kind), [.local, .base])
         XCTAssertEqual(choice.routes.first?.address, try XCTUnwrap(GoodJunkWorker.realPath(clipFile)))
-        XCTAssertTrue(choice.routes.last?.canSendSection ?? false)
-        XCTAssertLessThan(choice.routes.last?.bytes ?? .max, choice.routes.first?.bytes ?? 0)
+        // Both read just the section asked for (the file here, too).
+        XCTAssertTrue(choice.routes.allSatisfy(\.canSendSection))
+        let whole = try XCTUnwrap(try broll.record(clipId)).source.byteSize
+        XCTAssertTrue(choice.routes.allSatisfy { $0.bytes < whole })
         // The hash is now known: the clip says it.
         let clip = try await client.clip(clipId)
         XCTAssertEqual(clip.sha256, right)
@@ -421,8 +423,15 @@ final class VaultServerTests: XCTestCase {
         XCTAssertEqual(used.uses, 1)
         XCTAssertEqual(try broll.record(clipId)?.usage?.first?.project, "Qantas A380 farewell")
         let after = try await client.changes(since: start.rev)
-        XCTAssertEqual(after.changes.map(\.what), ["usage"])
+        XCTAssertEqual(after.changes.map(\.clipId), [clipId])
+        XCTAssertEqual(after.changes.map(\.what), ["changed"])
         XCTAssertEqual(after.changes.first?.rev, used.rev)
+        // The revision is the record's own, given by the base as it saved, and the library's counter has it.
+        XCTAssertEqual(try broll.record(clipId)?.rev, used.rev)
+        XCTAssertEqual(broll.revisionCounter()?.rev, used.rev)
+        // Following one library, with whole records.
+        let detailed = try await client.changes(since: start.rev, library: "broll", detail: true)
+        XCTAssertEqual(detailed.changes.first?.record?.usage?.count, 1)
         // Nothing new: nothing listed, even after a scan.
         let quiet = try await client.changes(since: after.rev)
         XCTAssertTrue(quiet.changes.isEmpty)
@@ -571,9 +580,9 @@ private final class FakeUploads: UploadReceiving, @unchecked Sendable {
     private let lock = NSLock()
     private var received: [Data] = []
     var chunks: [Data] { lock.withLock { received } }
-    func receiveChunk(upload: String, index: Int, file: URL, sha256: String) async throws -> VaultUploadStatus {
+    func receiveChunk(upload: String, index: Int, file: URL, sha256: String) async throws -> UploadStatus {
         let data = try Data(contentsOf: file)
         lock.withLock { received.append(data) }
-        return VaultUploadStatus(id: upload, state: .sending, bytes: Int64(data.count), chunkSize: data.count, chunksDone: [index])
+        return UploadStatus(uploadId: upload, batchId: "bat_1", state: .receiving, chunkCount: 2, chunksReceived: [index], missingChunks: [])
     }
 }

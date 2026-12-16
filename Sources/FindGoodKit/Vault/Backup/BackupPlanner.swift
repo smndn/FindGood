@@ -95,7 +95,8 @@ public struct BackupPlan: Codable, Equatable, Sendable {
 }
 
 /// Walks the chosen master folders, compares with the remote rclone listing, orders newest trips first
-/// (then the rest oldest-first), and persists the plan in `.findgood/backup/`.
+/// (then the rest oldest-first), and persists the plan in its `BackupLedgerStore` (the base's state folder, never the
+/// master).
 public struct BackupPlanner: Sendable {
     public struct LocalFile: Equatable, Sendable {
         public var url: URL
@@ -118,13 +119,14 @@ public struct BackupPlanner: Sendable {
         remote: String,
         folders: [String] = ["RawFootage"],
         runner: any RcloneRunning,
+        store: BackupLedgerStore,
         clock: @Sendable @escaping () -> Date = { Date() }
     ) {
         self.masterRoot = masterRoot.standardizedFileURL
         self.remote = remote
         self.folders = folders.isEmpty ? [""] : folders
         self.runner = runner
-        self.store = BackupLedgerStore(masterRoot: self.masterRoot)
+        self.store = store
         self.clock = clock
     }
 
@@ -145,13 +147,14 @@ public struct BackupPlanner: Sendable {
         }
 
         var ledger = store.loadLedger() ?? BackupLedger(
-            locationId: locationId ?? VaultID.make("loc"),
+            locationId: locationId ?? store.locationId ?? VaultID.make("loc"),
             remote: remote,
             folders: normalizedFolders(),
             updatedAt: now
         )
         if let locationId, !locationId.isEmpty { ledger.locationId = locationId }
         ledger.remote = remote
+        ledger.masterRoot = masterRoot.path
         ledger.folders = normalizedFolders()
 
         var totalBytes: Int64 = 0

@@ -4,10 +4,14 @@ import Foundation
 public struct ChangeFeed: Codable, Equatable, Sendable {
     public var changes: [VaultClipRecord]
     public var latestRev: Int
+    /// The library's places as the base has them (`locations.json`): the mirror keeps its copy current, so it knows the
+    /// master, the base's addresses and the Drive mirror.
+    public var locations: [VaultLocation]?
 
-    public init(changes: [VaultClipRecord], latestRev: Int) {
+    public init(changes: [VaultClipRecord], latestRev: Int, locations: [VaultLocation]? = nil) {
         self.changes = changes
         self.latestRev = latestRev
+        self.locations = locations
     }
 }
 
@@ -27,7 +31,15 @@ public struct JournalPostRequest: Codable, Equatable, Sendable {
 /// How a mirror exchanges journal entries and catalogue changes with its home base.
 public protocol MirrorTransport: Sendable {
     func sendJournal(_ entries: [JournalEntry], from deviceId: String) async throws -> ApplyResult
+    /// The same, saying which location the mirror is (so a rename there changes only its own path).
+    func sendJournal(_ entries: [JournalEntry], from deviceId: String, locationId: String?) async throws -> ApplyResult
     func fetchChanges(since rev: Int) async throws -> ChangeFeed
+}
+
+public extension MirrorTransport {
+    func sendJournal(_ entries: [JournalEntry], from deviceId: String, locationId: String?) async throws -> ApplyResult {
+        try await sendJournal(entries, from: deviceId)
+    }
 }
 
 /// Transport when both the master and mirror libraries are attached to this Mac:
@@ -59,16 +71,23 @@ public final class DirectTransport: MirrorTransport, @unchecked Sendable {
         try applier.apply(entries: entries, from: deviceId)
     }
 
+    public func sendJournal(_ entries: [JournalEntry], from deviceId: String, locationId: String?) async throws -> ApplyResult {
+        try applier.apply(entries: entries, from: deviceId, mirrorLocationId: locationId)
+    }
+
+    /// Records newer than `rev` (every record for `rev` 0, as the base's feed gives them), with the master's registry.
     public func fetchChanges(since rev: Int) async throws -> ChangeFeed {
         let all = try masterStore.all()
-        let latest = all.map(\.rev).max() ?? rev
-        let newer = all.filter { $0.rev > rev }.sorted { ($0.rev, $0.id) < ($1.rev, $1.id) }
-        return ChangeFeed(changes: newer, latestRev: max(rev, latest))
+        let latest = try masterStore.latestRev()
+        let newer = all.filter { rev <= 0 || $0.rev > rev }.sorted { ($0.rev, $0.id) < ($1.rev, $1.id) }
+        let registry = try? masterLibrary.locations()
+        return ChangeFeed(changes: newer, latestRev: max(rev, latest), locations: registry?.locations.isEmpty == false ? registry?.locations : nil)
     }
 }
 
-/// Stub transport for syncing with the home base over HTTP (`POST /v1/journal`, `GET /v1/changes`).
-/// The integrator wires the service agent's HTTP client into `postJournal` and `getChanges`.
+/// Syncing with the home base over HTTP: `POST /v1/journal` and `GET /v1/changes?library=…&detail=1` through
+/// `VaultClient` (the mirror's token needs `intake` and `read`). A mirror on the road uses this; `DirectTransport` when
+/// the master library is attached to the same Mac. Tests can pass their own closures instead of a client.
 public struct RemoteTransport: MirrorTransport, Sendable {
     public static let journalPath = "/v1/journal"
     public static let changesPath = "/v1/changes"
@@ -79,9 +98,24 @@ public struct RemoteTransport: MirrorTransport, Sendable {
     public var baseURL: URL
     public var libraryId: String
     public var bearerToken: String?
+    /// This mirror's location, sent with each journal batch.
+    public var locationId: String?
+    private let client: VaultClient?
     private let postJournal: JournalSender?
     private let getChanges: ChangesFetcher?
 
+    /// Over HTTP to the base `client` talks to.
+    public init(client: VaultClient, libraryId: String, locationId: String? = nil) {
+        self.baseURL = client.base
+        self.libraryId = libraryId
+        self.bearerToken = client.token
+        self.locationId = locationId
+        self.client = client
+        self.postJournal = nil
+        self.getChanges = nil
+    }
+
+    /// With closures standing in for the HTTP calls (nil: the call says it isn't wired).
     public init(
         baseURL: URL,
         libraryId: String,
@@ -92,11 +126,21 @@ public struct RemoteTransport: MirrorTransport, Sendable {
         self.baseURL = baseURL
         self.libraryId = libraryId
         self.bearerToken = bearerToken
+        self.locationId = nil
+        self.client = nil
         self.postJournal = postJournal
         self.getChanges = getChanges
     }
 
     public func sendJournal(_ entries: [JournalEntry], from deviceId: String) async throws -> ApplyResult {
+        try await sendJournal(entries, from: deviceId, locationId: locationId)
+    }
+
+    public func sendJournal(_ entries: [JournalEntry], from deviceId: String, locationId: String?) async throws -> ApplyResult {
+        if let client {
+            let answer = try await client.sendJournal(VaultJournalBatch(deviceId: deviceId, entries: entries, locationId: locationId ?? self.locationId))
+            return ApplyResult(acknowledgedSeq: answer.appliedThrough, applied: answer.applied ?? [], refused: answer.refused ?? [], newRev: answer.rev)
+        }
         guard let postJournal else {
             throw FindGoodError.invalid(
                 "RemoteTransport is not wired to an HTTP client yet (expected POST \(Self.journalPath) at \(baseURL.absoluteString))."
@@ -106,7 +150,27 @@ public struct RemoteTransport: MirrorTransport, Sendable {
         return try await postJournal(baseURL, bearerToken, body)
     }
 
+    /// Every change after `rev`, a page at a time, with whole records, and the library's registry as the base has it.
     public func fetchChanges(since rev: Int) async throws -> ChangeFeed {
+        if let client {
+            var records: [VaultClipRecord] = []
+            var since = rev, after: String?
+            var latest = rev
+            while true {
+                let page = try await client.changes(since: since, limit: 200, library: libraryId, after: after, detail: true)
+                for change in page.changes {
+                    guard change.libraryId == libraryId, var record = change.record else { continue }
+                    if record.rev == nil, change.rev > 0 { record.rev = change.rev }
+                    records.append(VaultClipRecord(record: record))
+                }
+                latest = max(latest, page.rev)
+                guard page.more, let next = page.after else { break }
+                since = page.rev
+                after = next
+            }
+            let locations = try? await client.libraries().first { $0.id == libraryId }?.locations
+            return ChangeFeed(changes: records, latestRev: latest, locations: locations ?? nil)
+        }
         guard let getChanges else {
             throw FindGoodError.invalid(
                 "RemoteTransport is not wired to an HTTP client yet (expected GET \(Self.changesPath)?since=\(rev) at \(baseURL.absoluteString))."
@@ -116,26 +180,13 @@ public struct RemoteTransport: MirrorTransport, Sendable {
     }
 }
 
-/// Encodes a `.findgood.json` sidecar beside a media file: the `ClipRecord` plus optional `sha256`,
+/// Encodes a `.findgood.json` sidecar beside a media file as `Library.save` does: the `ClipRecord` with its `sha256`,
 /// leaving out `locations` and `rev` so verification passes never rewrite files CutGood watches.
 enum MirrorSidecar {
-    private struct Envelope: Encodable {
-        let record: ClipRecord
-        let sha256: String?
-
-        private enum ExtraKeys: String, CodingKey { case sha256 }
-
-        func encode(to encoder: Encoder) throws {
-            try record.encode(to: encoder)
-            if let sha256, !sha256.isEmpty {
-                var extra = encoder.container(keyedBy: ExtraKeys.self)
-                try extra.encode(sha256, forKey: .sha256)
-            }
-        }
-    }
-
     static func encode(record: ClipRecord, sha256: String?) throws -> Data {
-        try FileIO.encoder.encode(Envelope(record: record, sha256: sha256))
+        var record = record
+        if let sha256, !sha256.isEmpty { record.sha256 = sha256 }
+        return try FileIO.sidecarEncoder.encode(record)
     }
 
     /// Writes `<media>.findgood.json` only if its bytes actually changed. Returns true if written.
@@ -223,7 +274,7 @@ public final class MirrorSync: @unchecked Sendable {
         let pending = try journal.unacknowledged()
         var applyResult: ApplyResult?
         if !pending.entries.isEmpty {
-            let applied = try await transport.sendJournal(pending.entries, from: journal.deviceId)
+            let applied = try await transport.sendJournal(pending.entries, from: journal.deviceId, locationId: locationId)
             if applied.acknowledgedSeq > 0 {
                 try journal.acknowledge(seq: applied.acknowledgedSeq)
             }
@@ -238,6 +289,7 @@ public final class MirrorSync: @unchecked Sendable {
         )
         let feed = try await transport.fetchChanges(since: state.lastBaseRev)
         let pull = try applyBaseChanges(feed.changes, latestRev: feed.latestRev)
+        if let locations = feed.locations { try takeLocations(locations) }
 
         return SyncReport(
             pushedCount: pending.entries.count,
@@ -256,8 +308,9 @@ public final class MirrorSync: @unchecked Sendable {
             defaultDeviceId: journal.deviceId
         )
         let previousRev = state.lastBaseRev
+        // From revision 0 every record counts: one from before the base counted has no revision.
         let newer = changes
-            .filter { $0.rev > previousRev }
+            .filter { previousRev <= 0 || $0.rev > previousRev }
             .sorted { ($0.rev, $0.id) < ($1.rev, $1.id) }
 
         var catalogUpdated = 0
@@ -316,6 +369,14 @@ public final class MirrorSync: @unchecked Sendable {
             previousBaseRev: previousRev,
             newBaseRev: maxRev
         )
+    }
+
+    /// Keeps the mirror's `locations.json` as the base has it: the base's places are taken (the master, the base, the
+    /// Drive mirror), and any the base doesn't list are kept (this mirror's own, when the base hasn't heard of it).
+    public func takeLocations(_ locations: [VaultLocation]) throws {
+        var registry = (try? mirrorLibrary.locations()) ?? LocationRegistry()
+        for location in locations { registry.upsert(location) }
+        try mirrorLibrary.saveLocations(registry)
     }
 
     /// Resolves the relative path of a held clip on this mirror, or nil if this mirror doesn't hold it.

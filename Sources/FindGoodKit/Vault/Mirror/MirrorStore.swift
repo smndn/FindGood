@@ -1,67 +1,68 @@
 import Foundation
-import CryptoKit
 
-/// Computes a full-file lowercase hex SHA-256 hash. Plug core's `ContentHash` in here when integrated.
+/// Computes a full-file lowercase hex SHA-256 hash (`ContentHash` unless a test passes its own).
 public typealias FileHasher = @Sendable (URL) throws -> String
 
-/// Default streaming full-file SHA-256 helper used until core's `ContentHash` is wired in.
+/// The mirror's full-file SHA-256: the vault's one hash, `ContentHash`.
 public enum MirrorHash {
-    /// Streams a file in 1 MB chunks and returns its lowercase 64-character hex SHA-256 digest.
+    /// The file's lowercase 64-character hex SHA-256, read in full.
     public static func sha256(of url: URL) throws -> String {
-        let handle: FileHandle
-        do {
-            handle = try FileHandle(forReadingFrom: url)
-        } catch {
-            throw FindGoodError.unreadable(url.path)
-        }
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        let chunkSize = 1 << 20
-        while true {
-            let chunk = try handle.read(upToCount: chunkSize) ?? Data()
-            if chunk.isEmpty { break }
-            hasher.update(data: chunk)
-        }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        try ContentHash.sha256(of: url)
     }
 }
 
-/// A `ClipRecord` paired with the vault fields (`rev`, `sha256`, `locations`) while core's additions live on another
-/// branch. Once `ClipRecord` carries these fields directly, the integrator can map straight between them.
+/// A clip record as the mirror and the base's merge see it: core's `ClipRecord`, whose `rev`, `sha256` and `locations`
+/// are the vault's fields, plus two things the record doesn't hold. `onlyCopy` is worked out by the store (no copy that
+/// counts yet: a clip that arrived on a mirror first stays so until an arrival receipt). `extraTags` are tags a mirror
+/// gave a clip that isn't classified yet (they join its tags once it is).
 public struct VaultClipRecord: Codable, Equatable, Sendable {
     public var record: ClipRecord
-    /// Base's monotonic revision counter for this record.
-    public var rev: Int
-    /// Full-file SHA-256, lowercase hex.
-    public var sha256: String?
-    /// Every known location holding bytes for this clip.
-    public var locations: [ClipLocation]
-    /// True when the clip arrived on a mirror first and has no arrival receipt on the master yet.
+    /// True when the clip arrived on a mirror first and has no verified copy on the master (or Drive) yet.
     public var onlyCopy: Bool
-    /// Tags added before the clip has a `classification` block; synced into `record.classification.tags` when present.
+    /// Tags given before the clip has a `classification` block; merged into `record.classification.tags` once it does.
     public var extraTags: [String]
 
     public var id: String { record.id }
 
+    /// The base's revision of this record (`ClipRecord.rev`; 0 for one from before the base counted).
+    public var rev: Int {
+        get { record.rev ?? 0 }
+        set { record.rev = newValue }
+    }
+
+    /// Full-file SHA-256, lowercase hex (`ClipRecord.sha256`).
+    public var sha256: String? {
+        get { record.sha256 }
+        set { record.sha256 = newValue }
+    }
+
+    /// Every known location holding bytes for this clip (`ClipRecord.locations`).
+    public var locations: [ClipLocation] {
+        get { record.locations ?? [] }
+        set { record.locations = newValue.isEmpty ? nil : newValue }
+    }
+
+    /// `rev`, `sha256` and `locations` replace the record's own when given.
     public init(
         record: ClipRecord,
-        rev: Int = 0,
+        rev: Int? = nil,
         sha256: String? = nil,
-        locations: [ClipLocation] = [],
+        locations: [ClipLocation]? = nil,
         onlyCopy: Bool = false,
         extraTags: [String] = []
     ) {
         self.record = record
-        self.rev = rev
-        self.sha256 = sha256
-        self.locations = locations
         self.onlyCopy = onlyCopy
         self.extraTags = extraTags
+        if let rev { self.record.rev = rev }
+        if let sha256 { self.record.sha256 = sha256 }
+        if let locations { self.record.locations = locations.isEmpty ? nil : locations }
     }
 
-    /// The clip's current tags (from `classification` when present, otherwise `extraTags`).
+    /// The clip's current tags: its classification's, with any given before it was classified.
     public var effectiveTags: [String] {
-        record.classification?.tags ?? extraTags
+        guard let tags = record.classification?.tags else { return extraTags }
+        return tags + extraTags.filter { !tags.contains($0) }
     }
 
     /// Whether another location (not `locationId`) holds a verified original with the matching SHA-256.
@@ -88,129 +89,179 @@ public struct VaultClipRecord: Codable, Equatable, Sendable {
         }
         return record.source.byteSize
     }
+
+    /// Only copy, worked out from the record: no verified original (matching its hash) at a location that counts, the
+    /// master or a backup (`counts`).
+    static func isOnlyCopy(_ record: ClipRecord, counts: (String) -> Bool) -> Bool {
+        let copies = (record.locations ?? []).filter { $0.isVerifiedOriginal && (record.sha256 == nil || $0.sha256 == record.sha256) }
+        return !copies.contains { counts($0.at) }
+    }
 }
 
-/// Where vault clip records live (catalogue + `rev`, `sha256`, `locations`).
-/// The integrator plugs core's `Library` + `ClipRecord` store in here.
+/// Where vault clip records live: core's catalogue, with `rev`, `sha256` and `locations` on each record.
 public protocol MirrorRecordStore: Sendable {
     func get(clipId: String) throws -> VaultClipRecord?
+    /// Writes the record as it is, its `rev` included: a mirror taking the base's records. Never gives a revision.
     func put(_ record: VaultClipRecord) throws
+    /// The base's write: the record gets the library's next revision when it changed. Returns it as saved.
+    @discardableResult
+    func commit(_ record: VaultClipRecord) throws -> VaultClipRecord
     func all() throws -> [VaultClipRecord]
     func changes(since rev: Int) throws -> [VaultClipRecord]
+    /// Takes the next revision (`commit` gives one as it saves, which is better: nothing sits between the two).
     func nextRev() throws -> Int
+    /// The newest revision.
+    func latestRev() throws -> Int
+    /// Locations whose verified copies count (the master), on top of those the library's `locations.json` lists as
+    /// master or backup, for working out `onlyCopy`.
+    func noteMasterLocations(_ ids: Set<String>)
 }
 
-/// File-backed `MirrorRecordStore` rooted at a `Library`.
-/// Writes `ClipRecord` JSON to `.findgood/catalog/<id>.json` (catalogue only — never sidecars) and stores
-/// the vault metadata (`rev`, `sha256`, `locations`, `onlyCopy`) under `.findgood/mirror/records-meta.json`.
+public extension MirrorRecordStore {
+    func latestRev() throws -> Int { try all().map(\.rev).max() ?? 0 }
+    func noteMasterLocations(_ ids: Set<String>) {}
+}
+
+/// The `MirrorRecordStore` on a library's catalogue (`.findgood/catalog/<id>.json`, through `Library`): `rev`,
+/// `sha256` and `locations` are the record's own fields, written only to the catalogue (never a sidecar beside media
+/// for `put`). `commit` is the base's save, which gives the record the library's next revision
+/// (`Library.claimRevisions`). Tags waiting for a classification live in `.findgood/mirror/tags-waiting.json`.
+///
+/// A library with the older side store (`.findgood/mirror/records-meta.json`) has it moved into its records the first
+/// time it is opened; the old file is renamed `records-meta.json.old`.
 public final class FileMirrorRecordStore: MirrorRecordStore, @unchecked Sendable {
     public let library: Library
     private let lock = NSLock()
+    private var masters: Set<String> = []
+    private var migrated = false
 
     public var mirrorDir: URL { library.workspace.appendingPathComponent("mirror", isDirectory: true) }
+    /// The side store from before the vault's core fields; read once to move it into the records.
     public var metaURL: URL { mirrorDir.appendingPathComponent("records-meta.json") }
+    var waitingTagsURL: URL { mirrorDir.appendingPathComponent("tags-waiting.json") }
 
-    private struct RecordMeta: Codable, Equatable {
-        var rev: Int
-        var sha256: String?
-        var locations: [ClipLocation]
-        var onlyCopy: Bool
-        var extraTags: [String]
-    }
-
-    private struct MetaFile: Codable, Equatable {
-        var schema = "findgood.mirror-meta.v1"
-        var lastRev: Int = 0
-        var records: [String: RecordMeta] = [:]
+    private struct WaitingTags: Codable, Equatable {
+        var schema = "findgood.tags-waiting.v1"
+        var tags: [String: [String]] = [:]
     }
 
     public init(library: Library) {
         self.library = library
     }
 
+    public func noteMasterLocations(_ ids: Set<String>) {
+        lock.withLock { masters.formUnion(ids) }
+    }
+
     public func get(clipId: String) throws -> VaultClipRecord? {
         try lock.withLock {
-            let meta = try loadMetaLocked()
-            let url = library.recordURL(clipId)
-            guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-            let data = try Data(contentsOf: url)
+            try migrateLocked()
+            guard FileManager.default.fileExists(atPath: library.recordURL(clipId).path) else { return nil }
+            let data = try Data(contentsOf: library.recordURL(clipId))
             let record = try FileIO.decoder.decode(ClipRecord.self, from: data)
-            let m = meta.records[clipId]
-            return VaultClipRecord(
-                record: record,
-                rev: m?.rev ?? 0,
-                sha256: m?.sha256,
-                locations: m?.locations ?? [],
-                onlyCopy: m?.onlyCopy ?? false,
-                extraTags: m?.extraTags ?? []
-            )
+            return wrap(record, counts: countsLocked(), waiting: loadWaitingLocked())
         }
     }
 
     public func put(_ record: VaultClipRecord) throws {
         try lock.withLock {
-            try FileManager.default.createDirectory(at: library.catalog, withIntermediateDirectories: true)
-            let data = try FileIO.encoder.encode(record.record)
-            if try FileIO.writeIfChanged(data, to: library.recordURL(record.id)) {
-                LibraryStore.shared.saved(record.record, data: data, in: library)
-            }
-            var meta = try loadMetaLocked()
-            meta.lastRev = max(meta.lastRev, record.rev)
-            meta.records[record.id] = RecordMeta(
-                rev: record.rev,
-                sha256: record.sha256,
-                locations: record.locations,
-                onlyCopy: record.onlyCopy,
-                extraTags: record.extraTags
-            )
-            try saveMetaLocked(meta)
+            try migrateLocked()
+            try saveLocked(record, revision: .keep)
+        }
+    }
+
+    @discardableResult
+    public func commit(_ record: VaultClipRecord) throws -> VaultClipRecord {
+        try lock.withLock {
+            try migrateLocked()
+            if library.revisionCounter() == nil { try library.claimRevisions() }
+            return try saveLocked(record, revision: .next)
         }
     }
 
     public func all() throws -> [VaultClipRecord] {
         try lock.withLock {
-            let meta = try loadMetaLocked()
-            let files = (try? FileManager.default.contentsOfDirectory(at: library.catalog, includingPropertiesForKeys: nil)) ?? []
-            var out: [VaultClipRecord] = []
-            for url in files where url.pathExtension == "json" {
-                guard let data = try? Data(contentsOf: url),
-                      let record = try? FileIO.decoder.decode(ClipRecord.self, from: data) else { continue }
-                let m = meta.records[record.id]
-                out.append(VaultClipRecord(
-                    record: record,
-                    rev: m?.rev ?? 0,
-                    sha256: m?.sha256,
-                    locations: m?.locations ?? [],
-                    onlyCopy: m?.onlyCopy ?? false,
-                    extraTags: m?.extraTags ?? []
-                ))
-            }
-            return out.sorted { ($0.rev, $0.id) < ($1.rev, $1.id) }
+            try migrateLocked()
+            let counts = countsLocked(), waiting = loadWaitingLocked()
+            return VaultInit.catalogRecords(library).compactMap { $0.0 }.map { wrap($0, counts: counts, waiting: waiting) }
+                .sorted { ($0.rev, $0.id) < ($1.rev, $1.id) }
         }
     }
 
     public func changes(since rev: Int) throws -> [VaultClipRecord] {
-        try all().filter { $0.rev > rev }.sorted { ($0.rev, $0.id) < ($1.rev, $1.id) }
+        try all().filter { $0.rev > rev }
     }
 
     public func nextRev() throws -> Int {
         try lock.withLock {
-            var meta = try loadMetaLocked()
-            meta.lastRev += 1
-            try saveMetaLocked(meta)
-            return meta.lastRev
+            try migrateLocked()
+            return try library.takeRevision()
         }
     }
 
-    private func loadMetaLocked() throws -> MetaFile {
-        guard FileManager.default.fileExists(atPath: metaURL.path) else { return MetaFile() }
-        let data = try Data(contentsOf: metaURL)
-        return try FileIO.decoder.decode(MetaFile.self, from: data)
+    public func latestRev() throws -> Int {
+        try lock.withLock {
+            try migrateLocked()
+            return library.latestRevision()
+        }
     }
 
-    private func saveMetaLocked(_ meta: MetaFile) throws {
-        let data = try FileIO.encoder.encode(meta)
-        try FileIO.writeIfChanged(data, to: metaURL)
+    @discardableResult
+    private func saveLocked(_ clip: VaultClipRecord, revision: Library.RevisionRule) throws -> VaultClipRecord {
+        try library.prepare()
+        var record = clip.record
+        var extra = clip.extraTags
+        // Tags given before the clip was classified join its tags once it is.
+        if record.classification != nil, !extra.isEmpty {
+            let tags = record.classification?.tags ?? []
+            record.classification?.tags = tags + extra.filter { !tags.contains($0) }
+            extra = []
+        }
+        let saved = try library.write(record, sidecar: revision == .next, revision: revision)
+        var waiting = loadWaitingLocked()
+        if waiting.tags[clip.id] != (extra.isEmpty ? nil : extra) {
+            waiting.tags[clip.id] = extra.isEmpty ? nil : extra
+            try FileIO.writeIfChanged(try FileIO.encoder.encode(waiting), to: waitingTagsURL)
+        }
+        return wrap(saved, counts: countsLocked(), waiting: waiting)
+    }
+
+    private func wrap(_ record: ClipRecord, counts: (String) -> Bool, waiting: WaitingTags) -> VaultClipRecord {
+        VaultClipRecord(record: record, onlyCopy: VaultClipRecord.isOnlyCopy(record, counts: counts), extraTags: waiting.tags[record.id] ?? [])
+    }
+
+    /// Whether a location's verified copy counts: the master or a backup in `locations.json`, or a noted master.
+    private func countsLocked() -> (String) -> Bool {
+        let registry = (try? library.locations()) ?? LocationRegistry()
+        let ids = masters.union(registry.locations.filter { $0.role == .master || $0.role == .backup }.map(\.id))
+        return { ids.contains($0) }
+    }
+
+    private func loadWaitingLocked() -> WaitingTags {
+        (try? Data(contentsOf: waitingTagsURL)).flatMap { try? FileIO.decoder.decode(WaitingTags.self, from: $0) } ?? WaitingTags()
+    }
+
+    /// Moves the older side store into the records: its revision, hash and locations where a record has none, its
+    /// waiting tags, and its last revision under the counter. Then renames it `….old`.
+    private func migrateLocked() throws {
+        guard !migrated else { return }
+        migrated = true
+        guard let data = try? Data(contentsOf: metaURL) else { return }
+        struct OldMeta: Decodable { var rev: Int; var sha256: String?; var locations: [ClipLocation]; var onlyCopy: Bool; var extraTags: [String] }
+        struct OldFile: Decodable { var lastRev: Int; var records: [String: OldMeta] }
+        guard let old = try? FileIO.decoder.decode(OldFile.self, from: data) else { return }
+        var waiting = loadWaitingLocked()
+        for (id, meta) in old.records {
+            guard let found = try? library.record(id), var record = Optional(found) else { continue }
+            if record.rev == nil { record.rev = meta.rev }
+            if record.sha256 == nil { record.sha256 = meta.sha256 }
+            for entry in meta.locations where record.location(at: entry.at, role: entry.role) == nil { record.setLocation(entry) }
+            if !meta.extraTags.isEmpty, record.classification == nil { waiting.tags[id] = meta.extraTags }
+            try library.write(record, sidecar: false, revision: .keep)
+        }
+        try FileIO.writeIfChanged(try FileIO.encoder.encode(waiting), to: waitingTagsURL)
+        if library.revisionCounter() != nil { try library.claimRevisions(floor: old.lastRev) }
+        try? FileManager.default.moveItem(at: metaURL, to: metaURL.appendingPathExtension("old"))
     }
 }
 
@@ -238,6 +289,19 @@ public final class InMemoryMirrorRecordStore: MirrorRecordStore, @unchecked Send
         }
     }
 
+    @discardableResult
+    public func commit(_ record: VaultClipRecord) throws -> VaultClipRecord {
+        lock.withLock {
+            var record = record
+            if records[record.id] != record {
+                revCounter += 1
+                record.rev = revCounter
+            }
+            records[record.id] = record
+            return record
+        }
+    }
+
     public func all() throws -> [VaultClipRecord] {
         lock.withLock { Array(records.values).sorted { ($0.rev, $0.id) < ($1.rev, $1.id) } }
     }
@@ -252,6 +316,8 @@ public final class InMemoryMirrorRecordStore: MirrorRecordStore, @unchecked Send
             return revCounter
         }
     }
+
+    public func latestRev() throws -> Int { lock.withLock { revCounter } }
 }
 
 // MARK: - Mirror Local State

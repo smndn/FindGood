@@ -5,6 +5,8 @@ final class VaultBackupTests: XCTestCase {
     private var tempRoot: URL!
     private var masterRoot: URL!
     private var remoteRoot: URL!
+    /// The home base's state folder for these tests: the ledger lives here, never on the master.
+    private var stateFolder: URL!
 
     override func setUpWithError() throws {
         try super.setUpWithError()
@@ -12,6 +14,7 @@ final class VaultBackupTests: XCTestCase {
             .appendingPathComponent("findgood-vault-backup-tests-\(UUID().uuidString)", isDirectory: true)
         masterRoot = tempRoot.appendingPathComponent("master", isDirectory: true)
         remoteRoot = tempRoot.appendingPathComponent("remote", isDirectory: true)
+        stateFolder = tempRoot.appendingPathComponent("state", isDirectory: true)
         try FileManager.default.createDirectory(at: masterRoot, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: remoteRoot, withIntermediateDirectories: true)
     }
@@ -24,6 +27,11 @@ final class VaultBackupTests: XCTestCase {
     }
 
     // MARK: - Helpers
+
+    /// The store a backup of the test master to the test remote uses.
+    private var ledgerStore: BackupLedgerStore {
+        BackupLedgerStore.locate(masterRoot: masterRoot, remote: remoteRoot.path, locationId: nil, stateFolder: stateFolder).store
+    }
 
     @discardableResult
     private func writeFile(under root: URL, relativePath: String, content: String, modified: Date? = nil) throws -> URL {
@@ -85,7 +93,7 @@ final class VaultBackupTests: XCTestCase {
         try writeFile(under: remoteRoot, relativePath: "RawFootage/JAN-26/HND-SYD/corrupt.mov", content: "BBBB", modified: mar2026)
 
         let runner = FakeRcloneRunner(remoteRoot: remoteRoot)
-        let planner = BackupPlanner(masterRoot: masterRoot, remote: remoteRoot.path, folders: ["RawFootage"], runner: runner)
+        let planner = BackupPlanner(masterRoot: masterRoot, remote: remoteRoot.path, folders: ["RawFootage"], runner: runner, store: ledgerStore)
         let plan = try await planner.buildPlan(locationId: "loc_testdrive123456789012345")
 
         XCTAssertEqual(plan.totalFiles, 7)
@@ -110,8 +118,9 @@ final class VaultBackupTests: XCTestCase {
         XCTAssertEqual(corrupt.reason, .hashMismatch)
         XCTAssertTrue(corrupt.requiresOverwriteApproval)
 
-        // Plan persisted to .findgood/backup/plan.json
-        let loaded = BackupLedgerStore(masterRoot: masterRoot).loadPlan()
+        // Plan persisted in the base's state folder, and nothing written on the master.
+        let loaded = ledgerStore.loadPlan()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: masterRoot.appendingPathComponent(".findgood").path))
         XCTAssertEqual(loaded, plan)
         assertNoForbiddenVerbs(runner)
     }
@@ -131,7 +140,7 @@ final class VaultBackupTests: XCTestCase {
         try writeFile(under: masterRoot, relativePath: "UnselectedFolder/outside.mov", content: "ignored")
 
         let runner = FakeRcloneRunner(remoteRoot: remoteRoot)
-        let planner = BackupPlanner(masterRoot: masterRoot, remote: remoteRoot.path, folders: ["RawFootage"], runner: runner)
+        let planner = BackupPlanner(masterRoot: masterRoot, remote: remoteRoot.path, folders: ["RawFootage"], runner: runner, store: ledgerStore)
         let plan = try await planner.buildPlan()
 
         XCTAssertEqual(Set(plan.items.map(\.relativePath)), [
@@ -160,7 +169,7 @@ final class VaultBackupTests: XCTestCase {
             schedule: .anyTime,
             bandwidthLimit: "4M"
         )
-        let backup = DriveBackup(config: config, runner: runner)
+        let backup = DriveBackup(config: config, runner: runner, stateFolder: stateFolder)
         let result = try await backup.run()
         XCTAssertEqual(result.stopReason, .completed)
         assertNoForbiddenVerbs(runner)
@@ -198,7 +207,7 @@ final class VaultBackupTests: XCTestCase {
             schedule: .anyTime,
             batchSize: 10
         )
-        let backup = DriveBackup(config: config, runner: runner, calendar: utcCalendar, clock: { clock.now })
+        let backup = DriveBackup(config: config, runner: runner, stateFolder: stateFolder, calendar: utcCalendar, clock: { clock.now })
 
         // Window 1: sends clip1, stops on budget
         let run1 = try await backup.run()
@@ -249,7 +258,7 @@ final class VaultBackupTests: XCTestCase {
         let clock = MutableClock(makeDate(year: 2026, month: 6, day: 2, hour: 14, minute: 0))
         let runner = FakeRcloneRunner(remoteRoot: remoteRoot)
         let config = BackupConfig(masterRoot: masterRoot, remote: remoteRoot.path, folders: ["RawFootage"], schedule: .overnight)
-        let backup = DriveBackup(config: config, runner: runner, calendar: utcCalendar, clock: { clock.now })
+        let backup = DriveBackup(config: config, runner: runner, stateFolder: stateFolder, calendar: utcCalendar, clock: { clock.now })
 
         // Daytime -> blocked, zero copy commands
         let dayRun = try await backup.run()
@@ -295,7 +304,7 @@ final class VaultBackupTests: XCTestCase {
             locationId: locationId,
             schedule: .anyTime
         )
-        let backup = DriveBackup(config: config, runner: runner)
+        let backup = DriveBackup(config: config, runner: runner, stateFolder: stateFolder)
         let result = try await backup.run(clips: [clip])
 
         XCTAssertEqual(result.stopReason, .completedWithProblems)
@@ -318,7 +327,7 @@ final class VaultBackupTests: XCTestCase {
         XCTAssertEqual(verifiedClip.location.sha256, expectedHash)
 
         // Ledger has verified entry for the LRV sidecar, and failed (unverified) for NOHASH.MOV
-        let ledger = try XCTUnwrap(BackupLedgerStore(masterRoot: masterRoot).loadLedger())
+        let ledger = try XCTUnwrap(backup.store.loadLedger())
         XCTAssertEqual(ledger.entries["RawFootage/MAY-26/BOM-KUL/IMG_0001.LRV"]?.isVerified, true)
         XCTAssertEqual(ledger.entries["RawFootage/MAY-26/BOM-KUL/NOHASH.MOV"]?.isVerified, false)
         XCTAssertEqual(ledger.entries["RawFootage/MAY-26/BOM-KUL/NOHASH.MOV"]?.state, .failed)
@@ -340,7 +349,7 @@ final class VaultBackupTests: XCTestCase {
             schedule: .anyTime,
             allowOverwrite: false
         )
-        let backup = DriveBackup(config: safeConfig, runner: runner)
+        let backup = DriveBackup(config: safeConfig, runner: runner, stateFolder: stateFolder)
         let first = try await backup.run()
 
         XCTAssertEqual(first.stopReason, .completedWithProblems)
@@ -358,7 +367,7 @@ final class VaultBackupTests: XCTestCase {
         // Now user explicitly allows re-sending planner-flagged files
         var overwriteConfig = safeConfig
         overwriteConfig.allowOverwrite = true
-        let overwriteBackup = DriveBackup(config: overwriteConfig, runner: runner)
+        let overwriteBackup = DriveBackup(config: overwriteConfig, runner: runner, stateFolder: stateFolder)
         let second = try await overwriteBackup.run()
 
         XCTAssertEqual(second.stopReason, .completed)
@@ -377,7 +386,7 @@ final class VaultBackupTests: XCTestCase {
         runner.simulateUploadLimitOnNextCopy = true
 
         let config = BackupConfig(masterRoot: masterRoot, remote: remoteRoot.path, folders: ["RawFootage"], schedule: .anyTime)
-        let backup = DriveBackup(config: config, runner: runner, calendar: utcCalendar, clock: { clock.now })
+        let backup = DriveBackup(config: config, runner: runner, stateFolder: stateFolder, calendar: utcCalendar, clock: { clock.now })
 
         let hit = try await backup.run()
         XCTAssertEqual(hit.stopReason, .uploadLimitReached)
@@ -417,7 +426,7 @@ final class VaultBackupTests: XCTestCase {
             schedule: .anyTime,
             batchSize: 1
         )
-        let backup = DriveBackup(config: config, runner: runner, calendar: utcCalendar, clock: { clock.now })
+        let backup = DriveBackup(config: config, runner: runner, stateFolder: stateFolder, calendar: utcCalendar, clock: { clock.now })
 
         // Pause right after the first file verifies
         let firstRun = try await backup.run { event in
@@ -432,7 +441,7 @@ final class VaultBackupTests: XCTestCase {
         XCTAssertEqual(backup.status().filesTotal, 2)
 
         // Fresh DriveBackup instance reads persisted paused status, progress, speed, and ETA
-        let reloaded = DriveBackup(config: config, runner: runner, calendar: utcCalendar, clock: { clock.now })
+        let reloaded = DriveBackup(config: config, runner: runner, stateFolder: stateFolder, calendar: utcCalendar, clock: { clock.now })
         let persistedStatus = reloaded.status()
         XCTAssertTrue(persistedStatus.paused)
         XCTAssertEqual(persistedStatus.filesBackedUp, 1)
@@ -534,7 +543,7 @@ final class VaultBackupTests: XCTestCase {
         // Dry run plans without invoking copy
         let runner = FakeRcloneRunner(remoteRoot: remoteRoot)
         let config = BackupConfig(masterRoot: masterRoot, remote: remoteRoot.path, folders: ["RawFootage"], schedule: .anyTime)
-        let backup = DriveBackup(config: config, runner: runner)
+        let backup = DriveBackup(config: config, runner: runner, stateFolder: stateFolder)
         let dry = try await backup.run(dryRun: true)
         XCTAssertEqual(dry.stopReason, .dryRun)
         XCTAssertEqual(runner.recordedCalls.filter { $0.first == "copy" }.count, 0)

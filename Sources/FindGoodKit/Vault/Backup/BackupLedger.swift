@@ -37,7 +37,7 @@ public struct BackupLedgerEntry: Codable, Equatable, Sendable {
     public var state: State
     /// Set when this file matches a FindGood `ClipRecord`'s `source.relativePath`.
     public var clipId: String?
-    /// Verified `ClipLocation` ready for the integrator to save onto the `ClipRecord`.
+    /// Verified `ClipLocation` for the clip (`BackupCatalogue` saves it onto the `ClipRecord`).
     public var clipLocation: ClipLocation?
     /// Plain-English problem when `state` is `.hashMismatch` or `.failed`.
     public var problem: String?
@@ -95,6 +95,8 @@ public struct BackupLedger: Codable, Equatable, Sendable {
     public var schema: String
     public var locationId: String
     public var remote: String
+    /// The master folder backed up (so a ledger is found again for the same master and remote).
+    public var masterRoot: String?
     public var folders: [String]
     public var paused: Bool
     /// When Google's daily upload limit is hit, we pause automatically until this time.
@@ -196,17 +198,62 @@ public struct BackupLedger: Codable, Equatable, Sendable {
 }
 
 /// Atomic persistence for `.findgood/backup/` (ledger, plan, status).
+/// Where a Drive backup keeps its ledger, plan and status: the home base's own state folder,
+/// `Application Support/FindGood/HomeBase/backup/<location id>/`. Never on the master: the RAID is only ever added to.
 public struct BackupLedgerStore: Sendable {
-    public let masterRoot: URL
+    public let backupDirectory: URL
 
-    public init(masterRoot: URL) {
-        self.masterRoot = masterRoot.standardizedFileURL
+    public init(directory: URL) {
+        backupDirectory = directory.standardizedFileURL
     }
 
-    public var backupDirectory: URL {
-        masterRoot
-            .appendingPathComponent(".findgood", isDirectory: true)
-            .appendingPathComponent("backup", isDirectory: true)
+    /// The Drive location this store is for, when its folder is named by one (`backup/<location id>/`).
+    public var locationId: String? {
+        VaultID.isValid(backupDirectory.lastPathComponent, prefix: "loc") ? backupDirectory.lastPathComponent : nil
+    }
+
+    /// Where an older FindGood kept the ledger, on the master itself (`<master>/.findgood/backup/`). Only read, once,
+    /// to carry it over; FindGood never writes there.
+    public static func oldDirectory(masterRoot: URL) -> URL {
+        masterRoot.standardizedFileURL.appendingPathComponent(".findgood", isDirectory: true).appendingPathComponent("backup", isDirectory: true)
+    }
+
+    /// The store for backing `masterRoot` up to `remote`: the Drive location's folder (`locationId`), else the one
+    /// already kept for that master and remote, else a new location's. A ledger left on the master by an older FindGood
+    /// is copied over the first time (the master's copy is left as it is). Returns the store and the location's id.
+    public static func locate(masterRoot: URL, remote: String?, locationId: String?, stateFolder: URL) -> (store: BackupLedgerStore, locationId: String) {
+        let folder = stateFolder.appendingPathComponent("backup", isDirectory: true)
+        let master = masterRoot.standardizedFileURL.path
+        let old = BackupLedgerStore(directory: oldDirectory(masterRoot: masterRoot))
+        let oldLedger = old.loadLedger()
+        var id = locationId.flatMap { VaultID.isValid($0, prefix: "loc") ? $0 : nil }
+        if id == nil {
+            // One kept here already for this master (and remote, when given).
+            // The folder's name is the location's id.
+            id = ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [])
+                .filter { VaultID.isValid($0.lastPathComponent, prefix: "loc") }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+                .first { url in
+                    guard let ledger = BackupLedgerStore(directory: url).loadLedger() else { return false }
+                    return ledger.masterRoot == master && (remote == nil || remote == ledger.remote)
+                }?.lastPathComponent
+        }
+        if id == nil, let oldLedger, VaultID.isValid(oldLedger.locationId, prefix: "loc"), remote == nil || remote == oldLedger.remote {
+            id = oldLedger.locationId
+        }
+        let resolved = id ?? VaultID.make("loc")
+        let store = BackupLedgerStore(directory: folder.appendingPathComponent(resolved, isDirectory: true))
+        if store.loadLedger() == nil, var carried = oldLedger, remote == nil || remote == carried.remote {
+            carried.locationId = resolved
+            carried.masterRoot = master
+            try? store.saveLedger(carried)
+            if let plan = old.loadPlan() { try? store.savePlan(plan) }
+            if var status = old.loadStatus() {
+                status.locationId = resolved
+                try? store.saveStatus(status)
+            }
+        }
+        return (store, resolved)
     }
 
     public var ledgerURL: URL { backupDirectory.appendingPathComponent("ledger.json") }

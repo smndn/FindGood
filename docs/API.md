@@ -6,15 +6,22 @@ over HTTP and MCP. What it's for and how the parts fit: [VAULT.md](VAULT.md). Th
 
 ```
 findgood serve [--library <folder>]... [--port 7788] [--listen local|lan|all] [--name "Studio"] [--state <folder>]
+               [--master <RawFootage folder>] [--drive <remote:folder>] [--settings]
 ```
+
+`findgood serve` and the app's home base mode both run `HomeBase` (Vault/HomeBase/), which wires every part in:
+trip uploads into `--master`, mirrors' journals, the `--drive` backup. `--settings` takes Settings › Home base instead.
 
 - Without `--library`, it serves the B-roll and Overlay libraries chosen in FindGood.
 - `--listen local` (the default) answers only on 127.0.0.1. `lan` listens on every interface but lets in only this Mac,
   the local network (10/8, 172.16/12, 192.168/16, link-local) and Tailscale (100.64/10, `fd7a:…`). `all` lets anyone
   who can reach it try (every call still needs a token).
-- Its own state (jobs and their files, the change feed, known hashes, upload scratch) lives in
-  `~/Library/Application Support/FindGood/HomeBase/` (`--state` to move it). It never writes into a library except as
-  below: a use (`usage`), an intake (`Found/intake/` in the Overlay library), and suggestion lines.
+- Its own state (jobs and their files, upload scratch, the Drive backup's ledger in `backup/<location id>/`, the
+  to-index list of arrived videos, `identity.json` with the base's location id, `settings.json`) lives in
+  `~/Library/Application Support/FindGood/HomeBase/` (`--state` to move it). In a library it writes only what's below
+  (a use, an intake into `Found/intake/` of the Overlay library, suggestion lines, a mirror's applied journal, arrivals
+  and Drive copies onto records), its registry (`locations.json`: the master, the Drive mirror, the base's addresses),
+  its id once (`library.json`) and its revision counter (`revision.json`). On the master it only files trips.
 
 ## Tokens and scopes
 
@@ -103,7 +110,8 @@ curl -s "$B/v1/facets?library=broll" -H "Authorization: Bearer $T"
 
 The clip, light: `{id, libraryId, rev, sha256, path, bytes, durationSec, width, height, fps, codec, recorded,
 description, tags, tier, review, rating, camera, places, origin, usage, shots, sheetPages, hasTranscript, locations}`.
-`?detail=1` adds the whole record. `sha256` is there once the base has worked it out.
+`?detail=1` adds the whole record. `rev` and `sha256` are the record's own; `locations` are the record's copies, each
+with its location's name and whether the base can reach it now (a record from before the vault lists the file here).
 
 ```
 curl -s $B/v1/clips/fg1-0123456789abcdef01234567 -H "Authorization: Bearer $T"
@@ -131,9 +139,10 @@ curl -s $B/v1/clips/fg1-…/original -H "Authorization: Bearer $T" -H "Range: by
 ### `POST /v1/resolve` (`read`)
 
 `{clipId, sha256?, rendition: original|preview, startSec?, endSec?}` → a `RouteChoice`: `{clipId, routes: [{kind,
-locationId, address, canSendSection, bytes, estimatedSeconds}], unavailable}`, fastest first (the file on the base's own
-drive, then the base's API). With `sha256`, the base checks the bytes it has: when the id matches but the bytes don't,
-**409** and nothing is offered.
+locationId, address, canSendSection, bytes, estimatedSeconds}], unavailable}`, fastest first by the speeds the base has
+measured (`RoutePlanner` + `RouteSpeeds`): the copies on drives attached to the base (real paths), the base's API, and
+the Google Drive mirror when the base backs up to it. With `sha256`, the record's hash decides (a record without one has
+the copy here read in full first): when the id matches but the bytes don't, **409** and nothing is offered.
 
 ```
 curl -s $B/v1/resolve -H "Authorization: Bearer $T" -d '{"clipId":"fg1-…","sha256":"<64 hex>","startSec":10,"endSec":14}'
@@ -164,11 +173,14 @@ failed.
 library's `.findgood/suggestions.jsonl` (`findgood.suggestion.v1`, with the token's name) for FindGood's review list.
 **It never changes the clip's review, rating or tags.**
 
-### `GET /v1/changes?since=<rev>&limit=1000` (`read`)
+### `GET /v1/changes?since=<rev>&library=<id|name|kind>&detail=1&after=<…>&limit=1000` (`read`)
 
-`{since, rev, changes: [{rev, at, libraryId, clipId, what: added|changed|usage}], more}`. Ask again with `since` set to
-the answer's `rev`. Changes the base makes are logged as they happen; changes the rest of FindGood makes are found from
-the catalog's dates (at most every few seconds).
+`{since, rev, changes: [{rev, at, libraryId, clipId, what: added|changed, record?}], more, after?}`. A change is a
+record whose revision (`ClipRecord.rev`) is after `since`: the base gives a record the library's next revision whenever
+it saves a change to it, whoever made it (an API call, a mirror's journal, an arrival, a backup, the app). Each library
+counts its own revisions, so follow one with `library`. `since=0` lists every record (one from before the base counted
+has revision 0, `what: added`). `detail=1` puts each whole record in (`record`, catalogue fields too; at most 500 a
+page). Ask again with `since` set to the answer's `rev`; when `more`, add `after` from the answer as well.
 
 ### `POST /v1/intake` (`intake`)
 
@@ -191,20 +203,27 @@ written. Videos and pictures only. Two ways to send it:
 Provenance: `{fileName, url?, publisher?, channel?, title?, published?, credit?, notes?, project?, library?}` →
 `201 {clipId, sha256, bytes, libraryId, path, existed}`. Fetching an address for you isn't there yet (501).
 
-### Trip uploads (`intake`; the ingest part provides them)
+### Trip uploads (`intake`; `IngestReceiver` behind `HomeBase` with a master)
+
+The ingest part's shapes (Vault/Ingest/UploadEndpoint.swift; `HTTPUploadEndpoint` is the app's side):
 
 | Call | Body → answer |
 |---|---|
-| `POST /v1/uploads` | `VaultUploadStart {batchId, bundleId, libraryId, destinationPath, sentPath, bytes, sha256, chunkSize, fromDevice}` → `VaultUploadStatus` |
+| `POST /v1/uploads` | `UploadCreateRequest {uploadId, batchId, tripFolder, batchFiles, fromDevice, sentPath, destinationPath, bytes, chunkSize, sha256?, restart}` → `201 UploadStatus`; the same upload again answers where it got to |
 | `PUT /v1/uploads/{id}/chunks/{n}` | The chunk's bytes, with `X-Chunk-SHA256: <64 hex>`; a chunk whose bytes don't match is refused (422) before the receiver sees it |
-| `POST /v1/uploads/{id}/finish` | → `VaultUploadStatus` with the `ArrivalReceipt` once filed and checked |
-| `GET /v1/uploads/{id}` | → `VaultUploadStatus {id, state, bytes, chunkSize, chunksDone, problem, receipt}` |
+| `POST /v1/uploads/{id}/finish` | `UploadFinishRequest {sha256, batchFiles?}` → `UploadStatus` (filed, what's missing, or why not) with the `ArrivalReceipt` once the whole batch is filed and checked |
+| `GET /v1/uploads/{id}` | → `UploadStatus {uploadId, batchId, state: receiving\|checking\|filed\|mismatch, chunkCount, chunksReceived, missingChunks, filedPath, sha256, problem, receipt}` |
 
-### `POST /v1/journal` (`intake`; the mirror part provides it)
+Once a batch's receipt is written, clips the library already has get their verified master copy, and the other videos
+wait on the to-index list for `findgood vault-index-arrivals`.
 
-`{deviceId, entries: [JournalEntry]}` → `{appliedThrough, needsALook, rev}`.
+### `POST /v1/journal` (`intake`; a `JournalApplier` per library)
 
-### `GET /v1/backup` (`read`; the backup part provides it)
+`{deviceId, entries: [JournalEntry], locationId?}` → `{appliedThrough, needsALook, rev, applied, refused}`. Entries go to
+their library's applier (`libraryId`); one for a library the base doesn't have is refused. `locationId` is the mirror's
+own location (a rename changes only its path there). `rev` is the newest revision after applying them.
+
+### `GET /v1/backup` (`read`; `DriveBackup` behind `HomeBase` with a Drive remote)
 
 `[BackupStatus]`.
 

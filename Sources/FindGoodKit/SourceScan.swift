@@ -14,17 +14,31 @@ public enum SourceScan {
     /// Standalone videos, also used for Overlay imports. Only a source scan takes in raw 360 recordings.
     public static let videoExtensions: Set<String> = ["mov", "mp4", "m4v"]
 
-    public static func scan(root: URL) throws -> [SourceFile] {
+    /// `within`: only these folders under the root (relative paths), walked one by one; paths still start from the
+    /// root. Folders that would leave the root are skipped.
+    public static func scan(root: URL, within: [String]? = nil) throws -> [SourceFile] {
         let root = root.standardizedFileURL
         let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
-        guard let walker = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys,
-                                                          options: [.skipsHiddenFiles, .skipsPackageDescendants]) else {
-            throw FindGoodError.unreadable(root.path)
+        var starts = [root]
+        if let within {
+            starts = Set(within).sorted().compactMap { folder in
+                folder.isEmpty ? root : (try? VaultPath.file(folder, under: root)).flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
+            }
+            // A folder inside another is walked once, as part of the outer one.
+            starts = starts.filter { start in !starts.contains { $0 != start && start.path.hasPrefix($0.path.hasSuffix("/") ? $0.path : $0.path + "/") } }
+        }
+        var walkers: [FileManager.DirectoryEnumerator] = []
+        for start in starts {
+            guard let walker = FileManager.default.enumerator(at: start, includingPropertiesForKeys: keys,
+                                                              options: [.skipsHiddenFiles, .skipsPackageDescendants]) else {
+                throw FindGoodError.unreadable(start.path)
+            }
+            walkers.append(walker)
         }
         var files: [SourceFile] = []
         var cameraFiles: [CaptureBundle.Member] = []
         var modified: [String: Date] = [:]
-        for case let url as URL in walker {
+        for walker in walkers { for case let url as URL in walker {
             let ext = url.pathExtension.lowercased()
             guard videoExtensions.contains(ext) || ["insv", "lrv", "insp", "xml"].contains(ext), !url.lastPathComponent.hasPrefix("._"), !ShotCleaner.isCleanedCopy(url),
                   let values = try? url.resourceValues(forKeys: Set(keys)), values.isRegularFile == true else { continue }
@@ -36,7 +50,7 @@ public enum SourceScan {
             }
             files.append(SourceFile(url: url, source: .init(root: root.path, relativePath: relative, byteSize: Int64(values.fileSize ?? 0),
                                                               modified: values.contentModificationDate ?? .distantPast)))
-        }
+        } }
         for bundle in CaptureBundler.group(cameraFiles) {
             guard let primary = bundle.members.first, primary.role == .primary,
                   primary.relativePath.lowercased().hasSuffix(".insv") else { continue }
