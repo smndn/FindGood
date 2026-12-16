@@ -212,7 +212,10 @@ refused before anything is made; a move the base was cut off in the middle of co
 reads back with the checked SHA-256. **Safe to clear** (`ClearanceBook`) is asked per batch and dropped folder, and needs
 each trip file still at the size and date it had when it was hashed, and it keeps only receipts the base signed (HMAC-SHA256
 over the receipt's canonical JSON with the uploading token's key, `ArrivalReceipt.signed`; the base signs every receipt
-it sends, a `LocalUploadEndpoint` with a key of its own).
+it sends, a `LocalUploadEndpoint` with a key of its own). What it keeps on disk it seals with its own key (the app's is in
+the Keychain, `VaultLink.clearanceBook`), and at launch it reads back only receipts whose seal checks: a receipt file put
+in `Application Support/FindGood/ingest/receipts` by anything else never counts. A bare receipt from before the seal
+counts only if the paired pass's key signed it (then it is sealed).
 The page asks it through `TripCheck`: every recording
 found on the dropped folder *now* (`TripScan`: a walk and a `stat` per file, nothing read whole), each file judged in the
 newest batch of that folder that has it; a file in no batch is new (sent by dropping the folder again, as a new batch); a
@@ -264,21 +267,38 @@ master (`HomeBase.backupFolders`).
 ## The home base service
 
 `findgood serve` (and the app's home base mode, which runs the same `VaultServer`): HTTP on the Mac's LAN and
-Tailscale addresses, default port 7788. Bearer tokens per device/app with scopes `read`, `preview`, `original`,
+Tailscale addresses, default port 7788. Tokens per device/app with scopes `read`, `preview`, `original`,
 `intake`, `suggest`, `mirror` (a FindGood Mac's journal; a pairing gives it only to a device that asks for it, never to
-an app), `admin`. The open-source default listens only on 127.0.0.1.
+an app), `admin`, and a kind: `device` (FindGood on a Mac: made by pairing; signs every request, never accepted as
+Bearer) or `app` (`findgood tokens add`: CutGood, PilotGood, an agent; may also be sent as Bearer until it signs). A
+token from before kinds counts as `device`. The open-source default listens only on 127.0.0.1.
 
-Trust (docs/API.md, "Trust"): pairing returns the base's id (its location id from `identity.json`), which the app keeps
-with the address. Before a client sends its token it proves the base: `POST /v1/hello {nonce, keyId}` →
-`{baseId, proof}`, the proof being HMAC-SHA256 of the nonce under SHA-256(token), which only the base (it keeps that
-digest) can make; a wrong proof or another base id stops the call in plain words with nothing sent. Proved for two
-minutes at most, and again after any call that couldn't reach it. Receipts are signed the same way. Pairing with an
-address off the local network, link-local and the tailnet shows a warning under the connection.
+Trust (docs/API.md, "Trust"): the base keeps K = SHA-256 of each token, and FindGood's own clients never send the token
+after pairing:
+
+- **Signed requests.** Every call carries `Authorization: FindGood-HMAC id=<token id>, ts=, nonce=, sig=` (HMAC-SHA256
+  with K over method, path and query, time, nonce and the body's SHA-256, which goes in `X-Content-SHA256`; a chunk's is
+  its `X-Chunk-SHA256`). The base refuses a time more than five minutes off its clock and a nonce seen in ten minutes,
+  so a relay can't learn K, change a request or send it again.
+- **No redirects.** No vault call follows one; a 3xx is an error in plain words (an impostor's redirect of the hello to
+  the real base is how round 3 got the token, F1).
+- **Hello.** Before anything goes to a base not proved lately on this network, `POST /v1/hello {nonce, keyId}` →
+  `{baseId, tokenId, proof}`, the proof HMAC-SHA256 under K over the nonce, base id and token id; a wrong proof or another
+  base id stops the call in plain words with nothing sent. A proof holds two minutes at most, only on the network path it
+  was made on (`VaultNetworkWatch`), and not after a call that couldn't get through, was redirected or refused.
+- **Pairing** sends a proof of the code, never the code, and gets the new token sealed (AES-GCM, a key from the code and
+  both sides' nonces) with a proof over the exchange; neither the code nor the token crosses the network. The six-digit
+  code is the weak point (a recorded exchange can be broken by trying a million codes), so pair at home or over Tailscale.
+  A Mac already paired refuses a base with another id (Forget first to set up a new base). A refusal nothing proves says
+  "Couldn't confirm this is your home base. Check you're on your home network or Tailscale." and never "pair again".
+- Receipts are signed with K, and kept sealed on the Mac (above). Pairing with an address off the local network,
+  link-local and the tailnet shows a warning under the connection.
 
 | Endpoint | Purpose |
 |---|---|
 | `GET /v1/health` | Base name, version, libraries, locations online, queue sizes |
-| `POST /v1/hello` | `{nonce, keyId}` → `{baseId, proof}`: the base proves it holds the token's key before the token is sent |
+| `POST /v1/pair` | `{nonce, codeProof, deviceName, scopes, kind}` → `{tokenId, …, baseId, nonce, sealedToken, proof}`: a code traded for a token, neither in the clear |
+| `POST /v1/hello` | `{nonce, keyId}` → `{baseId, tokenId, proof}`: the base proves it holds the token's key before anything is sent |
 | `GET /v1/libraries` | Libraries with id, kind, name, org, counts, sizes, locations |
 | `POST /v1/search` | `{text, mode: hybrid\|visual\|spoken\|facets, filters, libraries, limit, cursor}` → shot-level hits `{clipId, shotId, startSec, endSec, score, why, thumbUrl, sheetUrl, previewUrl}` |
 | `GET /v1/facets?library=` | Filter values and counts from that library's brief |
@@ -370,6 +390,8 @@ The vault pages run on the real kit; made-up data only with `--vault-fixture` an
   `org.cutgood.findgood.base`).
 - **Settings › Backup** (`VaultBackupLive`): `HomeBase.shared.backup()` on the base; the paired base's `GET /v1/backup`,
   read only, elsewhere. FindGood never runs `rclone config`: Open Terminal copies the command.
-- **Pairing** (`VaultLink`): FindGood asks for the `mirror` scope by name (`VaultLink.wantedScopes`); the base's id comes
-  back and is kept with the address (`PairedBase.baseId`), and every client the app makes for the base (`VaultClient`,
-  the trip uploads' `HTTPUploadEndpoint`) proves it before sending the token.
+- **Pairing** (`VaultLink`): FindGood asks for the `mirror` scope by name (`VaultLink.wantedScopes`) and a `device`
+  token; the base's id and the token's id come back and are kept with the address (`PairedBase.baseId`, `tokenId`), and
+  every client the app makes for the base (`VaultClient`, the trip uploads' `HTTPUploadEndpoint`, both from `VaultLink`)
+  proves it before sending anything and signs every request. Pairing again with a base that has another id is refused
+  (Forget first). A pairing from before base ids is pinned to the id the first good hello proves (`VaultLink.check`).

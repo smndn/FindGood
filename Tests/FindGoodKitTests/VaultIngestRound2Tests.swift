@@ -308,7 +308,8 @@ final class VaultIngestRound2Tests: XCTestCase {
             XCTFail("another token carried the upload on")
         } catch UploadError.notYours {}
 
-        // A pass taken back: the trip waits for pairing again (nothing is failed), it isn't refused file by file.
+        // A pass taken back: the trip waits (nothing is failed), it isn't refused file by file. Nothing proves the refusal
+        // came from the base (round 3, F7), so the words never say to pair again: they point at the network.
         let revoked = try tokens.add(name: "Old laptop", scopes: [.intake])
         _ = try tokens.revoke(revoked.token.id)
         let gone = HTTPUploadEndpoint(base: url, token: revoked.secret, session: session)
@@ -316,7 +317,7 @@ final class VaultIngestRound2Tests: XCTestCase {
             _ = try await gone.create(request("xfr_c", "C.MOV"))
             XCTFail("a revoked pass was let in")
         } catch UploadError.transient(let why) {
-            XCTAssertTrue(why.contains("Pair it again"), why)
+            XCTAssertEqual(why, "Couldn't confirm this is your home base. Check you're on your home network or Tailscale.")
         }
     }
 }
