@@ -47,6 +47,8 @@ struct PairingCode: Equatable {
     /// Who it's for, chosen when it was made: another Mac with FindGood (`device`) or an app (`app`). The base gives
     /// the token this kind, whatever the device says.
     var kind: VaultTokens.Kind = .device
+    /// The base's Tailscale address to type with the code (`HomeBase.pairingHost`): pairing goes only over Tailscale.
+    var address: String? = nil
     /// How long a code lasts.
     static let lasts: TimeInterval = VaultTokens.codeLifetime
 
@@ -122,11 +124,45 @@ enum BaseConnection: Equatable {
     @Published var masterVolume: DiskSpace.Volume?
     /// Something that went wrong, in plain words.
     @Published var problem: String?
+    /// On the base: where another Mac pairs with it, its Tailscale name or address (`HomeBase.pairingHost`); nil when
+    /// Tailscale isn't running on this Mac, and then no code is offered (pairing goes only over Tailscale).
+    @Published var pairingAddress: String?
     let service: VaultBaseService
 
     init(service: VaultBaseService) {
         self.service = service
         service.attach(self)
+    }
+
+    // MARK: Add a device (on the base)
+
+    enum AddDevice: Equatable {
+        /// Tailscale isn't running here: says so, and offers no code.
+        case needsTailscale
+        /// Ready to show a code for this address.
+        case ready(address: String)
+        /// A code is showing.
+        case showing(PairingCode)
+    }
+
+    var addDevice: AddDevice {
+        if let pairing { return .showing(pairing) }
+        guard let pairingAddress else { return .needsTailscale }
+        return .ready(address: pairingAddress)
+    }
+
+    static let turnOnTailscale = "Turn on Tailscale on this Mac to pair another device."
+    static let turnOnTailscaleWhy = "Pairing goes only over Tailscale, which keeps the code away from anyone else on the network."
+
+    // MARK: Connecting (on another Mac)
+
+    static let connectWhy = "Pairing goes only over Tailscale, so no one else on the network can catch the code."
+
+    /// Plain words when the typed address isn't one a pairing may go to (`VaultLink.pairingAddressProblem`).
+    var addressProblem: String? { VaultLink.pairingAddressProblem(address) }
+
+    var canConnect: Bool {
+        code.filter(\.isNumber).count == 6 && !address.trimmingCharacters(in: .whitespaces).isEmpty && addressProblem == nil && connection != .connecting
     }
 
     /// The app's: the real home base, or the made-up one with `--vault-fixture`.
@@ -140,7 +176,8 @@ enum VaultFixtures {
 
 /// Made-up home bases for snapshots and `--vault-fixture`.
 @MainActor final class VaultBaseFixture: VaultBaseService {
-    enum Scenario { case base, baseIdle, connect, connectSignedOut, connected }
+    enum Scenario { case base, baseIdle, baseNoTailscale, connect, connectNotTailscale, connectSignedOut, connected }
+    static let tailscaleName = VaultPairingRoute.exampleAddress
     private let scenario: Scenario
     private weak var model: VaultBaseModel?
     init(_ scenario: Scenario) { self.scenario = scenario }
@@ -162,24 +199,32 @@ enum VaultFixtures {
     func attach(_ model: VaultBaseModel) {
         self.model = model
         switch scenario {
-        case .base, .baseIdle:
+        case .base, .baseIdle, .baseNoTailscale:
             model.isBase = true
             model.isAdmin = true
             model.running = true
             // A running base files trips somewhere (a path shown, never read).
             model.masterRoot = "/Volumes/LocalRAID/FlightFormula/RawFootage"
             model.since = Date().addingTimeInterval(-3 * 86_400)
-            model.addresses = [("On this network", "192.168.1.20"), ("Over Tailscale", "simons-mac-studio.tail2b4c.ts.net")]
+            model.addresses = scenario == .baseNoTailscale ? [("On this network", "192.168.1.20")]
+                : [("On this network", "192.168.1.20"), ("Over Tailscale", Self.tailscaleName)]
+            model.pairingAddress = scenario == .baseNoTailscale ? nil : Self.tailscaleName
             model.stateFolder = "/Volumes/SimonBotStudioSSD/FindGoodBase"
             model.stateFolderBytes = 148_000_000
             model.stateVolume = DiskSpace.Volume(name: "SimonBotStudioSSD", available: 612_000_000_000, total: 1_000_000_000_000)
             model.masterVolume = DiskSpace.Volume(name: "LocalRAID", available: 9_400_000_000_000, total: 48_000_000_000_000)
             model.mirrorDrives = Self.mirrorDrives
             model.clients = Self.clients
-            if scenario == .base { model.pairing = PairingCode(code: "482913", expires: Date().addingTimeInterval(4 * 60 + 32), scopes: ["read", "preview", "original", "intake", "suggest"]) }
+            if scenario == .base {
+                model.pairing = PairingCode(code: "482913", expires: Date().addingTimeInterval(4 * 60 + 32), scopes: ["read", "preview", "original", "intake", "suggest"],
+                                            address: Self.tailscaleName)
+            }
         case .connect:
             model.accountBases = [AccountBase(id: "dev_studio", name: GatherFixture.thisMac, lastSeen: Date().addingTimeInterval(-60), route: "over Tailscale")]
             model.code = "482 9"
+            model.address = Self.tailscaleName
+        case .connectNotTailscale:
+            model.code = "482 913"
             model.address = "studio.local"
         case .connectSignedOut:
             model.accountBases = nil
@@ -202,11 +247,12 @@ enum VaultFixtures {
         model?.clients[i].driveName = locationId.map { id in model?.mirrorDrives.first(where: { $0.id == id })?.name ?? id }
     }
     func startPairing(for kind: VaultTokens.Kind) {
+        guard let address = model?.pairingAddress else { return }
         model?.pairing = PairingCode(code: "482913", expires: Date().addingTimeInterval(PairingCode.lasts),
-                                     scopes: VaultBaseLive.pairingScopes(for: kind).map(\.rawValue), kind: kind)
+                                     scopes: VaultBaseLive.pairingScopes(for: kind).map(\.rawValue), kind: kind, address: address)
     }
     func cancelPairing() { model?.pairing = nil }
-    func connect(code: String) { model?.connection = .connected(name: GatherFixture.thisMac, route: "on this network") }
+    func connect(code: String) { model?.connection = .connected(name: GatherFixture.thisMac, route: "over Tailscale") }
     func connect(accountBase: String) { model?.connection = .connected(name: GatherFixture.thisMac, route: "over Tailscale") }
     func disconnect() { model?.connection = .notConnected }
 }

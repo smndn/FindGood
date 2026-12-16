@@ -117,12 +117,20 @@ final class VaultIngestSnapshotTests: XCTestCase {
 
     func testHomeBaseOn() throws {
         let model = VaultBaseModel(service: VaultBaseFixture(.base))
-        try render("settings-home-base", width: 560, height: 1040) { VaultBaseSettings(model: model) }
+        try render("settings-home-base", width: 560, height: 1100) { VaultBaseSettings(model: model) }
+        // Tailscale off on the base: Add a device says to turn it on, and offers no code.
+        let noTailscale = VaultBaseModel(service: VaultBaseFixture(.baseNoTailscale))
+        try render("settings-home-base-no-tailscale", width: 560, height: 1000) { VaultBaseSettings(model: noTailscale) }
+        // Ready to add one: the buttons, with the Tailscale address said.
+        let idle = VaultBaseModel(service: VaultBaseFixture(.baseIdle))
+        try render("settings-home-base-add-device", width: 560, height: 1000) { VaultBaseSettings(model: idle) }
     }
 
     func testConnectToHomeBase() throws {
         let signedIn = VaultBaseModel(service: VaultBaseFixture(.connect))
-        try render("settings-connect", width: 560, height: 560) { VaultBaseSettings(model: signedIn) }
+        try render("settings-connect", width: 560, height: 600) { VaultBaseSettings(model: signedIn) }
+        let notTailscale = VaultBaseModel(service: VaultBaseFixture(.connectNotTailscale))
+        try render("settings-connect-not-tailscale", width: 560, height: 520) { VaultBaseSettings(model: notTailscale) }
         let signedOut = VaultBaseModel(service: VaultBaseFixture(.connectSignedOut))
         try render("settings-connect-code-failed", width: 560, height: 470) { VaultBaseSettings(model: signedOut) }
         let connected = VaultBaseModel(service: VaultBaseFixture(.connected))

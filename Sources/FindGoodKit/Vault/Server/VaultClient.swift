@@ -133,8 +133,14 @@ public final class VaultClient: VaultCalls, @unchecked Sendable {
     /// `scopes`: what this device wants (nil: what the code allows, never `mirror`; FindGood on a Mac that keeps a mirror
     /// asks for it). The token's kind is the one the code was made for (`VaultTokens.makePairCode`); `kind`, when given,
     /// is what this device is (`device`: FindGood, signs every request; `app`), and a code made for the other is refused.
+    ///
+    /// Only over Tailscale or to this Mac itself (`VaultPairingRoute`): a `*.ts.net` name or a Tailscale address this Mac
+    /// reaches through Tailscale, or `localhost`. Anything else throws `pair_over_tailscale` in plain words before a byte
+    /// is sent (whoever sees the proof could try every code offline). A `*.ts.net` name is paired at the Tailscale
+    /// address it leads to.
     public static func pair(base: URL, code: String, deviceName: String?, scopes: [VaultScope]? = nil, kind: VaultTokens.Kind? = nil,
-                            session: URLSession = URLSession(configuration: .ephemeral)) async throws -> VaultPairResult {
+                            session: URLSession = URLSession(configuration: .ephemeral), route: VaultPairingRoute = .system) async throws -> VaultPairResult {
+        let base = try route.target(base)
         let codeKey = VaultPairing.codeKey(code)
         let nonce = VaultTrust.makeNonce()
         let ask = VaultPairRequest(nonce: nonce, codeProof: VaultPairing.codeProof(codeKey: codeKey, nonce: nonce, kind: kind ?? .device, scopes: scopes,

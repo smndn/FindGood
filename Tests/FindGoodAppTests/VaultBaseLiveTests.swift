@@ -56,12 +56,15 @@ final class VaultBaseLiveTests: XCTestCase {
         return base
     }
 
-    /// Settings › Home base on the base Mac, its settings in a temporary file (port 0: any free one).
-    private func baseScreen(_ base: HomeBase, settings: HomeBaseSettings? = nil, libraries: [String]? = nil) throws -> (VaultBaseModel, VaultBaseLive, URL) {
+    /// Settings › Home base on the base Mac, its settings in a temporary file (port 0: any free one). `tailscale`: this
+    /// Mac's own Tailscale addresses as the screen reads them (one stood in, so Add a device makes codes on any Mac; the
+    /// other Mac then pairs over 127.0.0.1, which the base takes as this Mac itself).
+    private func baseScreen(_ base: HomeBase, settings: HomeBaseSettings? = nil, libraries: [String]? = nil,
+                            tailscale: [String] = ["100.101.102.103"]) throws -> (VaultBaseModel, VaultBaseLive, URL) {
         let url = temp.appendingPathComponent("settings-\(UUID().uuidString).json")
         try (settings ?? HomeBaseSettings(isOn: false, port: 0, listen: "local", masterRoot: master.path)).save(to: url)
         let chosen = libraries ?? [library.root.path]
-        let service = VaultBaseLive(link: link(), homeBase: base, settingsURL: url, appLibraries: { chosen })
+        let service = VaultBaseLive(link: link(), homeBase: base, settingsURL: url, appLibraries: { chosen }, tailscale: { tailscale })
         return (VaultBaseModel(service: service), service, url)
     }
 
@@ -644,5 +647,114 @@ private final class AppLocalRclone: RcloneRunning, @unchecked Sendable {
         default:
             return RcloneRunResult(exitStatus: 1, stderr: "unsupported")
         }
+    }
+}
+
+// MARK: - Fix 6 (round 4, C1): pairing only over Tailscale or on the base itself
+
+extension VaultBaseLiveTests {
+    /// Add a device shows the base's Tailscale address beside the code; the code still pairs another Mac (here over
+    /// 127.0.0.1, the base itself).
+    func testAddADeviceShowsTheTailscaleAddressBesideTheCode() async throws {
+        let base = homeBase()
+        let (model, service, _) = try baseScreen(base, tailscale: ["100.101.102.103"])
+        model.service.setHomeBase(true)
+        await service.settled()
+        XCTAssertEqual(model.pairingAddress, "100.101.102.103")
+        XCTAssertEqual(model.addDevice, .ready(address: "100.101.102.103"))
+        model.service.startPairing(for: .device)
+        let pairing = try XCTUnwrap(model.pairing)
+        XCTAssertEqual(pairing.address, "100.101.102.103")
+        XCTAssertEqual(model.addDevice, .showing(pairing))
+        let mac = link()
+        let paired = try await mac.pair(address: "127.0.0.1:\(model.port)", code: pairing.code, deviceName: "Travel Mac")
+        XCTAssertNotNil(paired.baseId)
+        XCTAssertEqual(base.tokens.list().map(\.name), ["Travel Mac"])
+    }
+
+    /// Without Tailscale on the base, Add a device says to turn it on and offers no code (none is made either).
+    func testWithoutTailscaleAddADeviceSaysSoAndOffersNoCode() async throws {
+        let base = homeBase()
+        let (model, service, _) = try baseScreen(base, tailscale: [])
+        model.service.setHomeBase(true)
+        await service.settled()
+        XCTAssertTrue(model.running, model.problem ?? "")
+        XCTAssertNil(model.pairingAddress)
+        XCTAssertEqual(model.addDevice, .needsTailscale)
+        XCTAssertEqual(VaultBaseModel.turnOnTailscale, "Turn on Tailscale on this Mac to pair another device.")
+        model.service.startPairing(for: .device)
+        model.service.startPairing(for: .app)
+        XCTAssertNil(model.pairing)
+        XCTAssertEqual(model.addDevice, .needsTailscale)
+        XCTAssertEqual(try base.tokens.cancelPairCodes(), 0, "a code was made with no way to use it")
+    }
+
+    /// The base's Tailscale name (MagicDNS) is preferred to its address; this Mac's own Tailscale address otherwise; nil
+    /// without Tailscale. A 100.x address that isn't Tailscale's own never stands in.
+    func testThePairingAddressPrefersTheTailscaleName() {
+        let own = ["100.101.102.103", "fd7a:115c:a1e0::abcd"]
+        let running = ["http://192.168.1.20:7788", "http://simons-mac-studio.tail2b4c.ts.net:7788", "http://100.101.102.103:7788"]
+        XCTAssertEqual(HomeBase.pairingHost(ownTailscale: own, addresses: running), "simons-mac-studio.tail2b4c.ts.net")
+        XCTAssertEqual(HomeBase.pairingHost(ownTailscale: own, addresses: ["http://192.168.1.20:7788", "http://100.101.102.103:7788"]), "100.101.102.103")
+        XCTAssertEqual(HomeBase.pairingHost(ownTailscale: own, addresses: ["http://127.0.0.1:7788"]), "100.101.102.103")
+        XCTAssertEqual(HomeBase.pairingHost(ownTailscale: ["fd7a:115c:a1e0::abcd"], addresses: []), "fd7a:115c:a1e0::abcd")
+        XCTAssertNil(HomeBase.pairingHost(ownTailscale: [], addresses: running), "Tailscale isn't running now")
+        XCTAssertNil(HomeBase.pairingHost(ownTailscale: ["192.168.1.5"], addresses: []))
+    }
+
+    /// The connect screen asks for the Tailscale address: anything else says so and keeps Connect off.
+    func testTheConnectScreenAsksForATailscaleAddress() {
+        let model = VaultBaseModel(service: VaultBaseFixture(.connectNotTailscale))
+        XCTAssertEqual(model.address, "studio.local")
+        XCTAssertEqual(model.addressProblem, "That isn't a Tailscale address. Type the one Add a device shows on the home base (….ts.net or 100.x.x.x).")
+        XCTAssertFalse(model.canConnect)
+        for typed in ["192.168.1.20", "http://10.0.0.5:7788", "studio", "8.8.8.8", "ts.net.evil.example"] {
+            model.address = typed
+            XCTAssertNotNil(model.addressProblem, typed)
+            XCTAssertFalse(model.canConnect, typed)
+        }
+        for typed in ["simons-mac-studio.tail2b4c.ts.net", "http://simons-mac-studio.tail2b4c.ts.net:7788", "100.101.102.103", "100.101.102.103:7788",
+                      "[fd7a:115c:a1e0::5]:7788", "localhost:7788", "127.0.0.1:7788"] {
+            model.address = typed
+            XCTAssertNil(model.addressProblem, typed)
+            XCTAssertTrue(model.canConnect, typed)
+        }
+        model.address = ""
+        XCTAssertNil(model.addressProblem, "nothing typed yet isn't a problem")
+        XCTAssertFalse(model.canConnect)
+        XCTAssertEqual(VaultBaseModel.connectWhy, "Pairing goes only over Tailscale, so no one else on the network can catch the code.")
+        XCTAssertEqual(VaultPairingRoute.exampleAddress, "simons-mac-studio.tail2b4c.ts.net", "the field's placeholder")
+        XCTAssertEqual(VaultBaseModel(service: VaultBaseFixture(.connect)).addressProblem, nil)
+    }
+
+    /// Pairing from this Mac to a home network address is refused before anything is sent, in FindGood's words, and
+    /// nothing is kept.
+    func testPairingAtAHomeNetworkAddressIsRefusedBeforeAnythingIsSent() async throws {
+        let base = homeBase()
+        let (model, service, _) = try baseScreen(base)
+        model.service.setHomeBase(true)
+        await service.settled()
+        model.service.startPairing(for: .device)
+        let code = try XCTUnwrap(model.pairing?.code)
+        let mac = link()
+        for address in ["192.168.1.20", "studio.local:\(model.port)", "10.0.0.5"] {
+            do {
+                _ = try await mac.pair(address: address, code: code, deviceName: "Travel Mac")
+                XCTFail("paired at \(address)")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.hasPrefix("Pair over Tailscale"), error.localizedDescription)
+            }
+        }
+        XCTAssertNil(mac.base)
+        XCTAssertTrue(base.tokens.list().isEmpty)
+        // The connect screen says the same when Connect is pressed anyway.
+        let client = VaultBaseModel(service: VaultBaseLive(link: mac, homeBase: homeBase("Other"), settingsURL: temp.appendingPathComponent("client-settings.json"),
+                                                           appLibraries: { [] }, tailscale: { [] }))
+        client.address = "192.168.1.20"
+        client.service.connect(code: code)
+        try await wait("refused") { if case .failed = client.connection { true } else { false } }
+        guard case .failed(let why) = client.connection else { return XCTFail("\(client.connection)") }
+        XCTAssertTrue(why.hasPrefix("Pair over Tailscale"), why)
+        XCTAssertNoThrow(try base.tokens.pair(code: code, deviceName: "Travel Mac"), "the code wasn't used up")
     }
 }

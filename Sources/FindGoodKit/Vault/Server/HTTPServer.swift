@@ -257,6 +257,17 @@ final class HTTPConnection: @unchecked Sendable {
 
     func close() { queue.async { self.closeNow() } }
 
+    /// The address of this Mac the connection arrived on (its path's local end), read once it's known: a request's head
+    /// only arrives once the connection is ready. Nil when the connection doesn't say.
+    private var local: String??
+    private func localAddress() -> String? {
+        if let local { return local }
+        guard let endpoint = connection.currentPath?.localEndpoint else { return nil }
+        let found = HTTPServer.host(of: endpoint)
+        local = .some(found)
+        return found
+    }
+
     // MARK: Reading
 
     private func pump() {
@@ -350,6 +361,7 @@ final class HTTPConnection: @unchecked Sendable {
         var keepAlive = requestLine[2] == "HTTP/1.1" ? !connectionHeader.contains("close") : connectionHeader.contains("keep-alive")
         let (path, query) = HTTPRequest.split(target: requestLine[1])
         var request = HTTPRequest(method: method, path: path, query: query, headers: headers, remote: remote)
+        request.local = localAddress()
         request.target = requestLine[1]
 
         if headers["transfer-encoding"].map({ !$0.lowercased().contains("identity") }) == true {

@@ -200,18 +200,34 @@ final class VaultMemorySecrets: VaultSecretStore, @unchecked Sendable {
     /// Plain words when `typed` isn't an address on this network, link-local or the tailnet; nil when it is.
     nonisolated static func addressWarning(_ typed: String) -> String? { baseURL(typed).flatMap(VaultTrust.addressWarning) }
 
+    /// Plain words when `typed` isn't an address a pairing may go to: a Tailscale name (`….ts.net`) or address
+    /// (100.64/10, fd7a:115c:a1e0::/48), or this Mac (`VaultPairingRoute.isPairable`). Nil when it is, or nothing is
+    /// typed yet. (`VaultClient.pair` checks where it leads too, before sending anything.)
+    nonisolated static func pairingAddressProblem(_ typed: String) -> String? {
+        guard !typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        guard let host = baseURL(typed)?.host, VaultPairingRoute.isPairable(host: host) else {
+            return "That isn't a Tailscale address. Type the one Add a device shows on the home base (….ts.net or 100.x.x.x)."
+        }
+        return nil
+    }
+
     /// What FindGood on a Mac asks for when it pairs: everything it uses, the mirror's journal too (an app pairing with the
     /// same code never gets `mirror`, `VaultTokens.granted`).
     nonisolated static let wantedScopes: [VaultScope] = [.read, .preview, .original, .intake, .suggest, .mirror]
 
     /// Trades a code shown on the base for a token; keeps the address in settings and the token in the Keychain.
-    func pair(address: String, code: String, deviceName: String?) async throws -> PairedBase {
+    ///
+    /// Only over Tailscale (or to this Mac itself): anything else is refused before a byte is sent (`VaultClient.pair`).
+    /// The address kept is the Tailscale one typed (its `….ts.net` name, when that's what was typed, never the address it
+    /// led to), which works at home and away. A Mac paired before at a home network address keeps that one: its requests
+    /// and the answers are signed.
+    func pair(address: String, code: String, deviceName: String?, route: VaultPairingRoute = .system) async throws -> PairedBase {
         guard let url = Self.baseURL(address) else {
-            throw FindGoodError.invalid("Type the home base's address first, like studio.local.")
+            throw FindGoodError.invalid("Type the home base's Tailscale address first, like \(VaultPairingRoute.exampleAddress).")
         }
-        // A wrong code comes back in the base's own plain words ("That code doesn't work. Make a new one on the base.").
+        // A wrong code comes back in FindGood's own plain words ("That code doesn't work. Make a new one on the base.").
         // The code and the new pass never cross the network; an answer that can't prove it knew the code is refused.
-        let result = try await VaultClient.pair(base: url, code: code, deviceName: deviceName, scopes: Self.wantedScopes, kind: .device)
+        let result = try await VaultClient.pair(base: url, code: code, deviceName: deviceName, scopes: Self.wantedScopes, kind: .device, route: route)
         // Already paired with a base: never switch to another one just because something at the address paired this Mac
         // (at a hotel, that could be anything holding the name). Setting up a new base is Forget, then pair.
         if let pinned = base?.baseId, result.baseId != pinned {
@@ -269,9 +285,9 @@ final class VaultMemorySecrets: VaultSecretStore, @unchecked Sendable {
     }
 
     nonisolated static func isTailscale(_ host: String) -> Bool {
-        if host.hasSuffix(".ts.net") || host.hasPrefix("fd7a:") { return true }
-        let parts = host.split(separator: ".").compactMap { Int($0) }
-        return parts.count == 4 && parts[0] == 100 && (64...127).contains(parts[1])
+        let host = host.lowercased()
+        if host.hasSuffix(".ts.net") || host.hasSuffix(".ts.net.") { return true }
+        return VaultIPAddress(host)?.isTailscale ?? false
     }
 
     // MARK: This Mac

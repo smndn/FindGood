@@ -483,9 +483,11 @@ final class VaultTrustRound3Tests: XCTestCase {
         XCTAssertTrue(legacy.list().allSatisfy { $0.kind == nil && $0.effectiveKind == .device && !$0.mayUseBearer })
         XCTAssertEqual(legacy.authorize("Bearer \(device.secret)", scope: .read).failureStatus, 401)
 
-        // Signed, the same token works.
-        let (status, _) = try await signed("GET", "v1/libraries", base: realBase, tokenId: device.token.id, token: device.secret)
-        XCTAssertEqual(status, 200)
+        // Signed, the same token checks, but a pass from before kinds is legacy and does nothing but get replaced
+        // (fix 6, M2): refused in the words the Mac shows.
+        let (status, data) = try await signed("GET", "v1/libraries", base: realBase, tokenId: device.token.id, token: device.secret)
+        XCTAssertEqual(status, 403)
+        XCTAssertEqual(try VaultJSON.decoder.decode(VaultErrorBody.self, from: data).error, "legacy_pass")
 
         // An app pairing: kind app, never mirror, and Bearer works for it.
         let code = try tokens.makePairCode(scopes: [.read, .mirror])

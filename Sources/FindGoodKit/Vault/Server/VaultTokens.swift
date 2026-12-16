@@ -64,8 +64,9 @@ public final class VaultTokens: @unchecked Sendable {
         /// id its journals may name, until an admin rebinds it.
         public var deviceId: String?
         /// Made before FindGood stopped sending a Mac's pass across the network (round 3's signed requests; such a token
-        /// has no `kind`), so it may have been seen on the way: it can't send trips or footage in (`intake`), and the base
-        /// signs no receipt with it, until the Mac is paired again. Set when the tokens file is read.
+        /// has no `kind`), so it may have been seen on the way: it can do nothing but be replaced. Every signed call with
+        /// it is refused (`legacyRefusal`) but the hello, which proves the base, and the base signs no receipt with it,
+        /// until the Mac is paired again. Set when the tokens file is read.
         public var legacy: Bool?
         public var isLegacy: Bool { legacy == true }
         public func allows(_ scope: VaultScope) -> Bool { scopes.contains(.admin) || scopes.contains(scope) }
@@ -274,7 +275,11 @@ public final class VaultTokens: @unchecked Sendable {
             let (result, key) = verify(signature, request)
             answerKey = key.map { VaultAnswerKey(key: $0, nonce: signature.nonce) }
             switch result {
-            case .success(let found): token = found
+            case .success(let found):
+                // A pass from before signing may have been seen on the way: it can do nothing but be replaced (its Mac
+                // proves the base with a hello, then pairs again). Signed, so the Mac shows these words; not noted as used.
+                guard !found.isLegacy else { return (.failure(Self.legacyRefusal), answerKey) }
+                token = noteUsed(found)
             case .failure(let error): return (.failure(error), answerKey)
             }
         } else if VaultRequestSignature.isSigned(header) {
@@ -314,7 +319,7 @@ public final class VaultTokens: @unchecked Sendable {
         }
         switch outcome {
         case .fresh:
-            return (.success(noteUsed(found)), key)
+            return (.success(found), key)
         case .seen:
             return (.failure(VaultError(status: 401, code: "replayed",
                                         message: "That request was already taken once (a copy of it was sent again), so the base refused it.")), key)
@@ -560,6 +565,8 @@ public final class VaultTokens: @unchecked Sendable {
 
     /// Words for a Mac whose pass is legacy (`Token.isLegacy`), shown as they are on the Mac (the refusal is signed).
     public static let legacyWords = "Pair this Mac again: its pass is from before FindGood stopped sending it."
+    /// Every signed call with a legacy pass, whatever its scope (only `hello` and `pair`, which take no pass, still work).
+    public static let legacyRefusal = VaultError(status: 403, code: "legacy_pass", message: legacyWords)
 
     /// Reads the file fresh, changes it and writes it back, holding an exclusive `flock` on `vault-tokens.json.lock`
     /// beside it: the app's base, `findgood serve` and `findgood tokens` / `pair-code` change it one at a time, so a
