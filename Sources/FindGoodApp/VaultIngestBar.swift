@@ -137,6 +137,7 @@ struct VaultSpeedLimit: View {
             .foregroundStyle(Tone.ink)
             .padding(.horizontal, 11).frame(height: 26)
             .overlay(Capsule().strokeBorder(Tone.ink.opacity(0.18)))
+            .padding(1)
             .contentShape(Capsule())
         }
         .menuStyle(.button)

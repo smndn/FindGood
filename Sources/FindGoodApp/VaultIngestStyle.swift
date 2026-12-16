@@ -56,6 +56,8 @@ struct VaultPill: ButtonStyle {
                 .foregroundStyle(kind == .quiet ? Tone.ink : Tone.onFill)
                 .background(fill.opacity(kind == .quiet ? (hovering ? 0.06 : 0) : (hovering ? 0.86 : 1)), in: Capsule())
                 .overlay(Capsule().strokeBorder(kind == .quiet ? Tone.ink.opacity(hovering ? 0.6 : 0.28) : .clear))
+                // A point of room, so the capsule's ends aren't clipped flat at the edge of the view.
+                .padding(1)
                 .opacity(enabled ? (configuration.isPressed ? 0.8 : 1) : 0.4)
                 .animation(Metrics.hover, value: hovering)
                 .onHover { hovering = $0 && enabled }
@@ -142,6 +144,7 @@ struct StateChip: View {
             }
         }
         .overlay(Capsule().strokeBorder(state == .safeToClear ? .clear : color.opacity(0.45)))
+        .padding(1)
         .fixedSize()
         .accessibilityElement()
         .accessibilityLabel(state.spoken)

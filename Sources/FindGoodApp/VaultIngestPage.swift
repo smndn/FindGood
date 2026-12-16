@@ -193,6 +193,7 @@ struct VaultBaseBadge: View {
             }
             .padding(.horizontal, 11).frame(height: 26)
             .overlay(Capsule().strokeBorder(Tone.ink.opacity(0.18)))
+            .padding(1)
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -225,6 +226,7 @@ struct VaultWifiChip: View {
             .font(.system(size: 12, weight: .medium))
             .padding(.horizontal, 11).frame(height: 26)
             .overlay(Capsule().strokeBorder(Tone.ink.opacity(0.18)))
+            .padding(1)
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -275,6 +277,14 @@ struct VaultTripHeader: View {
                     Text("\(Format.count(trip.count)) recordings · \(VaultWords.size(trip.bytes))").font(Palette.mono(10)).foregroundStyle(Tone.muted)
                 }
                 .padding(.top, 6)
+                if trip.safe < trip.count {
+                    HStack(spacing: 5) {
+                        Image(systemName: "star.fill").font(.system(size: 9)).foregroundStyle(Tone.amber)
+                        Text("Star a recording to send it first. Click one to see its receipt.")
+                    }
+                    .font(.system(size: 11)).foregroundStyle(Tone.muted)
+                    .padding(.top, 10)
+                }
             }
             Spacer(minLength: 10)
             clearance

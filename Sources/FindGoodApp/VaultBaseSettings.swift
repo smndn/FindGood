@@ -195,8 +195,6 @@ struct VaultBaseSettings: View {
                     }
                 }
                 .padding(.vertical, 4)
-            } header: {
-                if model.accountBases == nil { Text("Your home base") }
             } footer: {
                 if model.accountBases == nil {
                     VaultHint("Signed in with Good Junk (in Gather), FindGood finds your home base without a code.")

@@ -58,13 +58,14 @@ struct BackupProgress: Equatable {
     var eta: String? {
         guard phase != .caughtUp, let bitsPerSecond, bitsPerSecond > 0 else { return nil }
         let days = BackupMath.days(remaining: status.bytesTotal - status.bytesBackedUp, bitsPerSecond: bitsPerSecond, hoursPerDay: schedule.hours)
-        return "\(VaultWords.duration(days * 86_400)) at this speed"
+        return "\(VaultWords.duration(days * 86_400)) at \(phase == .running ? "this" : "the usual") speed"
     }
 
     /// One line on what it's doing.
     var headline: String {
         switch phase {
         case .running: "Backing up" + (bitsPerSecond.map { " · \(VaultWords.speed($0))" } ?? "")
+        // The speed is the last measured; only said while it's moving.
         case .paused: "Paused"
         case .waitingForWindow(let at): "Waiting for \(at)"
         case .dailyLimit: "Google's daily limit reached, carrying on tomorrow"
@@ -133,7 +134,7 @@ enum BackupMath {
             status: BackupStatus(locationId: "loc_googledrivebackup7k2m4q9xw", filesTotal: 948_112, filesBackedUp: 312_480,
                                  bytesTotal: 13_000_000_000_000, bytesBackedUp: 4_200_000_000_000, bytesToday: today,
                                  paused: phase == .paused, lastProblem: problem),
-            phase: phase, bitsPerSecond: phase == .running ? 42e6 : nil, schedule: .anyTime,
+            phase: phase, bitsPerSecond: 42e6, schedule: .anyTime,
             folders: [.init(name: "RawFootage", included: true, bytes: 13_000_000_000_000),
                       .init(name: "Final Cut libraries", included: false, bytes: 6_400_000_000_000, note: "Left off: big, and they change all the time"),
                       .init(name: "Exports", included: false, bytes: 2_100_000_000_000, note: "Left off")],
@@ -163,7 +164,6 @@ enum BackupMath {
     func start() { model?.setup = .ready; model?.progress = Self.progress(.running) }
     func setPaused(_ paused: Bool) {
         model?.progress?.phase = paused ? .paused : .running
-        model?.progress?.bitsPerSecond = paused ? nil : 42e6
         model?.progress?.status.paused = paused
     }
     func setSchedule(_ schedule: BackupSchedule) { model?.progress?.schedule = schedule }
