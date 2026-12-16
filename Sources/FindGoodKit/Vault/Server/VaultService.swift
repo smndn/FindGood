@@ -163,7 +163,7 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
         let libraries = chosen.filter { $0.kind.isFootage }
         if libraries.isEmpty, !chosen.isEmpty { throw VaultError.badRequest("Music isn't footage: search the footage libraries.") }
         let limit = min(max(request.limit ?? 20, 1), 200)
-        let offset = request.cursor.flatMap(Int.init) ?? 0
+        let offset = try Self.offset(request.cursor)
         var query = SearchQuery()
         query.text = request.text
         query.chosen = (request.filters ?? [:]).mapValues(Set.init)
@@ -203,10 +203,21 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
         }
         if mode == .facets { return VaultSearchResult(hits: [], total: 0, nextCursor: nil, facets: facets) }
         ranked.sort { $0.score > $1.score }
-        let page = ranked.dropFirst(offset).prefix(limit)
+        let from = min(offset, ranked.count)
+        let page = ranked.dropFirst(from).prefix(limit)
         let hits = page.map { hit(from: $0.hit, entry: $0.entry, score: $0.score, words: words) }
-        let next = offset + page.count < ranked.count ? String(offset + page.count) : nil
+        let next = from + page.count < ranked.count ? String(from + page.count) : nil
         return VaultSearchResult(hits: hits, total: ranked.count, nextCursor: next, facets: nil)
+    }
+
+    /// Where a page starts: a `nextCursor` this base gave (a whole number, 0 or more), or the start. Anything else is
+    /// refused (400), never used.
+    static func offset(_ cursor: String?) throws -> Int {
+        guard let cursor, !cursor.isEmpty else { return 0 }
+        guard cursor.allSatisfy(\.isASCII), let offset = Int(cursor), offset >= 0 else {
+            throw VaultError.badRequest("cursor is the nextCursor from the last answer (a whole number, 0 or more).")
+        }
+        return offset
     }
 
     static func facets(_ result: SearchCatalog.Result, catalog: SearchCatalog) -> [VaultFacet] {

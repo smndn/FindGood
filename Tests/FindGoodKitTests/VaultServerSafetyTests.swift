@@ -222,6 +222,62 @@ final class VaultServerSafetyTests: XCTestCase {
 
     // MARK: H3: numbers from a client never trap
 
+    func testSearchCursorsThatArentOnesAreRefused() async throws {
+        try clip("MAY-26/a.mov", seed: 1)
+        try clip("MAY-26/b.mov", seed: 2)
+        for cursor in ["-1", "-9223372036854775808", "abc", "1.5", "99999999999999999999999", " 1 2"] {
+            let (status, data, _) = try await call("POST", "/v1/search", token: admin, body: try VaultJSON.encoder.encode(VaultSearchRequest(text: "", cursor: cursor)))
+            XCTAssertEqual(status, 400, "\(cursor): \(String(data: data, encoding: .utf8) ?? "")")
+        }
+        // Past the end: an empty page, not a crash.
+        for cursor in ["2", "9223372036854775807"] {
+            let result = try await server.service.search(VaultSearchRequest(text: "", cursor: cursor))
+            XCTAssertTrue(result.hits.isEmpty, cursor)
+            XCTAssertNil(result.nextCursor, cursor)
+        }
+        let first = try await server.service.search(VaultSearchRequest(text: "", limit: 1))
+        XCTAssertEqual(first.nextCursor, "1")
+        // Limits out of range are brought in, both ways.
+        let wide = try await server.service.search(VaultSearchRequest(text: "", limit: Int.max))
+        XCTAssertEqual(wide.hits.count, 2)
+        let narrow = try await server.service.search(VaultSearchRequest(text: "", limit: Int.min))
+        XCTAssertEqual(narrow.hits.count, 1)
+        // Other numbers in paths and queries.
+        let id = try clip("MAY-26/c.mov", seed: 3)
+        for page in ["0.jpg", "-1.jpg", "99999999999999999999.jpg", "9223372036854775807.jpg", "nan.jpg"] {
+            let (status, _, _) = try await call("GET", "/v1/clips/\(id)/sheet/\(page)", token: admin)
+            XCTAssertTrue([400, 404].contains(status), "\(page): \(status)")
+        }
+        for query in ["since=-9223372036854775808&limit=-9223372036854775808", "since=9223372036854775807&limit=9223372036854775807", "since=abc&limit=1e999"] {
+            let (status, _, _) = try await call("GET", "/v1/changes?\(query)", token: admin)
+            XCTAssertEqual(status, 200, query)
+        }
+    }
+
+    func testMCPNumbersThatArentNumbersAreRefused() async throws {
+        let id = try clip("MAY-26/a.mov")
+        let mcp = VaultMCP(calls: server.service, localFiles: false, version: "test")
+        let fuzz: [Any] = ["Infinity", "-Infinity", "NaN", "nan", 1e30, -1e30, Double.greatestFiniteMagnitude, "1e400", "9223372036854775808", 9.3e18, "12abc", 2.5]
+        for value in fuzz {
+            for (tool, key) in [("findgood_search", "limit"), ("findgood_search", "min_quality"), ("findgood_sheet", "page"), ("findgood_suggest", "rating"),
+                                ("findgood_transcript", "start"), ("findgood_resolve", "end"), ("findgood_export", "handles")] {
+                var arguments: [String: Any] = ["clip_id": id, "query": "qantas", key: value]
+                if tool == "findgood_resolve" { arguments["start"] = 0 }
+                let result = await mcp.call(tool, arguments)
+                // Answered (as an error, or ignored where a number can't hurt), never a trap.
+                XCTAssertNotNil(result["content"], "\(tool) \(key)=\(value)")
+                if ["limit", "page", "rating", "min_quality"].contains(key), !(value is Double && (value as! Double) == 2.5) {
+                    XCTAssertEqual(result["isError"] as? Bool, true, "\(tool) \(key)=\(value)")
+                }
+            }
+        }
+        // Real numbers still work, as numbers or as text.
+        for limit in [3, "3", 3.0] as [Any] {
+            let result = await mcp.call("findgood_search", ["query": "qantas", "limit": limit])
+            XCTAssertEqual(result["isError"] as? Bool, false, "\(limit)")
+        }
+    }
+
     // MARK: M3: a file's name can't add a header
 
     func testAFileNameCantAddHeaders() async throws {

@@ -184,8 +184,29 @@ public final class VaultMCP: @unchecked Sendable {
         let raw: [String: Any]
         init(_ raw: [String: Any]) { self.raw = raw }
         func string(_ key: String) -> String? { (raw[key] as? String).flatMap { $0.isEmpty ? nil : $0 } }
-        func number(_ key: String) -> Double? { (raw[key] as? NSNumber)?.doubleValue ?? (raw[key] as? String).flatMap(Double.init) }
-        func int(_ key: String) -> Int? { number(key).map { Int($0) } }
+        /// A finite number (or text of one); nil when left out. `Infinity`, `NaN`, numbers too big for a Double and
+        /// anything that isn't a number are refused, never passed on.
+        func number(_ key: String) throws -> Double? {
+            guard let value = raw[key], !(value is NSNull) else { return nil }
+            var number: Double?
+            if let text = value as? String {
+                let trimmed = text.trimmingCharacters(in: .whitespaces)
+                if trimmed.isEmpty { return nil }
+                number = Double(trimmed)
+            } else if let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
+                number = n.doubleValue
+            }
+            guard let number, number.isFinite else { throw VaultError.badRequest("\(key) must be a number.") }
+            return number
+        }
+        /// A whole number that fits (within ±2^53, so it converts exactly); a fraction or anything else is refused.
+        func int(_ key: String) throws -> Int? {
+            guard let number = try number(key) else { return nil }
+            guard number.rounded() == number, abs(number) <= 9_007_199_254_740_992 else {
+                throw VaultError.badRequest("\(key) must be a whole number.")
+            }
+            return Int(number)
+        }
         func bool(_ key: String) -> Bool { (raw[key] as? Bool) ?? ((raw[key] as? NSNumber)?.boolValue ?? false) }
         func strings(_ key: String) -> [String]? { raw[key] as? [String] }
         func required(_ key: String) throws -> String {
@@ -202,8 +223,8 @@ public final class VaultMCP: @unchecked Sendable {
                 filters = raw.compactMapValues { ($0 as? [String]) ?? (($0 as? String).map { [$0] }) }
             }
             let request = VaultSearchRequest(text: a.string("query") ?? "", mode: a.string("mode").flatMap(VaultSearchRequest.Mode.init(rawValue:)),
-                                             filters: filters, libraries: a.strings("libraries"), limit: a.int("limit") ?? 10, cursor: a.string("cursor"),
-                                             minimumQuality: a.int("min_quality"))
+                                             filters: filters, libraries: a.strings("libraries"), limit: try a.int("limit") ?? 10, cursor: a.string("cursor"),
+                                             minimumQuality: try a.int("min_quality"))
             let result = try await calls.search(request)
             if a.bool("detail") { return Self.json(result) }
             if let facets = result.facets {
@@ -235,7 +256,7 @@ public final class VaultMCP: @unchecked Sendable {
 
         case "findgood_sheet":
             let id = try a.required("clip_id")
-            let page = max(1, a.int("page") ?? 1)
+            let page = max(1, try a.int("page") ?? 1)
             let image = Self.fit(try await calls.sheet(id, page: page), edge: Self.imageEdge)
             return ["content": [["type": "image", "data": image.data.base64EncodedString(), "mimeType": image.type],
                                 ["type": "text", "text": "Contact sheet of \(id), page \(page): frames across the clip in reading order."]],
@@ -243,14 +264,14 @@ public final class VaultMCP: @unchecked Sendable {
 
         case "findgood_transcript":
             let transcript = try await calls.transcript(try a.required("clip_id"))
-            let from = a.number("start") ?? 0, to = a.number("end") ?? .infinity
+            let from = try a.number("start") ?? 0, to = try a.number("end") ?? .infinity
             let lines = transcript.segments.filter { $0.end >= from && $0.start <= to }.map { "[\(Self.span($0.start, $0.end))] \($0.text)" }
             return Self.text(lines.isEmpty ? "Nothing said in that stretch." : lines.joined(separator: "\n"))
 
         case "findgood_resolve":
             let choice = try await calls.resolve(VaultResolveRequest(clipId: try a.required("clip_id"), sha256: a.string("sha256"),
                                                                      rendition: a.string("rendition").flatMap(VaultResolveRequest.Rendition.init(rawValue:)),
-                                                                     startSec: a.number("start"), endSec: a.number("end")))
+                                                                     startSec: try a.number("start"), endSec: try a.number("end")))
             if choice.routes.isEmpty { return Self.text(choice.unavailable ?? "No way to that clip right now.") }
             return Self.text(choice.routes.map { "\($0.kind.rawValue): \($0.address) (\(ByteCountFormatter.string(fromByteCount: $0.bytes, countStyle: .file))\($0.canSendSection ? ", can send a section" : ""))" }
                 .joined(separator: "\n"))
@@ -261,7 +282,7 @@ public final class VaultMCP: @unchecked Sendable {
                 guard let codec = VaultExportRequest.Codec(rawValue: value) else { throw VaultError.badRequest("codec is passthrough, h264 or prores422hq.") }
                 return codec
             }
-            let job = try await calls.export(id, VaultExportRequest(start: a.number("start"), end: a.number("end"), handles: a.number("handles"), codec: codec))
+            let job = try await calls.export(id, VaultExportRequest(start: try a.number("start"), end: try a.number("end"), handles: try a.number("handles"), codec: codec))
             return Self.text("Export \(job.id) is \(job.state.rawValue). Ask findgood_job with job_id \(job.id) until it's done.")
 
         case "findgood_job":
@@ -295,7 +316,7 @@ public final class VaultMCP: @unchecked Sendable {
 
         case "findgood_suggest":
             let result = try await calls.suggest(try a.required("clip_id"), VaultSuggestion(addTags: a.strings("add_tags"), removeTags: a.strings("remove_tags"),
-                                                                                             review: a.string("review"), rating: a.int("rating"), note: a.string("note")))
+                                                                                             review: a.string("review"), rating: try a.int("rating"), note: a.string("note")))
             return Self.text("Suggestion \(result.id) is in Simon's review list for \(result.clipId). Nothing changes until he decides.")
 
         case "findgood_libraries":
