@@ -215,7 +215,8 @@ over the receipt's canonical JSON with the uploading token's key, `ArrivalReceip
 it sends, a `LocalUploadEndpoint` with a key of its own). What it keeps on disk it seals with its own key (the app's is in
 the Keychain, `VaultLink.clearanceBook`), and at launch it reads back only receipts whose seal checks: a receipt file put
 in `Application Support/FindGood/ingest/receipts` by anything else never counts. A bare receipt from before the seal
-counts only if the paired pass's key signed it (then it is sealed).
+never counts: it was signed with a pass from before signed requests, which crossed the network as it was (its trip is
+sent again; files already on the base are checked there, not sent twice).
 The page asks it through `TripCheck`: every recording
 found on the dropped folder *now* (`TripScan`: a walk and a `stat` per file, nothing read whole), each file judged in the
 newest batch of that folder that has it; a file in no batch is new (sent by dropping the folder again, as a new batch); a
@@ -273,7 +274,10 @@ asks for it), `admin`, and a kind: `device` (FindGood on a Mac: signs every requ
 (CutGood, PilotGood, an agent; may also be sent as Bearer until it signs). A pairing code says which when it's made
 (Settings › Home base › Add a Device asks: "This is another Mac with FindGood" or "This is an app: CutGood, PilotGood, an
 agent"; `findgood pair-code --for mac|app`), and the base gives the token that kind, whatever the device says.
-`findgood tokens add` makes `app` tokens. A token from before kinds counts as `device`. The open-source default listens only on 127.0.0.1.
+`findgood tokens add` makes `app` tokens. A token from before kinds counts as `device` and is marked `legacy`: it was
+made before signed requests, when a Mac's pass crossed the network as it was, so it can't send trips or footage in and
+the base signs no receipt with it ("Pair this Mac again: its pass is from before FindGood stopped sending it.") until
+that Mac is paired again. The open-source default listens only on 127.0.0.1.
 
 State: the base's identity (`identity.json`) and its settings stay in the fixed folder,
 `Application Support/FindGood/HomeBase/`, beside the tokens. Settings › Home base › Base state folder moves only the

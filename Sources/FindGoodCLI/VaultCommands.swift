@@ -145,7 +145,8 @@ enum VaultCommands {
                         print("\(token.id)  \(token.name)  \(token.effectiveKind.rawValue)  [\(token.scopes.map(\.rawValue).joined(separator: ","))]  made \(formatter.string(from: token.created))"
                               + (token.lastUsed.map { "  last used \(formatter.string(from: $0))" } ?? "")
                               + (token.locationId.map { "  drive \($0)" } ?? "")
-                              + (token.deviceId.map { "  Mac \($0)" } ?? ""))
+                              + (token.deviceId.map { "  Mac \($0)" } ?? "")
+                              + (token.isLegacy ? "  legacy: from before signing, can't send trips in; pair that Mac again" : ""))
                     }
                 case "revoke":
                     guard let which = args.first else { return fail(command, "Say which token: its id or name.") }

@@ -482,6 +482,64 @@ final class VaultTrustRound4Tests: XCTestCase {
         XCTAssertEqual(info.st_mode & 0o777, 0o600)
     }
 
+    // MARK: M2. A pass from before signing can't send trips in or sign receipts until the Mac is paired again
+
+    /// A tokens file from before kinds (so from before signed requests): its device pass is marked legacy. It still
+    /// reads, but every intake and trip upload is refused with words the Mac shows as they are, the base never signs a
+    /// receipt with it, and a Mac paired again goes on as usual.
+    func testALegacyPassCantSendTripsInUntilTheMacIsPairedAgain() async throws {
+        let tokensURL = root.appendingPathComponent("tokens.json")
+        let old = try VaultTokens(url: tokensURL).add(name: "Old Laptop", scopes: Self.macScopes, kind: .device)
+        // As the file was before kinds: no kind on the token.
+        var file = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: tokensURL)) as? [String: Any])
+        var list = try XCTUnwrap(file["tokens"] as? [[String: Any]])
+        for i in list.indices { list[i].removeValue(forKey: "kind") }
+        file["tokens"] = list
+        try JSONSerialization.data(withJSONObject: file).write(to: tokensURL)
+
+        let (base, tokens) = try await makeBase(tokens: VaultTokens(url: tokensURL))
+        XCTAssertEqual(tokens.list().map(\.isLegacy), [true])
+        let legacy = VaultClient(base: base, token: old.secret, tokenId: old.token.id, pinnedBaseId: Self.baseId, session: session)
+        _ = try await legacy.libraries()   // still reads
+
+        let endpoint = HTTPUploadEndpoint(base: base, token: old.secret, tokenId: old.token.id, pinnedBaseId: Self.baseId, session: session)
+        let bytes = Data("a trip file".utf8)
+        let create = UploadCreateRequest(uploadId: "upl_legacy", batchId: "bat_legacy", tripFolder: "MAY-26/X", batchFiles: 1, fromDevice: "dev_laptop",
+                                         sentPath: "iPhone/IMG_1.MOV", destinationPath: "MAY-26/X/iPhone/IMG_1.MOV", bytes: Int64(bytes.count),
+                                         chunkSize: 1 << 20, sha256: VaultHash.data(bytes))
+        do {
+            _ = try await endpoint.create(create)
+            XCTFail("a legacy pass started an upload")
+        } catch let error as UploadError {
+            // The trip waits (it isn't failed) with the base's own words.
+            XCTAssertEqual(error, .transient("Pair this Mac again: its pass is from before FindGood stopped sending it."))
+        }
+        let found = root.appendingPathComponent("found.mov")
+        try Data("found".utf8).write(to: found)
+        do {
+            _ = try await legacy.intake(file: found, provenance: VaultIntakeProvenance(fileName: "found.mov"))
+            XCTFail("a legacy pass filed an intake")
+        } catch let error as VaultError {
+            XCTAssertEqual(error.code, "legacy_pass")
+            XCTAssertEqual(error.message, VaultTokens.legacyWords)
+        }
+        // Kept so in the file once it's written again.
+        _ = try tokens.add(name: "CutGood", scopes: [.read])
+        XCTAssertEqual(try String(contentsOf: tokensURL, encoding: .utf8).components(separatedBy: "\"legacy\" : true").count, 2)
+        // The base signs no receipt with it, even if one got that far.
+        let status = UploadStatus(uploadId: "u", batchId: "bat_legacy", state: .filed, chunkCount: 1, chunksReceived: [0], missingChunks: [],
+                                  receipt: ArrivalReceipt(batchId: "bat_legacy", libraryId: "lib_x", locationId: "loc_x", fromDevice: "dev_laptop",
+                                                          files: [], verifiedAt: Date()))
+        XCTAssertNil(VaultServer.signed(status, for: try XCTUnwrap(tokens.token(id: old.token.id))).receipt?.signature)
+
+        // Paired again: a new pass, not legacy, and the trip goes in.
+        let mac = try await pairedMac(base, tokens)
+        XCTAssertEqual(tokens.token(id: mac.tokenId)?.isLegacy, false)
+        let again = HTTPUploadEndpoint(base: base, token: mac.token, tokenId: mac.tokenId, pinnedBaseId: mac.baseId, session: session)
+        let started = try await again.create(create)
+        XCTAssertEqual(started.state, .receiving)
+    }
+
     // MARK: L2. A relay's words never reach the page as the base's
 
     /// The reviewer's R6: after a proved hello, a relay answers 401 with its own "pair this Mac again now". FindGood shows

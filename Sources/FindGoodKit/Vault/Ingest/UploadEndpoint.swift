@@ -281,6 +281,9 @@ public struct HTTPUploadEndpoint: UploadEndpoint {
         let problem = try? JSONDecoder().decode(Problem.self, from: data)
         let why = problem?.message ?? problem?.error ?? "The home base said \(code)."
         if problem?.error == "not_yours" { throw UploadError.notYours(why) }
+        // This Mac's pass is from before signing ("Pair this Mac again…"): the trip waits, with those words, and goes on
+        // once the Mac is paired again (a new pass remakes the queue).
+        if problem?.error == "legacy_pass" { throw UploadError.transient(why) }
         if code == 507 || problem?.error == "insufficient_storage" { throw UploadError.noSpace(why) }
         switch code {
         case 400, 403, 409, 413: throw UploadError.refused(why)

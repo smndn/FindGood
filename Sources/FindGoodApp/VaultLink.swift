@@ -134,11 +134,10 @@ final class VaultMemorySecrets: VaultSecretStore {
     }
 
     /// The receipts this Mac keeps (Safe to clear), sealed with this Mac's own key from the Keychain so a file put in the
-    /// folder by anything else never counts. Receipts from before the seal are taken in when the paired pass's key
-    /// signed them.
+    /// folder by anything else never counts. Receipts from before the seal were signed with a pass from before signed
+    /// requests, so they're never taken in.
     func clearanceBook(folder: URL = ClearanceBook.defaultFolder) -> ClearanceBook {
-        ClearanceBook(folder: folder, key: secrets.receiptsKey() ?? ClearanceBook.runKey,
-                      adopting: secrets.token().map { [VaultTrust.key(token: $0)] } ?? [])
+        ClearanceBook(folder: folder, key: secrets.receiptsKey() ?? ClearanceBook.runKey)
     }
 
     /// Plain words when `typed` isn't an address on this network, link-local or the tailnet; nil when it is.

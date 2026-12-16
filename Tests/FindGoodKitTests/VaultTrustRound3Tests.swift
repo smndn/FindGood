@@ -365,9 +365,9 @@ final class VaultTrustRound3Tests: XCTestCase {
     }
 
     /// The book seals what it keeps with its own key (the app's is in the Keychain): another key reads nothing back, a
-    /// sealed receipt changed on disk doesn't count, and a bare receipt from before the seal is taken in only when this
-    /// Mac's pass signed it (then sealed).
-    func testTheBookKeepsReceiptsOnlyUnderItsOwnSealAndTakesInOldOnesThePassSigned() throws {
+    /// sealed receipt changed on disk doesn't count, and a bare receipt from before the seal is never taken in, even when
+    /// this Mac's pass signed it (round 4, M2: that pass is from before signing, so anyone who saw it could have).
+    func testTheBookKeepsReceiptsOnlyUnderItsOwnSealAndNeverTakesInBareOnes() throws {
         let folder = root.appendingPathComponent("receipts", isDirectory: true)
         let bookKey = Data(repeating: 1, count: 32), otherBookKey = Data(repeating: 2, count: 32)
         let pass = VaultTrust.key(token: "fgt_laptop")
@@ -387,13 +387,12 @@ final class VaultTrustRound3Tests: XCTestCase {
         try Data(edited.utf8).write(to: file)
         XCTAssertNil(ClearanceBook(folder: folder, key: bookKey).receipt(batchId: "bat_kept"), "an edited receipt counted")
 
-        // From before the seal: a bare receipt the pass signed is taken in (and sealed); one it didn't sign isn't.
+        // From before the seal: a bare receipt isn't taken in, whoever signed it.
         try IngestWire.encoder.encode(receipt("bat_old").signed(key: pass)).write(to: folder.appendingPathComponent("bat_old.json"))
         try IngestWire.encoder.encode(receipt("bat_stray").signed(key: VaultTrust.key(token: "fgt_other"))).write(to: folder.appendingPathComponent("bat_stray.json"))
-        let adopting = ClearanceBook(folder: folder, key: bookKey, adopting: [pass])
-        XCTAssertNotNil(adopting.receipt(batchId: "bat_old"))
-        XCTAssertNil(adopting.receipt(batchId: "bat_stray"))
-        XCTAssertNotNil(ClearanceBook(folder: folder, key: bookKey).receipt(batchId: "bat_old"), "taken in, then sealed")
+        let book = ClearanceBook(folder: folder, key: bookKey)
+        XCTAssertNil(book.receipt(batchId: "bat_old"), "a bare receipt signed with a pass from before signing counted")
+        XCTAssertNil(book.receipt(batchId: "bat_stray"))
     }
 
     // MARK: Signed requests on the base

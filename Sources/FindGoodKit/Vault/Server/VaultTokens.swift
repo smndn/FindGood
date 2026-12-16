@@ -63,6 +63,11 @@ public final class VaultTokens: @unchecked Sendable {
         /// The Mac (`VaultDevice.id`, `dev_…`) this token speaks for: set by the first journal it sends, then the only device
         /// id its journals may name, until an admin rebinds it.
         public var deviceId: String?
+        /// Made before FindGood stopped sending a Mac's pass across the network (round 3's signed requests; such a token
+        /// has no `kind`), so it may have been seen on the way: it can't send trips or footage in (`intake`), and the base
+        /// signs no receipt with it, until the Mac is paired again. Set when the tokens file is read.
+        public var legacy: Bool?
+        public var isLegacy: Bool { legacy == true }
         public func allows(_ scope: VaultScope) -> Bool { scopes.contains(.admin) || scopes.contains(scope) }
         /// `kind`, with a token from before kinds counted as a device's.
         public var effectiveKind: Kind { kind ?? .device }
@@ -502,10 +507,16 @@ public final class VaultTokens: @unchecked Sendable {
     private func load() -> File {
         let stamp = Stamp(url.path)
         if let cached, cached.stamp == stamp, stamp != nil { return cached.file }
-        let file = (try? Data(contentsOf: url)).flatMap { try? VaultJSON.decoder.decode(File.self, from: $0) } ?? File()
+        var file = (try? Data(contentsOf: url)).flatMap { try? VaultJSON.decoder.decode(File.self, from: $0) } ?? File()
+        // A token with no kind was made before signed requests, when a Mac's pass crossed the network as it was: it's
+        // marked legacy (kept so on the next write).
+        for i in file.tokens.indices where file.tokens[i].kind == nil && file.tokens[i].legacy == nil { file.tokens[i].legacy = true }
         cached = (file, stamp)
         return file
     }
+
+    /// Words for a Mac whose pass is legacy (`Token.isLegacy`), shown as they are on the Mac (the refusal is signed).
+    public static let legacyWords = "Pair this Mac again: its pass is from before FindGood stopped sending it."
 
     /// Reads the file fresh, changes it and writes it back, holding an exclusive `flock` on `vault-tokens.json.lock`
     /// beside it: the app's base, `findgood serve` and `findgood tokens` / `pair-code` change it one at a time, so a

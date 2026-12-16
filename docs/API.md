@@ -43,7 +43,10 @@ makes the kind its code was made for: Settings › Home base › Add a Device as
 a `device` code, "This is an app: CutGood, PilotGood, an agent" an `app` code), and so does `findgood pair-code --for
 mac|app`. The base takes the kind from the code, never from the request; an `app` token never gets `mirror`. A token made
 before kinds existed has none and counts as `device`: an outside tool that used such a token as Bearer needs a new `app`
-token.
+token. Such a token is also marked `legacy` (`findgood tokens list` says so): it was made before signed requests, when a
+Mac's pass crossed the network as it was, so `intake` calls with it (intake, trip uploads) are refused with
+`403 legacy_pass` ("Pair this Mac again: its pass is from before FindGood stopped sending it.") and the base signs no
+receipt with it, until that Mac is paired again.
 
 **CutGood** (and PilotGood, agents) use an `app` token with Bearer until they adopt signing; send it only over Tailscale
 or on the base itself (it crosses the network in plain HTTP). Signing is a few lines (below) and then the token never

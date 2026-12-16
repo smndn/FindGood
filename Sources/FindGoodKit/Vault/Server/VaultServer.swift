@@ -107,6 +107,10 @@ public final class VaultServer: @unchecked Sendable {
             // The signature checked: every answer to it is signed (`HTTPConnection.signed`), a refusal too.
             request.answerKey = answerKey
             switch result {
+            case .success(let token) where token.isLegacy && scope == .intake:
+                // A pass from before signing may have been seen on the way: nothing goes in with it, so no receipt is
+                // ever signed with it, until the Mac is paired again. Signed, so the Mac shows these words.
+                return VaultError(status: 403, code: "legacy_pass", message: VaultTokens.legacyWords)
             case .success(let token):
                 request.token = token
                 // The body must then be the one signed (`HTTPConnection.bodyProblem`).
@@ -316,8 +320,13 @@ public final class VaultServer: @unchecked Sendable {
     /// The status with its receipt signed with the uploading token's key (`ArrivalReceipt.signed`): only the base, which
     /// keeps that key, can say footage arrived.
     static func signed(_ status: UploadStatus, for token: VaultTokens.Token) -> UploadStatus {
-        guard let receipt = status.receipt, let key = VaultTrust.key(hash: token.hash) else { return status }
+        guard let receipt = status.receipt else { return status }
         var status = status
+        // Never with a legacy pass (whoever saw it could sign the same), even if one got this far.
+        guard !token.isLegacy, let key = VaultTrust.key(hash: token.hash) else {
+            status.receipt?.signature = nil
+            return status
+        }
         status.receipt = receipt.signed(key: key)
         return status
     }

@@ -67,22 +67,17 @@ public final class ClearanceBook: @unchecked Sendable {
 
     /// Receipts are kept in `folder` (`<batchId>.json`) and read back at start only when the book's seal on each checks
     /// with `key` (each was checked against the base's signature when it was added). A receipt file from before the
-    /// seal (the bare receipt) counts only when the base's signature checks with one of `adopting` (the pass's key,
-    /// `VaultTrust.key(token:)`), and is sealed then.
-    public init(folder: URL = ClearanceBook.defaultFolder, key: Data = ClearanceBook.runKey, adopting: [Data] = []) {
+    /// seal (a bare receipt) never counts: it was signed with a pass from before signed requests, which crossed the
+    /// network as it was, so whoever saw it could have signed it. Its batch is asked for again, or sent again.
+    public init(folder: URL = ClearanceBook.defaultFolder, key: Data = ClearanceBook.runKey) {
         self.folder = folder
         self.key = key
         let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
         for name in names where name.hasSuffix(".json") && !name.hasPrefix(".") {
-            guard let data = try? Data(contentsOf: folder.appendingPathComponent(name)) else { continue }
-            if let kept = try? IngestWire.decoder.decode(Kept.self, from: data) {
-                if VaultTrust.same(kept.seal.lowercased(), Self.seal(kept.receipt, key: key)), "\(kept.receipt.batchId).json" == name {
-                    byBatch[kept.receipt.batchId] = kept.receipt
-                }
-            } else if let receipt = try? IngestWire.decoder.decode(ArrivalReceipt.self, from: data),
-                      adopting.contains(where: { receipt.signatureChecks(key: $0) }), "\(receipt.batchId).json" == name,
-                      (try? write(receipt)) != nil {
-                byBatch[receipt.batchId] = receipt
+            guard let data = try? Data(contentsOf: folder.appendingPathComponent(name)),
+                  let kept = try? IngestWire.decoder.decode(Kept.self, from: data) else { continue }
+            if VaultTrust.same(kept.seal.lowercased(), Self.seal(kept.receipt, key: key)), "\(kept.receipt.batchId).json" == name {
+                byBatch[kept.receipt.batchId] = kept.receipt
             }
         }
     }
