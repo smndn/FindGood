@@ -1,6 +1,5 @@
 import Foundation
 import Network
-import CryptoKit
 
 /// One route: a method and a pattern (`/v1/clips/{id}/sheet/{page}`), what a token needs to call it, how big a body it
 /// takes, and whether that body is streamed to a scratch file instead of held in memory.
@@ -196,7 +195,7 @@ final class HTTPConnection: @unchecked Sendable {
         var route: HTTPRoute
         var remaining: Int64
         var file: FileHandle?
-        var hasher: SHA256?
+        var hasher: ContentHash.Running?
         var keepAlive: Bool
     }
 
@@ -293,7 +292,7 @@ final class HTTPConnection: @unchecked Sendable {
                             state = .body(pending)
                             refuse(.error(VaultError.unavailable("The base couldn't save what was sent: \(error.localizedDescription)"))); return
                         }
-                        pending.hasher?.update(data: chunk)
+                        pending.hasher?.update(chunk)
                     } else {
                         pending.request.body.append(chunk)
                     }
@@ -301,7 +300,7 @@ final class HTTPConnection: @unchecked Sendable {
                 if pending.remaining > 0 { state = .body(pending); return }
                 if let file = pending.file {
                     try? file.close()
-                    pending.request.bodySHA256 = pending.hasher.map { Self.hex($0.finalize()) }
+                    pending.request.bodySHA256 = pending.hasher?.hex
                 }
                 dispatch(pending.request, route: pending.route, keepAlive: pending.keepAlive)
             }
@@ -363,7 +362,7 @@ final class HTTPConnection: @unchecked Sendable {
                 refuse(.error(VaultError.unavailable("The base has nowhere to put that upload."))); return
             }
             pending.file = file
-            pending.hasher = SHA256()
+            pending.hasher = ContentHash.Running()
             pending.request.bodyFile = url
         } else {
             pending.request.body.reserveCapacity(Int(length))
@@ -482,5 +481,4 @@ final class HTTPConnection: @unchecked Sendable {
         server?.closed(self)
     }
 
-    static func hex<D: Sequence>(_ digest: D) -> String where D.Element == UInt8 { digest.map { String(format: "%02x", $0) }.joined() }
 }

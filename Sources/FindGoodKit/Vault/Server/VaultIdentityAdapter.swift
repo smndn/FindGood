@@ -92,27 +92,15 @@ final class VaultIdentityAdapter: @unchecked Sendable {
     }
 }
 
-/// Full-file SHA-256, read 4 MB at a time.
-/// INTEGRATION: core's `ContentHash` does the same; use it once merged.
+/// The home base's SHA-256 helpers: the vault's one hash, `ContentHash`.
 public enum VaultHash {
-    public static func file(_ url: URL, range: Range<Int64>? = nil) throws -> (hex: String, bytes: Int64) {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        var total: Int64 = 0
-        if let range { try handle.seek(toOffset: UInt64(range.lowerBound)) }
-        var left = range.map { $0.upperBound - $0.lowerBound }
-        while true {
-            let want = left.map { Int(min($0, 4 << 20)) } ?? (4 << 20)
-            guard want > 0, let chunk = try handle.read(upToCount: want), !chunk.isEmpty else { break }
-            hasher.update(data: chunk)
-            total += Int64(chunk.count)
-            left = left.map { $0 - Int64(chunk.count) }
-        }
-        return (HTTPConnection.hex(hasher.finalize()), total)
+    /// The whole file's SHA-256 and its size.
+    public static func file(_ url: URL) throws -> (hex: String, bytes: Int64) {
+        let read = try ContentHash.digest(of: url)
+        return (read.sha256, read.bytes)
     }
 
-    public static func data(_ data: Data) -> String { HTTPConnection.hex(SHA256.hash(data: data)) }
+    public static func data(_ data: Data) -> String { ContentHash.sha256(data) }
 
     /// A hex SHA-256: 64 of 0-9 a-f.
     public static func isHex(_ text: String) -> Bool {

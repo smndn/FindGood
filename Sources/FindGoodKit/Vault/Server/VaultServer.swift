@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 
 /// The home base's service (docs/VAULT.md, docs/API.md): the vault's HTTP API and MCP on one port, run by
 /// `findgood serve` and by the app's home base mode. Listens only on this Mac unless told otherwise.
@@ -373,7 +372,7 @@ enum Multipart {
         defer { try? output.close() }
         try input.seek(toOffset: UInt64(part.offset))
         var left = part.length
-        var hasher = CryptoKitSHA()
+        var hasher = ContentHash.Running()
         while left > 0 {
             guard let chunk = try input.read(upToCount: Int(min(left, 4 << 20))), !chunk.isEmpty else { break }
             try output.write(contentsOf: chunk)
@@ -382,11 +381,4 @@ enum Multipart {
         }
         return hasher.hex
     }
-}
-
-/// SHA-256 as hex, one piece at a time.
-struct CryptoKitSHA {
-    private var hasher = SHA256()
-    mutating func update(_ data: Data) { hasher.update(data: data) }
-    var hex: String { HTTPConnection.hex(hasher.finalize()) }
 }

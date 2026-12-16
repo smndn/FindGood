@@ -1,28 +1,13 @@
 import Foundation
-import CryptoKit
 
-/// Computes a full-file lowercase hex SHA-256 hash. Plug core's `ContentHash` in here when integrated.
+/// Computes a full-file lowercase hex SHA-256 hash (`ContentHash` unless a test passes its own).
 public typealias FileHasher = @Sendable (URL) throws -> String
 
-/// Default streaming full-file SHA-256 helper used until core's `ContentHash` is wired in.
+/// The mirror's full-file SHA-256: the vault's one hash, `ContentHash`.
 public enum MirrorHash {
-    /// Streams a file in 1 MB chunks and returns its lowercase 64-character hex SHA-256 digest.
+    /// The file's lowercase 64-character hex SHA-256, read in full.
     public static func sha256(of url: URL) throws -> String {
-        let handle: FileHandle
-        do {
-            handle = try FileHandle(forReadingFrom: url)
-        } catch {
-            throw FindGoodError.unreadable(url.path)
-        }
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        let chunkSize = 1 << 20
-        while true {
-            let chunk = try handle.read(upToCount: chunkSize) ?? Data()
-            if chunk.isEmpty { break }
-            hasher.update(data: chunk)
-        }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        try ContentHash.sha256(of: url)
     }
 }
 

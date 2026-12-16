@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 import Darwin
 
 /// Outcome of running a `MirrorPlan` through `MirrorFiller`.
@@ -397,7 +396,7 @@ public final class MirrorFiller: @unchecked Sendable {
         defer { close(dstFD) }
 
         var buffer = [UInt8](repeating: 0, count: chunkSize)
-        var hasher = SHA256()
+        var hasher = ContentHash.Running()
         var copied: Int64 = 0
 
         while true {
@@ -416,7 +415,7 @@ public final class MirrorFiller: @unchecked Sendable {
             }
             if readCount == 0 { break }
 
-            hasher.update(bufferPointer: UnsafeRawBufferPointer(start: buffer, count: readCount))
+            hasher.update(UnsafeRawBufferPointer(start: buffer, count: readCount))
 
             try buffer.withUnsafeBytes { raw in
                 guard let base = raw.baseAddress else { return }
@@ -448,7 +447,7 @@ public final class MirrorFiller: @unchecked Sendable {
             }
         }
 
-        let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        let digest = hasher.hex
         return (digest, copied)
     }
 

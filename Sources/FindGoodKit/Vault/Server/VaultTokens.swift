@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 
 /// What a token may do on the base. `admin` may do everything.
 public enum VaultScope: String, Codable, CaseIterable, Comparable, Sendable {
@@ -202,7 +201,7 @@ public final class VaultTokens: @unchecked Sendable {
         return "fgt_" + VaultID.base32(bytes)
     }
 
-    static func hash(_ secret: String) -> String { HTTPConnection.hex(SHA256.hash(data: Data(secret.utf8))) }
+    static func hash(_ secret: String) -> String { ContentHash.sha256(Data(secret.utf8)) }
 
     /// Compares two hashes in time that doesn't depend on where they differ.
     static func same(_ a: String, _ b: String) -> Bool {

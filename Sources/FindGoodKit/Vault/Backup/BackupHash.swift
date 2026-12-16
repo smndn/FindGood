@@ -1,29 +1,14 @@
 import Foundation
-import CryptoKit
 import CutGoodCore
 
-/// Streaming full-file SHA-256 helper for Google Drive backup verification.
-/// Reads in 1 MB chunks so multi-gigabyte 360 and cinema clips never spike memory.
+/// Full-file SHA-256 for Google Drive backup verification: the vault's one hash, `ContentHash`, which reads past the
+/// file cache a block at a time, so multi-gigabyte 360 and cinema clips never spike memory.
 public enum BackupHash {
-    public static let chunkSize = 1 << 20
-
-    /// Full-file lowercase hex SHA-256, read synchronously in streaming chunks.
+    /// Full-file lowercase hex SHA-256, read synchronously.
     public static func sha256(of url: URL, shouldCancel: () -> Bool = { false }) throws -> String {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        while true {
-            if shouldCancel() { throw CancellationError() }
-            let done: Bool = try autoreleasepool {
-                guard let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty else {
-                    return true
-                }
-                hasher.update(data: chunk)
-                return false
-            }
-            if done { break }
+        try withoutActuallyEscaping(shouldCancel) { stop in
+            try ContentHash.sha256(of: url, stop: stop)
         }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     /// Full-file lowercase hex SHA-256 off the Swift cooperative thread pool.
