@@ -201,7 +201,7 @@ import FindGoodKit
         let name = Self.words(trip)
         model.trip = IngestTrip(name: name, suggestedName: name, folder: folder,
                                 cameras: Self.cameras(found.bundles, trip: trip) { _ in .waiting }, filedOn: current.map { "\($0.name)" },
-                                clearable: false, note: Self.note(notSent: found.notSent))
+                                clearable: false, note: clearance.problem ?? Self.note(notSent: found.notSent))
         model.transfer = IngestTransfer(phase: .idle, bytesTotal: found.bundles.reduce(0) { $0 + $1.bytes }, base: current?.name, route: current?.route)
     }
 
@@ -294,7 +294,7 @@ import FindGoodKit
                                   rows[bundle.id].map(IngestBundleState.derive) ?? .waiting
                               },
                               filedOn: current.map { $0.route == "on this Mac" ? "this Mac" : $0.name },
-                              clearable: check.allSafe, note: Self.note(check))
+                              clearable: check.allSafe, note: clearance.problem ?? Self.note(check))
         for c in trip.cameras.indices {
             for b in trip.cameras[c].bundles.indices {
                 let id = trip.cameras[c].bundles[b].id
@@ -325,7 +325,8 @@ import FindGoodKit
         case .baseFull(let words): transfer.phase = .baseFull(words)
         case .hashing, .sending, .checking: transfer.phase = .sending
         case .idle, .done:
-            transfer.phase = snapshot.paused ? .paused : moving ? .sending : .attention(Self.attention(check))
+            // The receipts can't be checked (the Keychain can't be read right now): that, before anything else.
+            transfer.phase = snapshot.paused ? .paused : moving ? .sending : .attention(clearance.problem ?? Self.attention(check))
         }
         model.transfer = transfer
     }

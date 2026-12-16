@@ -577,6 +577,39 @@ final class VaultTrustRound4Tests: XCTestCase {
         XCTAssertEqual(attempt(second, from: "192.168.1.20"), 201)
     }
 
+    // MARK: L4. A key that can't be read is a problem to show, not an empty book
+
+    func testABookWhoseKeyCantBeReadSaysSoAndWritesNothingOver() throws {
+        let folder = root.appendingPathComponent("receipts", isDirectory: true)
+        let bookKey = Data(repeating: 9, count: 32)
+        let pass = VaultTrust.key(token: "fgt_laptop")
+        func receipt(_ batch: String) -> ArrivalReceipt {
+            ArrivalReceipt(batchId: batch, libraryId: "lib_x", locationId: "loc_x", fromDevice: "dev_laptop",
+                           files: [.init(sentPath: "a.mov", filedPath: "MAY-26/a.mov", bytes: 1, sha256: String(repeating: "a", count: 64))],
+                           verifiedAt: Date(timeIntervalSince1970: 1_790_000_000)).signed(key: pass)
+        }
+        try ClearanceBook(folder: folder, key: bookKey).add(receipt("bat_one"), key: pass)
+        let kept = try Data(contentsOf: folder.appendingPathComponent("bat_one.json"))
+
+        let locked = Box(true)
+        let book = ClearanceBook(folder: folder, retryEvery: 0) {
+            if locked.get { throw FindGoodError.invalid("The keychain is locked.") }
+            return bookKey
+        }
+        XCTAssertEqual(book.problem, "The keychain is locked.")
+        XCTAssertNil(book.receipt(batchId: "bat_one"))
+        XCTAssertThrowsError(try book.add(receipt("bat_two"), key: pass))
+        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("bat_one.json")), kept, "a kept receipt was written over")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("bat_two.json").path))
+
+        // It reads again: what was kept counts, and what came meanwhile is kept now.
+        locked.set(false)
+        XCTAssertNil(book.problem)
+        XCTAssertNotNil(book.receipt(batchId: "bat_one"))
+        XCTAssertNotNil(book.receipt(batchId: "bat_two"))
+        XCTAssertNotNil(ClearanceBook(folder: folder, key: bookKey).receipt(batchId: "bat_two"), "the receipt that came meanwhile wasn't sealed and kept")
+    }
+
     // MARK: L2. A relay's words never reach the page as the base's
 
     /// The reviewer's R6: after a proved hello, a relay answers 401 with its own "pair this Mac again now". FindGood shows

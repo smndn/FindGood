@@ -39,7 +39,14 @@ public enum ClearanceStatus: Equatable, Sendable {
 /// back at launch only when that seal checks: a file dropped into the folder by anything else on this Mac never counts.
 public final class ClearanceBook: @unchecked Sendable {
     public let folder: URL
-    private let key: Data
+    /// The book's key, once read (`keyProvider`); nil while it can't be (then `problem` says why).
+    private var key: Data?
+    private let keyProvider: @Sendable () throws -> Data
+    private let retryEvery: TimeInterval
+    private var triedAt = Date.distantPast
+    private var problemWords: String?
+    /// Receipts the base signed that came while the key couldn't be read: written once it can.
+    private var pending: [ArrivalReceipt] = []
     private let lock = NSLock()
     private var byBatch: [String: ArrivalReceipt] = [:]
 
@@ -69,9 +76,49 @@ public final class ClearanceBook: @unchecked Sendable {
     /// with `key` (each was checked against the base's signature when it was added). A receipt file from before the
     /// seal (a bare receipt) never counts: it was signed with a pass from before signed requests, which crossed the
     /// network as it was, so whoever saw it could have signed it. Its batch is asked for again, or sent again.
-    public init(folder: URL = ClearanceBook.defaultFolder, key: Data = ClearanceBook.runKey) {
+    public convenience init(folder: URL = ClearanceBook.defaultFolder, key: Data = ClearanceBook.runKey) {
+        self.init(folder: folder, keyProvider: { key })
+    }
+
+    /// With the key read from somewhere that can fail (the app's Keychain). While it can't be read the book reads none
+    /// of its receipts and writes none (so none sealed with the real key is ever written over), says why in `problem`
+    /// (the Ingest page shows it), and asks again at most every `retryEvery` seconds whenever it's used; receipts the
+    /// base signed meanwhile are kept in memory and written once the key reads again.
+    public init(folder: URL = ClearanceBook.defaultFolder, retryEvery: TimeInterval = 5, keyProvider: @escaping @Sendable () throws -> Data) {
         self.folder = folder
-        self.key = key
+        self.keyProvider = keyProvider
+        self.retryEvery = retryEvery
+        lock.withLock { _ = readyLocked(now: Date()) }
+    }
+
+    /// Plain words when the book's key can't be read right now (nothing shows as Safe to clear until it can); nil when
+    /// it's fine. Asking tries the key again (at most every `retryEvery` seconds).
+    public var problem: String? { lock.withLock { readyLocked(now: Date()) ? nil : problemWords } }
+
+    /// Whether the key is in hand, trying to read it when it isn't and it's time (under `lock`). On the first good read
+    /// the receipts on disk are read back and any that came meanwhile written.
+    private func readyLocked(now: Date) -> Bool {
+        if key != nil { return true }
+        guard now.timeIntervalSince(triedAt) >= retryEvery || triedAt == .distantPast else { return false }
+        triedAt = now
+        do {
+            let read = try keyProvider()
+            key = read
+            problemWords = nil
+        } catch {
+            problemWords = (error as? LocalizedError)?.errorDescription ?? "\(error)"
+            return false
+        }
+        loadLocked()
+        // Each came from the base after what's on disk for its batch: it replaces it, as `add` would have.
+        for receipt in pending where (try? writeLocked(receipt)) != nil { byBatch[receipt.batchId] = receipt }
+        pending = []
+        return true
+    }
+
+    /// Reads back every receipt whose seal checks with the key (under `lock`).
+    private func loadLocked() {
+        guard let key else { return }
         let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
         for name in names where name.hasSuffix(".json") && !name.hasPrefix(".") {
             guard let data = try? Data(contentsOf: folder.appendingPathComponent(name)),
@@ -82,23 +129,32 @@ public final class ClearanceBook: @unchecked Sendable {
         }
     }
 
-    public var receipts: [ArrivalReceipt] { lock.withLock { byBatch.values.sorted { $0.verifiedAt < $1.verifiedAt } } }
+    public var receipts: [ArrivalReceipt] { lock.withLock { _ = readyLocked(now: Date()); return byBatch.values.sorted { $0.verifiedAt < $1.verifiedAt } } }
 
-    public func receipt(batchId: String) -> ArrivalReceipt? { lock.withLock { byBatch[batchId] } }
+    public func receipt(batchId: String) -> ArrivalReceipt? { lock.withLock { _ = readyLocked(now: Date()); return byBatch[batchId] } }
 
     /// Keeps a receipt (a newer one for the same batch replaces the older), only when the base signed it with `key` (the
-    /// uploading token's, `UploadEndpoint.receiptKey`): nothing but the base can say footage arrived.
+    /// uploading token's, `UploadEndpoint.receiptKey`): nothing but the base can say footage arrived. While the book's
+    /// own key can't be read it's held in memory (not counted yet) and this throws `problem`.
     public func add(_ receipt: ArrivalReceipt, key: Data) throws {
         guard receipt.signatureChecks(key: key) else {
             throw FindGoodError.invalid("That receipt isn't signed by the home base this Mac is paired with, so it doesn't count.")
         }
         guard IngestReceiver.isSafeId(receipt.batchId) else { throw FindGoodError.invalid("That receipt has no proper batch id.") }
-        try write(receipt)
-        lock.withLock { byBatch[receipt.batchId] = receipt }
+        try lock.withLock {
+            guard readyLocked(now: Date()) else {
+                pending.removeAll { $0.batchId == receipt.batchId }
+                pending.append(receipt)
+                throw FindGoodError.invalid(problemWords ?? "FindGood can't keep receipts right now.")
+            }
+            try writeLocked(receipt)
+            byBatch[receipt.batchId] = receipt
+        }
     }
 
-    /// Writes the receipt sealed with the book's key.
-    private func write(_ receipt: ArrivalReceipt) throws {
+    /// Writes the receipt sealed with the book's key (under `lock`, with the key in hand).
+    private func writeLocked(_ receipt: ArrivalReceipt) throws {
+        guard let key else { throw FindGoodError.invalid(problemWords ?? "FindGood can't keep receipts right now.") }
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try IngestWire.encoder.encode(Kept(receipt: receipt, seal: Self.seal(receipt, key: key)))
             .write(to: folder.appendingPathComponent(receipt.batchId + ".json"), options: .atomic)
@@ -110,7 +166,7 @@ public final class ClearanceBook: @unchecked Sendable {
     public func status(for bundle: CaptureBundle, batchId: String, sourceRoot: String, jobs: [TransferJob]) -> ClearanceStatus {
         let mine = Self.jobs(for: bundle, batchId: batchId, jobs: jobs)
         guard !mine.isEmpty else { return .notSent }
-        let receipt = lock.withLock { byBatch[batchId] }
+        let receipt = lock.withLock { _ = readyLocked(now: Date()); return byBatch[batchId] }
         var allArrived = true, allHere = true
         var sent: Int64 = 0, total: Int64 = 0
         for member in bundle.members {

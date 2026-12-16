@@ -216,7 +216,10 @@ it sends, a `LocalUploadEndpoint` with a key of its own). What it keeps on disk 
 the Keychain, `VaultLink.clearanceBook`), and at launch it reads back only receipts whose seal checks: a receipt file put
 in `Application Support/FindGood/ingest/receipts` by anything else never counts. A bare receipt from before the seal
 never counts: it was signed with a pass from before signed requests, which crossed the network as it was (its trip is
-sent again; files already on the base are checked there, not sent twice).
+sent again; files already on the base are checked there, not sent twice). When the Keychain can't give the book's key
+right now (locked, access refused), the Ingest page says so and nothing shows as Safe to clear: the book reads and
+writes nothing until the key reads again (it asks again every few seconds while it's used), keeps the receipts the base
+signed meanwhile in memory, and never makes a new key in its place (only a key that isn't there at all is made).
 The page asks it through `TripCheck`: every recording
 found on the dropped folder *now* (`TripScan`: a walk and a `stat` per file, nothing read whole), each file judged in the
 newest batch of that folder that has it; a file in no batch is new (sent by dropping the folder again, as a new batch); a

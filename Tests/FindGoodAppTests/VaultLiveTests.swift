@@ -1,6 +1,7 @@
 import XCTest
 import SwiftUI
 import AppKit
+import Security
 @testable import FindGoodKit
 @testable import FindGoodApp
 
@@ -214,6 +215,49 @@ final class VaultLiveTests: XCTestCase {
         try render("live-ingest-safe", width: 1440, height: 860) { VaultIngestPage(model: model, backup: backup) }
     }
 
+    /// Round 4, L4: the Keychain can't give the receipts key right now (locked, access refused): the Ingest page says so,
+    /// nothing is Safe to clear, and nothing kept is written over; once it reads again, the receipts count. Never the
+    /// real Keychain (a store in memory that fails on purpose).
+    func testAnUnreadableReceiptsKeyIsShownNotASilentEmptyBook() async throws {
+        let folder = try trip()
+        let master = temp.appendingPathComponent("RAID/RawFootage", isDirectory: true)
+        try FileManager.default.createDirectory(at: master, withIntermediateDirectories: true)
+        let receiver = IngestReceiver(masterRoot: master, libraryId: "lib_test", locationId: "loc_test")
+        let secrets = VaultMemorySecrets()
+        secrets.receiptsKeyProblem = "FindGood can't read its key for arrival receipts in the Keychain right now (locked)."
+        let link = VaultLink(defaults: defaults, secrets: secrets)
+        let book = link.clearanceBook(folder: temp.appendingPathComponent("receipts", isDirectory: true))
+        XCTAssertEqual(book.problem, secrets.receiptsKeyProblem)
+        let service = VaultIngestLive(
+            destination: { .init(endpoint: LocalUploadEndpoint(receiver: receiver), name: "Studio", route: "on this network", client: nil) },
+            stateURL: temp.appendingPathComponent("queue/queue.json"), clearance: book, deviceId: { "dev_test" }, watchConnection: false)
+        let model = VaultIngestModel(service: service)
+        model.open(folder)
+        try await wait { model.trip?.note == secrets.receiptsKeyProblem && model.transfer.phase == .attention(secrets.receiptsKeyProblem!) }
+        XCTAssertEqual(model.trip?.safe, 0, "Safe to clear without a way to check the receipts")
+        XCTAssertTrue(((try? FileManager.default.contentsOfDirectory(atPath: book.folder.path)) ?? []).isEmpty, "a receipt was written without the key")
+
+        // The Keychain reads again: the receipts the base signed meanwhile are kept and count, and the page says no more.
+        secrets.receiptsKeyProblem = nil
+        try await wait { book.problem == nil }
+        XCTAssertFalse(((try? FileManager.default.contentsOfDirectory(atPath: book.folder.path)) ?? []).isEmpty, "the receipts that came meanwhile weren't kept")
+        model.service.refresh()
+        try await wait { (model.trip?.count ?? 0) > 0 && model.trip?.safe == model.trip?.count }
+        XCTAssertFalse(model.trip?.note?.contains("Keychain") ?? false, model.trip?.note ?? "")
+    }
+
+    /// Only "not in the Keychain at all" makes a new receipts key; a locked keychain, a refusal or a damaged item never
+    /// replaces it (that would void every receipt kept).
+    func testOnlyAMissingReceiptsKeyIsMadeAgain() {
+        XCTAssertEqual(VaultKeychain.receiptsKeyRead(status: errSecItemNotFound, data: nil), .missing)
+        let key = Data(repeating: 3, count: 32)
+        XCTAssertEqual(VaultKeychain.receiptsKeyRead(status: errSecSuccess, data: key), .found(key))
+        for status in [errSecInteractionNotAllowed, errSecAuthFailed, errSecUserCanceled, errSecNotAvailable] {
+            XCTAssertNotNil(VaultKeychain.receiptsKeyRead(status: status, data: nil).failure, "status \(status) made a new key")
+        }
+        XCTAssertNotNil(VaultKeychain.receiptsKeyRead(status: errSecSuccess, data: Data(count: 5)).failure)
+    }
+
     /// The screen uses the kit's one rule (`ClearanceBook.status`): a recording whose card file changed or went after
     /// it was hashed and sent is never shown Safe to clear, receipt or not.
     func testCardFileChangedOrRemovedAfterSendingIsNotSafeToClear() async throws {
@@ -412,4 +456,8 @@ final class VaultLiveTests: XCTestCase {
         XCTAssertEqual(model.libraries.first?.needsALookCount, 0)
         XCTAssertEqual(try library.record(record.id)?.rating, 5)
     }
+}
+
+private extension VaultKeychain.ReceiptsKeyRead {
+    var failure: String? { if case .failed(let words) = self { words } else { nil } }
 }
