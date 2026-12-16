@@ -103,7 +103,7 @@ struct VaultTransferBar: View {
         case .waitingForConnection(let why):
             return [why, "Trying again every few minutes, on its own."].compactMap { $0 }.joined(separator: " ")
         case .done:
-            return "Matched file by file. Safe to clear the cards."
+            return "Matched file by file. " + IngestTrip.allSafeWords
         case .attention(let why):
             return why
         case .noBase:

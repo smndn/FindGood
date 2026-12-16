@@ -5,7 +5,7 @@ import FindGoodKit
 /// date), planned (`IngestPlanner`) and sent by the `UploadQueue` to the home base: over HTTP to the paired base, or
 /// straight into `HomeBase.shared.receiver()` when this Mac is the base. Arrival receipts go into the `ClearanceBook`.
 /// What the page shows comes from the kit's `TripCheck`: every recording on the folder now, each by
-/// `ClearanceBook.status` in its own batch; "the cards can be cleared" and Reveal in Finder only when every one of them is
+/// `ClearanceBook.status` in its own batch; "every recording found is safe to clear" and Reveal in Finder only when every one of them is
 /// Safe to clear. Dropping the folder again sends what's new on it. With no base, the folder is listed and nothing is sent.
 @MainActor final class VaultIngestLive: VaultIngestService {
     /// Where trips go, and what to call it on the page.

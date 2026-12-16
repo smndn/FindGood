@@ -368,7 +368,7 @@ The vault pages run on the real kit; made-up data only with `--vault-fixture` an
   is `IngestBundleState.derive` over the kit's `TripCheck` (each recording on the folder now, by `ClearanceBook.status`
   in its own batch: same batch, exact paths, every member's SHA-256 in the receipt, size and date on the card unchanged
   since hashing); the screen only adds waiting, sending, paused, checking, not sent and problem from the jobs. A card file
-  changed or gone is never Safe to clear; the trip line "the cards can be cleared" and Reveal in Finder show only when
+  changed or gone is never Safe to clear; the trip line "Every recording FindGood found on this folder is safe to clear" (it speaks for the folder, never the cards) and Reveal in Finder show only when
   `TripCheck.allSafe`, otherwise the bar says why (`attention`). Dropping the folder again (or Send New) sends what's new on
   it; Send Again resends a recording changed since it was sent (whole, beside the old copy) or a trip begun before pairing
   again. A new pairing (the pass's fingerprint in `Destination.key`) remakes the queue.

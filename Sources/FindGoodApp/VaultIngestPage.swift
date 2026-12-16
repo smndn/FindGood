@@ -304,7 +304,7 @@ struct VaultTripHeader: View {
         .onChange(of: trip.name) { name = trip.name }
     }
 
-    /// "Safe to clear: 188 of 220". "The cards can be cleared" and Reveal in Finder only when the kit says every recording
+    /// "Safe to clear: 188 of 220". "Every recording FindGood found on this folder is safe to clear" and Reveal in Finder only when the kit says every recording
     /// on the folder now is Safe to clear (`IngestTrip.clearable`); Reveal asks it again first.
     private var clearance: some View {
         let all = trip.clearable
@@ -320,7 +320,7 @@ struct VaultTripHeader: View {
             Meter(fraction: Double(trip.safe) / Double(max(1, trip.count)), tint: Tone.keep, height: 5)
                 .frame(width: 250)
                 .accessibilityLabel("Safe to clear")
-            Text(all ? "Every recording arrived and matched. The cards can be cleared."
+            Text(all ? IngestTrip.allSafeWords
                      : trip.notYet ?? trip.note ?? "Not every recording here is safe to clear yet. Keep the cards.")
                 .font(.system(size: 11)).foregroundStyle(Tone.muted)
                 .frame(width: 250, alignment: .leading)
