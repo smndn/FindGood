@@ -394,6 +394,45 @@ final class VaultRound3FixTests: XCTestCase {
         XCTAssertFalse(BackupCatalogue.memberOnDrive(lens1, folder: folder, verified: [other.relativePath: other]), "a file of another size counted by its name")
     }
 
+    // MARK: F10. RecordMerge corners
+
+    func testF10_AnIndexPassKeepsMemberHashesAndAnEvictedCopyStaysAway() throws {
+        let source = ClipRecord.Source(root: "/RAID", relativePath: "X4/VID_00_004.insv", byteSize: 300, modified: Date(timeIntervalSince1970: 1_790_000_000))
+        let lens0 = CaptureBundle.Member(relativePath: "X4/VID_00_004.insv", role: .primary, bytes: 300)
+        let lens1 = CaptureBundle.Member(relativePath: "X4/VID_10_004.insv", role: .lens, bytes: 280)
+        let capture = Capture360(bundle: CaptureBundle(id: lens0.relativePath, kind: .insta360, members: [lens0, lens1]))
+        var read = ClipRecord(id: "fg1-r3merge0000000000000001", source: source)
+        read.facts = capture.factsWithoutPreview(source: source)
+        let mirror = ClipLocation(at: "loc_mirrorzzzzzzzzzzzzzzzzzz", role: .original, sha256: nil, bytes: 300)
+        let raid = ClipLocation(at: "loc_raidzzzzzzzzzzzzzzzzzzzz", role: .original, sha256: String(repeating: "a", count: 64), bytes: 300, verified: Date())
+        read.locations = [mirror, raid]
+
+        // Meanwhile: an arrival wrote the member hashes; a journal's evict took the mirror copy away.
+        var now = read
+        now.facts?.capture360?.bundle.members[0].sha256 = String(repeating: "1", count: 64)
+        now.facts?.capture360?.bundle.members[1].sha256 = String(repeating: "2", count: 64)
+        now.locations = [raid]
+        // This writer: an index pass that refreshed facts (camera) and a verify pass that touched the mirror copy.
+        var mine = read
+        mine.facts?.camera = "Insta360 X4"
+        var checked = mirror
+        checked.sha256 = String(repeating: "a", count: 64)
+        checked.verified = Date()
+        mine.locations = [checked, raid]
+
+        let merged = try RecordMerge.merge(original: read, mine: mine, current: now)
+        XCTAssertEqual(merged.facts?.camera, "Insta360 X4")
+        XCTAssertEqual(merged.capture360?.bundle.members.map(\.sha256), [String(repeating: "1", count: 64), String(repeating: "2", count: 64)],
+                       "the index pass wiped the member hashes")
+        XCTAssertEqual(merged.locations?.map(\.at), [raid.at], "the evicted copy came back")
+
+        // A writer that changed the bundle itself still keeps a hash written meanwhile for a member it didn't touch.
+        var rebundled = read
+        rebundled.facts?.capture360?.bundle.members.append(.init(relativePath: "X4/LRV_00_004.lrv", role: .preview, bytes: 20))
+        let kept = try RecordMerge.merge(original: read, mine: rebundled, current: now)
+        XCTAssertEqual(kept.capture360?.bundle.members.map(\.sha256), [String(repeating: "1", count: 64), String(repeating: "2", count: 64), nil])
+    }
+
     // MARK: F13. The status probe never makes a run say "already running"
 
     func testF13_ARunWaitsOutAStatusProbe() throws {
