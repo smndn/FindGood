@@ -42,8 +42,20 @@ extension LocationRegistry {
 
     public func location(_ id: String) -> VaultLocation? { locations.first { $0.id == id } }
 
-    /// The master location (the RAID), when there is one.
-    public var master: VaultLocation? { locations.first { $0.role == .master } }
+    /// The master location (the RAID), when there is one: the master drive, never the home base that serves it.
+    public var master: VaultLocation? { locations.first { $0.role == .master && $0.kind == .volume } }
+
+    /// The home base, when the library has one (`kind` `base`, its LAN and Tailscale addresses).
+    public var base: VaultLocation? { locations.first { $0.kind == .base } }
+
+    /// The Google Drive mirror, when there is one.
+    public var drive: VaultLocation? { locations.first { $0.kind == .googleDrive } }
+
+    /// The drive location whose folder is `library`'s own (a mirror, or the base's library folder), when registered.
+    public func location(of library: Library) -> VaultLocation? {
+        let wanted = Set(VaultInit.pathForms(library.root.path))
+        return locations.first { $0.kind == .volume && $0.root.map { !Set(VaultInit.pathForms($0)).isDisjoint(with: wanted) } == true }
+    }
 
     /// Adds the location, or replaces the one with the same id.
     public mutating func upsert(_ location: VaultLocation) {

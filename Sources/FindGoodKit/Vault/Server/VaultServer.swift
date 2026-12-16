@@ -25,6 +25,12 @@ public final class VaultServer: @unchecked Sendable {
         public var journal: (any JournalApplying)?
         public var backup: (any BackupReporting)?
         public var previews: (any PreviewMaking)?
+        /// How fast each route has been on this Mac, for ordering routes (`resolve`).
+        public var routeSpeeds: RouteSpeeds = .shared
+        /// How drives are found (tests pass their own).
+        public var volumes: VolumeLookup = .system
+        /// The base's own location id, when a library's `locations.json` doesn't list the base yet.
+        public var baseLocationId = "loc_base"
         /// The biggest JSON body taken.
         public var jsonLimit: Int64 = 16 << 20
         /// The biggest upload chunk taken (chunks are 64 MB).
@@ -59,9 +65,12 @@ public final class VaultServer: @unchecked Sendable {
         service = VaultService(configuration: configuration)
     }
 
-    /// Starts listening. Returns the port (useful with port 0).
+    /// Starts listening. Returns the port (useful with port 0). First gives each library its permanent id and makes this
+    /// base the one that counts revisions in it (`Library.claimRevisions`), carrying on above the change feed of a base
+    /// from before the counter.
     @discardableResult
     public func start() async throws -> UInt16 {
+        try service.claim(floor: VaultStateMigration.run(stateFolder: configuration.stateFolder, libraries: configuration.libraries))
         let tokens = configuration.tokens
         let (host, accepts): (String?, @Sendable (String) -> Bool) = switch configuration.listen {
         case .local: ("127.0.0.1", { _ in true })
@@ -156,7 +165,8 @@ public final class VaultServer: @unchecked Sendable {
         }
         add("GET", "/v1/changes", .read) { request in
             let since = Int(request.query["since"] ?? "0") ?? 0
-            return .json(service.changes(since: since, limit: Int(request.query["limit"] ?? "") ?? 1000))
+            return .json(try service.changes(since: since, limit: Int(request.query["limit"] ?? "") ?? 1000, library: request.query["library"],
+                                             after: request.query["after"], detail: ["1", "true", "yes"].contains(request.query["detail"] ?? "")))
         }
         add("POST", "/v1/intake", .intake, limit: configuration.intakeLimit, streams: true) { request in
             try await Self.intake(request, service: service)

@@ -148,9 +148,14 @@ public final class VaultClient: VaultCalls, @unchecked Sendable {
         try await send("POST", "/v1/clips/\(Self.segment(id))/suggest", json: suggestion, as: VaultSuggestResult.self)
     }
 
-    public func changes(since: Int, limit: Int? = nil) async throws -> VaultChanges {
+    /// The change feed (see `VaultService.changes`): `library` to follow one library, `after` to go on from a long
+    /// answer, `detail` for whole records.
+    public func changes(since: Int, limit: Int? = nil, library: String? = nil, after: String? = nil, detail: Bool = false) async throws -> VaultChanges {
         var query = ["since": String(since)]
         if let limit { query["limit"] = String(limit) }
+        if let library { query["library"] = library }
+        if let after { query["after"] = after }
+        if detail { query["detail"] = "1" }
         return try await send(request("GET", "/v1/changes", query: query), as: VaultChanges.self)
     }
 

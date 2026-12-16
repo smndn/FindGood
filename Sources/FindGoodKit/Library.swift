@@ -143,12 +143,11 @@ public struct Library: Sendable {
 
     /// `sidecar: false` writes only the catalog entry: for a change no sidecar carries (`locations`, `rev`), so the
     /// files beside media are not even compared.
+    ///
+    /// On the home base's own folder (`claimRevisions`), a record whose catalog entry changed gets the library's next
+    /// revision (`write` returns it); anywhere else `rev` is written as the record has it.
     public func save(_ record: ClipRecord, sidecar: Bool) throws {
-        let data = try FileIO.encoder.encode(record)
-        if try FileIO.writeIfChanged(data, to: recordURL(record.id)) { LibraryStore.shared.saved(record, data: data, in: self) }
-        if sidecar, let copy = record.library {
-            try FileIO.writeIfChanged(try FileIO.sidecarEncoder.encode(record), to: root.appendingPathComponent(copy.relativePath + ".findgood.json"))
-        }
+        try write(record, sidecar: sidecar)
     }
 
     public var snapshotURL: URL { workspace.appendingPathComponent("catalog.snapshot.json") }

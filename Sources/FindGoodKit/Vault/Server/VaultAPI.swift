@@ -253,21 +253,35 @@ public struct VaultSuggestResult: Codable, Equatable, Sendable {
 }
 
 public struct VaultChange: Codable, Equatable, Sendable {
+    /// The library's revision of the record (`ClipRecord.rev`); 0 for one from before the base counted.
     public var rev: Int
+    /// When the base saved it.
     public var at: Date
     public var libraryId: String
     public var clipId: String
-    /// `changed`, `added`, `usage`.
+    /// `changed`, or `added` for a record from before the base counted revisions.
     public var what: String
+    /// The whole record (catalogue fields too: `rev`, `sha256`, `locations`), when asked for with `detail=1`.
+    public var record: ClipRecord?
+
+    public init(rev: Int, at: Date, libraryId: String, clipId: String, what: String, record: ClipRecord? = nil) {
+        self.rev = rev; self.at = at; self.libraryId = libraryId; self.clipId = clipId; self.what = what; self.record = record
+    }
 }
 
 public struct VaultChanges: Codable, Equatable, Sendable {
     public var since: Int
-    /// The newest revision: ask with `since` this next time.
+    /// Ask with `since` this next time (and `after`, when there's more).
     public var rev: Int
     public var changes: [VaultChange]
-    /// More waiting past `rev` of the last change here.
+    /// More waiting: ask again with `since` = `rev` and `after`.
     public var more: Bool
+    /// With `more`: where this answer stopped within revision `rev` (`<libraryId>/<clipId>`).
+    public var after: String?
+
+    public init(since: Int, rev: Int, changes: [VaultChange], more: Bool, after: String? = nil) {
+        self.since = since; self.rev = rev; self.changes = changes; self.more = more; self.after = after
+    }
 }
 
 /// Where found footage came from, sent with an intake.
@@ -373,7 +387,11 @@ public extension UploadReceiving {
 public struct VaultJournalBatch: Codable, Equatable, Sendable {
     public var deviceId: String
     public var entries: [JournalEntry]
-    public init(deviceId: String, entries: [JournalEntry]) { self.deviceId = deviceId; self.entries = entries }
+    /// The mirror's own location (`VaultLocation.id`), so a rename on it changes only its path.
+    public var locationId: String?
+    public init(deviceId: String, entries: [JournalEntry], locationId: String? = nil) {
+        self.deviceId = deviceId; self.entries = entries; self.locationId = locationId
+    }
 }
 
 public struct VaultJournalResult: Codable, Equatable, Sendable {
@@ -381,9 +399,15 @@ public struct VaultJournalResult: Codable, Equatable, Sendable {
     public var appliedThrough: Int
     /// Entries set aside for Simon (`Needs a look`), by `seq`.
     public var needsALook: [Int]
-    /// The base's revision after applying them.
+    /// The base's revision after applying them (the newest of the libraries the entries were for).
     public var rev: Int
-    public init(appliedThrough: Int, needsALook: [Int] = [], rev: Int) { self.appliedThrough = appliedThrough; self.needsALook = needsALook; self.rev = rev }
+    /// Entries newly applied, by `seq`.
+    public var applied: [Int]?
+    /// Entries refused, with why (an eviction of the only copy, a clip the base doesn't have).
+    public var refused: [RefusedEntry]?
+    public init(appliedThrough: Int, needsALook: [Int] = [], rev: Int, applied: [Int]? = nil, refused: [RefusedEntry]? = nil) {
+        self.appliedThrough = appliedThrough; self.needsALook = needsALook; self.rev = rev; self.applied = applied; self.refused = refused
+    }
 }
 
 /// Applies a mirror's journal (the mirror part implements it).
