@@ -214,6 +214,34 @@ final class VaultBaseSafetyTests: XCTestCase {
         XCTAssertEqual(seen.count, count, "the feed moved past revisions it never sent")
     }
 
+    /// The race made certain: a save has written the counter and not yet its record when a mirror asks. The feed waits
+    /// for it (or leaves it for next time), and never says it has sent a revision it hasn't.
+    func testTheFeedWaitsForASaveThatHasTakenItsNumberButNotWrittenItsRecord() throws {
+        let base = try library("base")
+        try base.claimRevisions()
+        let service = VaultService(configuration: configuration([base]))
+        let start = try service.changes(since: 0, limit: 100).rev
+        let taken = DispatchSemaphore(value: 0)
+        let root = base.root
+        Library.counterWritten = { library, _ in
+            guard library.root == root else { return }
+            taken.signal()
+            Thread.sleep(forTimeInterval: 0.4)
+        }
+        defer { Library.counterWritten = nil }
+        let written = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            let late = ClipRecord(id: "fg1-late", source: .init(root: root.path, relativePath: "r/late.mov", byteSize: 1, modified: Date()))
+            _ = try? base.write(late, sidecar: false)
+            written.signal()
+        }
+        XCTAssertEqual(taken.wait(timeout: .now() + 10), .success)
+        let page = try service.changes(since: start, limit: 100)
+        XCTAssertEqual(written.wait(timeout: .now() + 10), .success)
+        let next = try service.changes(since: page.rev, limit: 100)
+        XCTAssertTrue((page.changes + next.changes).contains { $0.clipId == "fg1-late" }, "rev \(page.rev) was promised without fg1-late")
+    }
+
     // MARK: N12. Resolve with a read token never hashes on the request path, nor writes
 
     func testResolveNeverHashesAnOriginalOnTheRequestPathOrWritesTheCatalogue() async throws {

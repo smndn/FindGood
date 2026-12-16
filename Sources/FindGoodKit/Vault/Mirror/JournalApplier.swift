@@ -195,12 +195,23 @@ public final class JournalApplier: @unchecked Sendable {
     /// The location a device's journal speaks for: the one the base maps it to, else the one its batch names, never a
     /// protected one and never one the base maps to another device. Nil when there is none: then the device can rename,
     /// evict or add nothing.
+    ///
+    /// It is only ever a location id (`loc_` and 26 letters and digits, `VaultID`): never a folder, and never turned
+    /// into one here. The base finds a place's folder only through its own `locations.json`.
     private func ownLocation(of deviceId: String, claimed: String?, protected: Set<String>) -> String? {
-        if let mapped = deviceLocations[deviceId] { return protected.contains(mapped) ? nil : mapped }
-        guard let claimed, !claimed.isEmpty, !protected.contains(claimed),
+        if let mapped = deviceLocations[deviceId] { return protected.contains(mapped) || !Self.isLocationId(mapped) ? nil : mapped }
+        guard let claimed, Self.isLocationId(claimed), !protected.contains(claimed),
               !deviceLocations.contains(where: { $0.key != deviceId && $0.value == claimed }) else { return nil }
         return claimed
     }
+
+    /// A location id as FindGood makes them (`VaultID.make("loc")`).
+    static func isLocationId(_ id: String) -> Bool { VaultID.isValid(id, prefix: "loc") }
+
+    /// The `source.root` of a clip the base knows only from a mirror's `addClip`: names the mirror's location, and is
+    /// no path (it doesn't start with "/"), so nothing on the base is ever read through it. `markArrived` gives the
+    /// clip the filed file as its source once its trip arrives.
+    static func roadRoot(_ locationId: String) -> String { "mirror:" + locationId }
 
     /// Who made a change the applier knows of: a mirror's device id (`dev_…`), or this for the base itself (Simon in
     /// FindGood, a classifier run, anything not from a journal, including a change the applier only noticed).
@@ -908,6 +919,10 @@ public final class JournalApplier: @unchecked Sendable {
             result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "Cannot evict from master location \(locationId) (the master, a backup or the base)."))
             return
         }
+        guard Self.isLocationId(locationId) else {
+            result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "\(locationId.prefix(80)) isn't a location id."))
+            return
+        }
         guard let own, locationId == own else {
             result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "A mirror can only evict its own copy, and \(locationId) isn't this mirror's."))
             return
@@ -937,6 +952,7 @@ public final class JournalApplier: @unchecked Sendable {
 
     /// A clip the mirror met on the road: only ever its own copy (`own`), never a master, backup or another mirror's.
     /// It never ends "only copy" (only the base's arrival or verify does), and never gives an existing record its hash.
+    /// A new record's source is `roadRoot` (no path on the base): the base serves nothing for it until it arrives.
     private func applyAddClip(
         _ location: ClipLocation,
         entry: JournalEntry,
@@ -961,7 +977,7 @@ public final class JournalApplier: @unchecked Sendable {
             try store.commit(existing)
         } else {
             let source = ClipRecord.Source(
-                root: location.at,
+                root: Self.roadRoot(location.at),
                 relativePath: location.path ?? entry.clipId,
                 byteSize: location.bytes ?? 0,
                 modified: location.verified ?? stampDate

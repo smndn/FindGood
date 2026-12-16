@@ -379,8 +379,11 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
 
     // MARK: Files
 
-    /// The clip's file on this base: the library copy, else the source. Only a regular media file whose real path (every
-    /// symlink followed) is inside its root. A path that leads outside is refused (403), never read.
+    /// The clip's file on this base, only ever from the library's own places: the library copy (in the library's folder),
+    /// else the source, else a copy the record lists, each only when it lies in the library's folder or in a drive its
+    /// `locations.json` registers that is attached here (`servableRoots`). A record's paths are never trusted as places:
+    /// a source root anywhere else (a mirror's `addClip` never makes one, but an older build could) is refused (403),
+    /// and so is a path that leads outside. Only a regular media file whose real path (every symlink followed) is inside.
     func originalFile(_ record: ClipRecord, entry: Entry) throws -> URL {
         var escaped = false
         func check(_ root: URL, _ relative: String?) -> URL? {
@@ -392,9 +395,33 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
             return url
         }
         if let file = check(entry.library.root, record.library?.relativePath) { return file }
-        if let file = check(URL(fileURLWithPath: record.source.root, isDirectory: true), record.source.relativePath) { return file }
-        if escaped { throw VaultError.forbidden("That clip's path leads outside its library, so it isn't sent.") }
+        let places = servableRoots(entry)
+        if record.source.root.hasPrefix("/") {
+            let sourceRoot = URL(fileURLWithPath: record.source.root, isDirectory: true)
+            if let file = check(sourceRoot, record.source.relativePath) {
+                if places.contains(where: { Self.isInside(file, $0.root) }) { return file }
+                escaped = true
+            }
+        }
+        for place in places {
+            guard let location = place.location, record.location(at: location.id, role: .original) != nil else { continue }
+            if let file = check(place.root, location.relativePath(for: record)) { return file }
+        }
+        if escaped { throw VaultError.forbidden("That clip's file isn't in its library or on a drive the library lists, so it isn't sent.") }
         throw VaultError.notFound("\(record.source.filename) isn't on this base's drives right now.")
+    }
+
+    /// The folders a clip's file may be sent from: the library's own folder, and each drive location its
+    /// `locations.json` lists that is attached here now (the master, a mirror plugged into the base), found by the
+    /// registry alone.
+    func servableRoots(_ entry: Entry) -> [(location: VaultLocation?, root: URL)] {
+        [(nil, entry.library.root)] + entry.registry.attached(volumes: configuration.volumes).map { (Optional($0.location), $0.root) }
+    }
+
+    /// `file` (a real path) is inside `root`'s real place.
+    static func isInside(_ file: URL, _ root: URL) -> Bool {
+        guard let realRoot = GoodJunkWorker.realPath(root) else { return false }
+        return file.path.hasPrefix(realRoot.hasSuffix("/") ? realRoot : realRoot + "/")
     }
 
     /// `relative` under `root` when its real place is inside the root's real place and it's a media file; else nil.
@@ -659,6 +686,10 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
     /// `since` is compared with each library's own revisions. A record from before the base counted has revision 0, so
     /// `since` 0 lists every record. A long answer goes on from `after` (the last change's library and clip) at the
     /// same `since`. `detail` puts each record in the answer, whole, so a mirror needs no second call.
+    ///
+    /// Never skips a revision: each library's newest revision whose record is written (`committedRevision`, the counter
+    /// read under the catalog's lock) is read *before* its records, and nothing past it is sent or promised. A record
+    /// saved meanwhile comes with the next ask.
     public func changes(since: Int, limit: Int, library key: String? = nil, after: String? = nil, detail: Bool = false) throws -> VaultChanges {
         let chosen = try key.map { [try entry($0)] } ?? entries
         let limit = min(max(limit, 1), detail ? 500 : 5000)
@@ -669,9 +700,12 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
         var all: [(rev: Int, record: ClipRecord, entry: Entry)] = []
         var latest = 0
         for entry in chosen where FileManager.default.fileExists(atPath: entry.library.root.path) {
-            latest = max(latest, entry.library.latestRevision())
+            let committed = entry.library.committedRevision()
+            latest = max(latest, committed)
             for record in entry.library.loadRecords() {
                 let rev = record.rev ?? 0
+                // Saved after the counter was read: it comes next time, with every revision before it.
+                guard rev <= committed else { continue }
                 let take = rev > since || (rev == since && (mark.map { (entry.id, record.id) > $0 } ?? (since <= 0)))
                 if take { all.append((rev, record, entry)) }
             }

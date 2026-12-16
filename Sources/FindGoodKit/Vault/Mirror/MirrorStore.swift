@@ -199,10 +199,12 @@ public final class FileMirrorRecordStore: MirrorRecordStore, @unchecked Sendable
         }
     }
 
+    /// The newest revision whose record is written (`Library.committedRevision`): read it before the records, and a
+    /// record saved in between is never skipped.
     public func latestRev() throws -> Int {
         try lock.withLock {
             try migrateLocked()
-            return library.latestRevision()
+            return library.committedRevision()
         }
     }
 

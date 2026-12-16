@@ -76,10 +76,11 @@ public final class DirectTransport: MirrorTransport, @unchecked Sendable {
     }
 
     /// Records newer than `rev` (every record for `rev` 0, as the base's feed gives them), with the master's registry.
+    /// The newest revision is read first and nothing past it is sent, so a record saved meanwhile is never skipped.
     public func fetchChanges(since rev: Int) async throws -> ChangeFeed {
-        let all = try masterStore.all()
         let latest = try masterStore.latestRev()
-        let newer = all.filter { rev <= 0 || $0.rev > rev }.sorted { ($0.rev, $0.id) < ($1.rev, $1.id) }
+        let all = try masterStore.all()
+        let newer = all.filter { (rev <= 0 || $0.rev > rev) && $0.rev <= latest }.sorted { ($0.rev, $0.id) < ($1.rev, $1.id) }
         let registry = try? masterLibrary.locations()
         return ChangeFeed(changes: newer, latestRev: max(rev, latest), locations: registry?.locations.isEmpty == false ? registry?.locations : nil)
     }

@@ -194,16 +194,16 @@ final class VaultMirrorTests: XCTestCase {
         let base = try makeLibrary("base-idempotent")
         let store = FileMirrorRecordStore(library: base)
         let clip = makeClip(id: "fg1-1", tags: ["initial"], review: .keep, rating: 3, rev: 1, locations: [
-            ClipLocation(at: "loc_master", role: .original, sha256: "hash1", bytes: 1000, verified: Date()),
-            ClipLocation(at: "loc_mirror", role: .original, sha256: "hash1", bytes: 1000, verified: Date())
+            ClipLocation(at: "loc_masterzzzzzzzzzzzzzzzzzzzz", role: .original, sha256: "hash1", bytes: 1000, verified: Date()),
+            ClipLocation(at: "loc_mirrorzzzzzzzzzzzzzzzzzzzz", role: .original, sha256: "hash1", bytes: 1000, verified: Date())
         ])
         try store.put(clip)
 
         let applier = JournalApplier(
             library: base,
             store: store,
-            masterLocationIds: ["loc_master"],
-            deviceLocations: ["dev_m": "loc_mirror"]
+            masterLocationIds: ["loc_masterzzzzzzzzzzzzzzzzzzzz"],
+            deviceLocations: ["dev_m": "loc_mirrorzzzzzzzzzzzzzzzzzzzz"]
         )
 
         let entries: [JournalEntry] = [
@@ -352,59 +352,59 @@ final class VaultMirrorTests: XCTestCase {
 
         // Only copy on mirror (unverified master or no master).
         try store.put(makeClip(id: "fg1-only", sha256: hash, locations: [
-            ClipLocation(at: "loc_mirror", role: .original, sha256: hash, bytes: 500, verified: Date())
+            ClipLocation(at: "loc_mirrorzzzzzzzzzzzzzzzzzzzz", role: .original, sha256: hash, bytes: 500, verified: Date())
         ], onlyCopy: true))
 
         // Master present but unverified -> still refused!
         try store.put(makeClip(id: "fg1-unverified", sha256: hash, locations: [
-            ClipLocation(at: "loc_master", role: .original, sha256: hash, bytes: 500, verified: nil),
-            ClipLocation(at: "loc_mirror", role: .original, sha256: hash, bytes: 500, verified: Date())
+            ClipLocation(at: "loc_masterzzzzzzzzzzzzzzzzzzzz", role: .original, sha256: hash, bytes: 500, verified: nil),
+            ClipLocation(at: "loc_mirrorzzzzzzzzzzzzzzzzzzzz", role: .original, sha256: hash, bytes: 500, verified: Date())
         ]))
 
         // Master verified with DIFFERENT sha256 -> still refused!
         try store.put(makeClip(id: "fg1-mismatch", sha256: hash, locations: [
-            ClipLocation(at: "loc_master", role: .original, sha256: wrongHash, bytes: 500, verified: Date()),
-            ClipLocation(at: "loc_mirror", role: .original, sha256: hash, bytes: 500, verified: Date())
+            ClipLocation(at: "loc_masterzzzzzzzzzzzzzzzzzzzz", role: .original, sha256: wrongHash, bytes: 500, verified: Date()),
+            ClipLocation(at: "loc_mirrorzzzzzzzzzzzzzzzzzzzz", role: .original, sha256: hash, bytes: 500, verified: Date())
         ]))
 
         // Master verified with MATCHING sha256 -> allowed!
         try store.put(makeClip(id: "fg1-safe", sha256: hash, locations: [
-            ClipLocation(at: "loc_master", role: .original, sha256: hash, bytes: 500, verified: Date()),
-            ClipLocation(at: "loc_mirror", role: .original, sha256: hash, bytes: 500, verified: Date())
+            ClipLocation(at: "loc_masterzzzzzzzzzzzzzzzzzzzz", role: .original, sha256: hash, bytes: 500, verified: Date()),
+            ClipLocation(at: "loc_mirrorzzzzzzzzzzzzzzzzzzzz", role: .original, sha256: hash, bytes: 500, verified: Date())
         ]))
 
-        let applier = JournalApplier(library: base, store: store, masterLocationIds: ["loc_master"])
+        let applier = JournalApplier(library: base, store: store, masterLocationIds: ["loc_masterzzzzzzzzzzzzzzzzzzzz"])
         let res = try applier.apply(entries: [
-            JournalEntry(seq: 1, stamp: VaultStamp(ms: 100, counter: 0, device: "dev_m"), libraryId: "lib_1", clipId: "fg1-only", baseRev: 1, op: .evictLocal(locationId: "loc_mirror")),
-            JournalEntry(seq: 2, stamp: VaultStamp(ms: 101, counter: 0, device: "dev_m"), libraryId: "lib_1", clipId: "fg1-unverified", baseRev: 1, op: .evictLocal(locationId: "loc_mirror")),
-            JournalEntry(seq: 3, stamp: VaultStamp(ms: 102, counter: 0, device: "dev_m"), libraryId: "lib_1", clipId: "fg1-mismatch", baseRev: 1, op: .evictLocal(locationId: "loc_mirror")),
-            JournalEntry(seq: 4, stamp: VaultStamp(ms: 103, counter: 0, device: "dev_m"), libraryId: "lib_1", clipId: "fg1-safe", baseRev: 1, op: .evictLocal(locationId: "loc_mirror"))
-        ], from: "dev_m", mirrorLocationId: "loc_mirror")
+            JournalEntry(seq: 1, stamp: VaultStamp(ms: 100, counter: 0, device: "dev_m"), libraryId: "lib_1", clipId: "fg1-only", baseRev: 1, op: .evictLocal(locationId: "loc_mirrorzzzzzzzzzzzzzzzzzzzz")),
+            JournalEntry(seq: 2, stamp: VaultStamp(ms: 101, counter: 0, device: "dev_m"), libraryId: "lib_1", clipId: "fg1-unverified", baseRev: 1, op: .evictLocal(locationId: "loc_mirrorzzzzzzzzzzzzzzzzzzzz")),
+            JournalEntry(seq: 3, stamp: VaultStamp(ms: 102, counter: 0, device: "dev_m"), libraryId: "lib_1", clipId: "fg1-mismatch", baseRev: 1, op: .evictLocal(locationId: "loc_mirrorzzzzzzzzzzzzzzzzzzzz")),
+            JournalEntry(seq: 4, stamp: VaultStamp(ms: 103, counter: 0, device: "dev_m"), libraryId: "lib_1", clipId: "fg1-safe", baseRev: 1, op: .evictLocal(locationId: "loc_mirrorzzzzzzzzzzzzzzzzzzzz"))
+        ], from: "dev_m", mirrorLocationId: "loc_mirrorzzzzzzzzzzzzzzzzzzzz")
 
         XCTAssertEqual(res.refused.map(\.clipId), ["fg1-only", "fg1-unverified", "fg1-mismatch"])
         XCTAssertEqual(res.applied, [4])
 
         // Refused clips still keep their mirror location; safe clip lost only the mirror location.
-        XCTAssertTrue(try store.get(clipId: "fg1-only")!.locations.contains(where: { $0.at == "loc_mirror" }))
-        XCTAssertTrue(try store.get(clipId: "fg1-unverified")!.locations.contains(where: { $0.at == "loc_mirror" }))
-        XCTAssertTrue(try store.get(clipId: "fg1-mismatch")!.locations.contains(where: { $0.at == "loc_mirror" }))
+        XCTAssertTrue(try store.get(clipId: "fg1-only")!.locations.contains(where: { $0.at == "loc_mirrorzzzzzzzzzzzzzzzzzzzz" }))
+        XCTAssertTrue(try store.get(clipId: "fg1-unverified")!.locations.contains(where: { $0.at == "loc_mirrorzzzzzzzzzzzzzzzzzzzz" }))
+        XCTAssertTrue(try store.get(clipId: "fg1-mismatch")!.locations.contains(where: { $0.at == "loc_mirrorzzzzzzzzzzzzzzzzzzzz" }))
         let safeLocs = try store.get(clipId: "fg1-safe")!.locations
-        XCTAssertEqual(safeLocs.map(\.at), ["loc_master"])
+        XCTAssertEqual(safeLocs.map(\.at), ["loc_masterzzzzzzzzzzzzzzzzzzzz"])
 
         // addClip marks onlyCopy until markArrived adds the verified master location.
         let fixedDate = Date(timeIntervalSince1970: 1_790_000_000)
-        let roadLoc = ClipLocation(at: "loc_mirror", path: "JUN-26/SYD/IMG_99.MOV", role: .original, sha256: hash, bytes: 999, verified: fixedDate)
+        let roadLoc = ClipLocation(at: "loc_mirrorzzzzzzzzzzzzzzzzzzzz", path: "JUN-26/SYD/IMG_99.MOV", role: .original, sha256: hash, bytes: 999, verified: fixedDate)
         _ = try applier.apply(entries: [
             JournalEntry(seq: 5, stamp: VaultStamp(ms: 104, counter: 0, device: "dev_m"), libraryId: "lib_1", clipId: "fg1-road", baseRev: nil, op: .addClip(roadLoc)),
             JournalEntry(seq: 6, stamp: VaultStamp(ms: 105, counter: 0, device: "dev_m"), libraryId: "lib_1", clipId: "fg1-safe", baseRev: 1, op: .requestDelete(reason: "blurry"))
-        ], from: "dev_m", mirrorLocationId: "loc_mirror")
+        ], from: "dev_m", mirrorLocationId: "loc_mirrorzzzzzzzzzzzzzzzzzzzz")
 
         let road = try XCTUnwrap(try store.get(clipId: "fg1-road"))
         XCTAssertTrue(road.onlyCopy)
         XCTAssertEqual(road.locations, [roadLoc])
 
         // Arrival receipt clears onlyCopy.
-        let masterLoc = ClipLocation(at: "loc_master", path: "JUN-26/SYD/IMG_99.MOV", role: .original, sha256: hash, bytes: 999, verified: Date())
+        let masterLoc = ClipLocation(at: "loc_masterzzzzzzzzzzzzzzzzzzzz", path: "JUN-26/SYD/IMG_99.MOV", role: .original, sha256: hash, bytes: 999, verified: Date())
         try applier.markArrived(clipId: "fg1-road", masterLocation: masterLoc)
         XCTAssertFalse(try XCTUnwrap(try store.get(clipId: "fg1-road")).onlyCopy)
 
@@ -423,8 +423,8 @@ final class VaultMirrorTests: XCTestCase {
         let store = FileMirrorRecordStore(library: base)
         let originalRel = "MAY-26/BOM-KUL/iPhone/IMG_0001.MOV"
         var clip = makeClip(id: "fg1-ren", relativePath: originalRel, locations: [
-            ClipLocation(at: "loc_master", path: nil, role: .original, sha256: "h1", bytes: 1000, verified: Date()),
-            ClipLocation(at: "loc_mirror", path: originalRel, role: .original, sha256: "h1", bytes: 1000, verified: Date())
+            ClipLocation(at: "loc_masterzzzzzzzzzzzzzzzzzzzz", path: nil, role: .original, sha256: "h1", bytes: 1000, verified: Date()),
+            ClipLocation(at: "loc_mirrorzzzzzzzzzzzzzzzzzzzz", path: originalRel, role: .original, sha256: "h1", bytes: 1000, verified: Date())
         ])
         clip.record.library = ClipRecord.LibraryCopy(relativePath: originalRel, copiedAt: Date(timeIntervalSince1970: 1_790_000_000))
         try store.put(clip)
@@ -432,8 +432,8 @@ final class VaultMirrorTests: XCTestCase {
         let applier = JournalApplier(
             library: base,
             store: store,
-            masterLocationIds: ["loc_master"],
-            deviceLocations: ["dev_m": "loc_mirror"]
+            masterLocationIds: ["loc_masterzzzzzzzzzzzzzzzzzzzz"],
+            deviceLocations: ["dev_m": "loc_mirrorzzzzzzzzzzzzzzzzzzzz"]
         )
 
         let renamedRel = "MAY-26/BOM-KUL/iPhone/WING_TAKEOFF.MOV"
@@ -451,8 +451,8 @@ final class VaultMirrorTests: XCTestCase {
         let updated = try XCTUnwrap(try store.get(clipId: "fg1-ren"))
         XCTAssertEqual(updated.record.source.relativePath, originalRel, "source.relativePath must not change")
         XCTAssertEqual(updated.record.library?.relativePath, originalRel, "master library copy path must not change")
-        let masterLoc = updated.locations.first(where: { $0.at == "loc_master" })
-        let mirrorLoc = updated.locations.first(where: { $0.at == "loc_mirror" })
+        let masterLoc = updated.locations.first(where: { $0.at == "loc_masterzzzzzzzzzzzzzzzzzzzz" })
+        let mirrorLoc = updated.locations.first(where: { $0.at == "loc_mirrorzzzzzzzzzzzzzzzzzzzz" })
         XCTAssertNil(masterLoc?.path, "master location path must not change")
         XCTAssertEqual(mirrorLoc?.path, renamedRel, "only the mirror location path should change")
     }
@@ -469,11 +469,11 @@ final class VaultMirrorTests: XCTestCase {
 
         let masterStore = FileMirrorRecordStore(library: master)
         let heldClip = makeClip(id: "fg1-held", relativePath: heldPath, tags: ["wing"], review: .keep, rev: 1, sha256: heldHash, locations: [
-            ClipLocation(at: "loc_master", role: .original, sha256: heldHash, bytes: 10, verified: Date()),
-            ClipLocation(at: "loc_mirror", role: .original, sha256: heldHash, bytes: 10, verified: Date())
+            ClipLocation(at: "loc_masterzzzzzzzzzzzzzzzzzzzz", role: .original, sha256: heldHash, bytes: 10, verified: Date()),
+            ClipLocation(at: "loc_mirrorzzzzzzzzzzzzzzzzzzzz", role: .original, sha256: heldHash, bytes: 10, verified: Date())
         ])
         let remoteClip = makeClip(id: "fg1-remote", relativePath: remoteOnlyPath, tags: ["cabin"], review: .keep, rev: 2, sha256: "bbbb", locations: [
-            ClipLocation(at: "loc_master", role: .original, sha256: "bbbb", bytes: 20, verified: Date())
+            ClipLocation(at: "loc_masterzzzzzzzzzzzzzzzzzzzz", role: .original, sha256: "bbbb", bytes: 20, verified: Date())
         ])
         try masterStore.put(heldClip)
         try masterStore.put(remoteClip)
@@ -481,19 +481,19 @@ final class VaultMirrorTests: XCTestCase {
         let transport = DirectTransport(
             masterLibrary: master,
             masterStore: masterStore,
-            masterLocationIds: ["loc_master"],
-            deviceLocations: ["dev_m": "loc_mirror"]
+            masterLocationIds: ["loc_masterzzzzzzzzzzzzzzzzzzzz"],
+            deviceLocations: ["dev_m": "loc_mirrorzzzzzzzzzzzzzzzzzzzz"]
         )
 
         let sync = MirrorSync(
             mirrorLibrary: mirror,
             libraryId: "lib_1",
-            locationId: "loc_mirror",
+            locationId: "loc_mirrorzzzzzzzzzzzzzzzzzzzz",
             deviceId: "dev_m"
         )
         try sync.stateStore.save(MirrorState(
             libraryId: "lib_1",
-            locationId: "loc_mirror",
+            locationId: "loc_mirrorzzzzzzzzzzzzzzzzzzzz",
             deviceId: "dev_m",
             lastBaseRev: 0,
             heldClips: [
@@ -560,14 +560,14 @@ final class VaultMirrorTests: XCTestCase {
     func testPlannerRespectsBudgetOrderingAndNeverEvictsOnlyCopy() throws {
         let hash = String(repeating: "c", count: 64)
         let masterAndMirror = [
-            ClipLocation(at: "loc_master", role: .original, sha256: hash, bytes: 400, verified: Date()),
-            ClipLocation(at: "loc_mirror", role: .original, sha256: hash, bytes: 400, verified: Date())
+            ClipLocation(at: "loc_masterzzzzzzzzzzzzzzzzzzzz", role: .original, sha256: hash, bytes: 400, verified: Date()),
+            ClipLocation(at: "loc_mirrorzzzzzzzzzzzzzzzzzzzz", role: .original, sha256: hash, bytes: 400, verified: Date())
         ]
         let masterOnly = [
-            ClipLocation(at: "loc_master", role: .original, sha256: hash, bytes: 400, verified: Date())
+            ClipLocation(at: "loc_masterzzzzzzzzzzzzzzzzzzzz", role: .original, sha256: hash, bytes: 400, verified: Date())
         ]
         let mirrorOnly = [
-            ClipLocation(at: "loc_mirror", role: .original, sha256: hash, bytes: 300, verified: Date())
+            ClipLocation(at: "loc_mirrorzzzzzzzzzzzzzzzzzzzz", role: .original, sha256: hash, bytes: 300, verified: Date())
         ]
 
         // 1. Only-copy clip on mirror from ANOTHER trip: does NOT match rule, MUST stay protected and count toward budget (300 bytes).
@@ -625,7 +625,7 @@ final class VaultMirrorTests: XCTestCase {
         let plan = planner.plan(
             rule: rule,
             records: [onlyCopyClip, unwantedHeld, bestLong, lowerQuality, bestShort, timelapse, filteredOut],
-            mirrorLocationId: "loc_mirror",
+            mirrorLocationId: "loc_mirrorzzzzzzzzzzzzzzzzzzzz",
             filter: { $0.classification?.kind != .talkingToCamera }
         )
 
@@ -648,10 +648,10 @@ final class VaultMirrorTests: XCTestCase {
         let (_, sourceHash) = try writeMedia(payload, to: master, relativePath: rel)
 
         let clip = makeClip(id: "fg1-corrupt", relativePath: rel, byteSize: Int64(payload.count), review: .keep, sha256: sourceHash, locations: [
-            ClipLocation(at: "loc_master", role: .original, sha256: sourceHash, bytes: Int64(payload.count), verified: Date())
+            ClipLocation(at: "loc_masterzzzzzzzzzzzzzzzzzzzz", role: .original, sha256: sourceHash, bytes: Int64(payload.count), verified: Date())
         ])
 
-        let filler = MirrorFiller(mirrorLibrary: mirror, mirrorLocationId: "loc_mirror", chunkSize: 4096)
+        let filler = MirrorFiller(mirrorLibrary: mirror, mirrorLocationId: "loc_mirrorzzzzzzzzzzzzzzzzzzzz", chunkSize: 4096)
         // Flip one byte in the .partial file after F_FULLFSYNC and before read-back SHA-256 verification.
         filler.beforeVerifyPartial = { partialURL in
             let handle = try FileHandle(forUpdating: partialURL)
@@ -661,7 +661,7 @@ final class VaultMirrorTests: XCTestCase {
         }
 
         let plan = MirrorPlan(toAdd: [clip])
-        let result = try await filler.execute(plan: plan, sources: ["loc_master": master.root], libraryId: "lib_1", deviceId: "dev_m")
+        let result = try await filler.execute(plan: plan, sources: ["loc_masterzzzzzzzzzzzzzzzzzzzz": master.root], libraryId: "lib_1", deviceId: "dev_m")
 
         XCTAssertEqual(result.copied, [])
         XCTAssertEqual(result.failed.count, 1)
@@ -686,10 +686,10 @@ final class VaultMirrorTests: XCTestCase {
         let (_, sourceHash) = try writeMedia(payload, to: master, relativePath: rel)
 
         let clip = makeClip(id: "fg1-big", relativePath: rel, byteSize: Int64(payload.count), review: .keep, sha256: sourceHash, locations: [
-            ClipLocation(at: "loc_master", role: .original, sha256: sourceHash, bytes: Int64(payload.count), verified: Date())
+            ClipLocation(at: "loc_masterzzzzzzzzzzzzzzzzzzzz", role: .original, sha256: sourceHash, bytes: Int64(payload.count), verified: Date())
         ])
 
-        let filler = MirrorFiller(mirrorLibrary: mirror, mirrorLocationId: "loc_mirror", chunkSize: 4096)
+        let filler = MirrorFiller(mirrorLibrary: mirror, mirrorLocationId: "loc_mirrorzzzzzzzzzzzzzzzzzzzz", chunkSize: 4096)
         let plan = MirrorPlan(toAdd: [clip])
 
         final class Box: @unchecked Sendable {
@@ -699,7 +699,7 @@ final class VaultMirrorTests: XCTestCase {
         let box = Box()
 
         let task = Task<FillResult, Error> {
-            try await filler.execute(plan: plan, sources: ["loc_master": master.root], libraryId: "lib_1", deviceId: "dev_m") { event in
+            try await filler.execute(plan: plan, sources: ["loc_masterzzzzzzzzzzzzzzzzzzzz": master.root], libraryId: "lib_1", deviceId: "dev_m") { event in
                 if case .copyProgress = event {
                     box.sawProgress = true
                     box.task?.cancel()
@@ -732,11 +732,11 @@ final class VaultMirrorTests: XCTestCase {
         let (_, sourceHash) = try writeMedia(payload, to: master, relativePath: rel)
 
         let clip = makeClip(id: "fg1-good", relativePath: rel, byteSize: Int64(payload.count), review: .keep, sha256: sourceHash, locations: [
-            ClipLocation(at: "loc_master", role: .original, sha256: sourceHash, bytes: Int64(payload.count), verified: Date())
+            ClipLocation(at: "loc_masterzzzzzzzzzzzzzzzzzzzz", role: .original, sha256: sourceHash, bytes: Int64(payload.count), verified: Date())
         ])
 
-        let filler = MirrorFiller(mirrorLibrary: mirror, mirrorLocationId: "loc_mirror")
-        let fillRes = try await filler.execute(plan: MirrorPlan(toAdd: [clip]), sources: ["loc_master": master.root], libraryId: "lib_1", deviceId: "dev_m")
+        let filler = MirrorFiller(mirrorLibrary: mirror, mirrorLocationId: "loc_mirrorzzzzzzzzzzzzzzzzzzzz")
+        let fillRes = try await filler.execute(plan: MirrorPlan(toAdd: [clip]), sources: ["loc_masterzzzzzzzzzzzzzzzzzzzz": master.root], libraryId: "lib_1", deviceId: "dev_m")
         XCTAssertEqual(fillRes.copied, ["fg1-good"])
 
         let destURL = mirror.root.appendingPathComponent(rel)
@@ -751,15 +751,15 @@ final class VaultMirrorTests: XCTestCase {
         let (existingURL, _) = try writeMedia(existingBytes, to: mirror, relativePath: conflictRel)
         let (_, otherHash) = try writeMedia(Data("different source bytes".utf8), to: master, relativePath: conflictRel)
         let conflictClip = makeClip(id: "fg1-conflict", relativePath: conflictRel, byteSize: 22, review: .keep, sha256: otherHash, locations: [
-            ClipLocation(at: "loc_master", role: .original, sha256: otherHash, bytes: 22, verified: Date())
+            ClipLocation(at: "loc_masterzzzzzzzzzzzzzzzzzzzz", role: .original, sha256: otherHash, bytes: 22, verified: Date())
         ])
-        let conflictRes = try await filler.execute(plan: MirrorPlan(toAdd: [conflictClip]), sources: ["loc_master": master.root])
+        let conflictRes = try await filler.execute(plan: MirrorPlan(toAdd: [conflictClip]), sources: ["loc_masterzzzzzzzzzzzzzzzzzzzz": master.root])
         XCTAssertEqual(conflictRes.failed.count, 1)
         XCTAssertEqual(try Data(contentsOf: existingURL), existingBytes, "Existing different file must never be overwritten")
 
         // Eviction refused when only copy.
         let onlyCopyVersion = makeClip(id: "fg1-good", relativePath: rel, byteSize: Int64(payload.count), review: .keep, sha256: sourceHash, locations: [
-            ClipLocation(at: "loc_mirror", role: .original, sha256: sourceHash, bytes: Int64(payload.count), verified: Date())
+            ClipLocation(at: "loc_mirrorzzzzzzzzzzzzzzzzzzzz", role: .original, sha256: sourceHash, bytes: Int64(payload.count), verified: Date())
         ], onlyCopy: true)
         let refusedEvict = try filler.evict(clip: onlyCopyVersion)
         if case .refused = refusedEvict {
@@ -771,8 +771,8 @@ final class VaultMirrorTests: XCTestCase {
 
         // Eviction succeeds via FileManager.trashItem when another verified copy matches SHA-256.
         let safeVersion = makeClip(id: "fg1-good", relativePath: rel, byteSize: Int64(payload.count), review: .keep, sha256: sourceHash, locations: [
-            ClipLocation(at: "loc_master", role: .original, sha256: sourceHash, bytes: Int64(payload.count), verified: Date()),
-            ClipLocation(at: "loc_mirror", role: .original, sha256: sourceHash, bytes: Int64(payload.count), verified: Date())
+            ClipLocation(at: "loc_masterzzzzzzzzzzzzzzzzzzzz", role: .original, sha256: sourceHash, bytes: Int64(payload.count), verified: Date()),
+            ClipLocation(at: "loc_mirrorzzzzzzzzzzzzzzzzzzzz", role: .original, sha256: sourceHash, bytes: Int64(payload.count), verified: Date())
         ])
         let evicted = try filler.evict(clip: safeVersion)
         if case .evicted(let trashed) = evicted {

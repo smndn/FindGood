@@ -68,9 +68,16 @@ public final class VaultServer: @unchecked Sendable {
     /// Starts listening. Returns the port (useful with port 0). First gives each library its permanent id and makes this
     /// base the one that counts revisions in it (`Library.claimRevisions`), carrying on above the change feed of a base
     /// from before the counter.
+    ///
+    /// A library it can't claim (its `revision.json` can't be read, say) stops it before it listens, with the plain words
+    /// (`VaultError` code `cant_start`): a base that went on without counting would never tell mirrors what changed.
     @discardableResult
     public func start() async throws -> UInt16 {
-        try service.claim(floor: VaultStateMigration.run(stateFolder: configuration.stateFolder, libraries: configuration.libraries))
+        do {
+            try service.claim(floor: VaultStateMigration.run(stateFolder: configuration.stateFolder, libraries: configuration.libraries))
+        } catch {
+            throw VaultError(status: 503, code: "cant_start", message: (error as? LocalizedError)?.errorDescription ?? "\(error)")
+        }
         let tokens = configuration.tokens
         let (host, accepts): (String?, @Sendable (String) -> Bool) = switch configuration.listen {
         case .local: ("127.0.0.1", { _ in true })

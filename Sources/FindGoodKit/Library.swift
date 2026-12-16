@@ -358,6 +358,35 @@ enum FileIO {
         try data.write(to: url, options: .atomic)
     }
 
+    /// As `writeAtomically`, and flushed to the disk (`F_FULLFSYNC`) before it is moved into place, then the folder too:
+    /// after a power cut the file holds the old bytes or the new ones, never a cut-off mix.
+    static func writeDurably(_ data: Data, to url: URL) throws {
+        let folder = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let scratch = folder.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        func failed(_ what: String) -> FindGoodError { .invalid("FindGood couldn't \(what) \(url.path): \(String(cString: strerror(errno))).") }
+        let fd = open(scratch.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
+        guard fd >= 0 else { throw failed("write") }
+        var moved = false
+        defer { if !moved { unlink(scratch.path) } }
+        do {
+            defer { close(fd) }
+            try data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                var done = 0
+                while done < bytes.count {
+                    let wrote = write(fd, bytes.baseAddress! + done, bytes.count - done)
+                    if wrote < 0 { if errno == EINTR { continue }; throw failed("write") }
+                    done += wrote
+                }
+            }
+            guard fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0 else { throw failed("flush") }
+        }
+        guard rename(scratch.path, url.path) == 0 else { throw failed("save") }
+        moved = true
+        let folderFD = open(folder.path, O_RDONLY | O_CLOEXEC)
+        if folderFD >= 0 { _ = fsync(folderFD); close(folderFD) }
+    }
+
     /// As `writeAtomically`, unless the file already holds exactly these bytes: then nothing is written, so its date,
     /// its folder's date (which CutGood watches) and every watch on it stay quiet. True when it wrote.
     @discardableResult
