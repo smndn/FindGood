@@ -412,6 +412,58 @@ final class VaultServerSafetyTests: XCTestCase {
         return url
     }
 
+    func testIntakeNeverWritesThroughALinkedFolder() async throws {
+        let outside = folder.appendingPathComponent("outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: overlay.root.appendingPathComponent("Found"), withDestinationURL: outside)
+        let file = try found("Clip.mov", seed: 1)
+        do { _ = try await server.service.intake(file: file, provenance: VaultIntakeProvenance(fileName: "Clip.mov")); XCTFail("filed through a link") } catch {}
+        XCTAssertEqual(try FileManager.default.subpathsOfDirectory(atPath: outside.path), [])
+
+        try FileManager.default.removeItem(at: overlay.root.appendingPathComponent("Found"))
+        try FileManager.default.createDirectory(at: overlay.root.appendingPathComponent("Found"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: overlay.root.appendingPathComponent("Found/intake"), withDestinationURL: outside)
+        do { _ = try await server.service.intake(file: file, provenance: VaultIntakeProvenance(fileName: "Clip.mov")); XCTFail("filed through a link") } catch {}
+        XCTAssertEqual(try FileManager.default.subpathsOfDirectory(atPath: outside.path), [])
+        XCTAssertTrue(overlay.loadRecords().isEmpty)
+    }
+
+    func testIntakeStagesHiddenThenFilesUnderAFreeName() async throws {
+        let file = try found("Qantas - Farewell.mov", seed: 4)
+        let hash = VaultHash.data(try Data(contentsOf: file))
+        let intake = overlay.root.appendingPathComponent("Found/intake", isDirectory: true)
+        let staged = StagedSeen()
+        VaultService.intakeWillFile = { partial, wanted in
+            staged.add(partial.lastPathComponent)
+            // Nothing visible yet: only the hidden part.
+            let visible = ((try? FileManager.default.contentsOfDirectory(atPath: intake.path)) ?? []).filter { !$0.hasPrefix(".") }
+            staged.visible(visible)
+            // Another process takes the name in the meantime: it must never be written over.
+            try? Data("someone else's".utf8).write(to: wanted)
+        }
+        let result = try await server.service.intake(file: file, provenance: VaultIntakeProvenance(fileName: "Qantas - Farewell.mov"))
+        VaultService.intakeWillFile = nil
+        XCTAssertEqual(staged.names.count, 1)
+        XCTAssertTrue(staged.names[0].hasPrefix(".") && staged.names[0].hasSuffix(".partial"), staged.names[0])
+        XCTAssertEqual(staged.seenVisible, [[]])
+        XCTAssertEqual(result.path, "Found/intake/Qantas - Farewell 2.mov")
+        XCTAssertEqual(try Data(contentsOf: intake.appendingPathComponent("Qantas - Farewell.mov")), Data("someone else's".utf8))
+        XCTAssertEqual(VaultHash.data(try Data(contentsOf: overlay.root.appendingPathComponent(result.path))), hash)
+        // No part left behind; the record carries the hash and a verified copy here.
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: intake.path).contains { $0.hasSuffix(".partial") })
+        let record = try XCTUnwrap(try overlay.record(result.clipId))
+        XCTAssertEqual(record.sha256, hash)
+        XCTAssertEqual(result.sha256, hash)
+    }
+
+    func testIntakeSetsTheRecordsHash() async throws {
+        let file = try found("Clip.mov", seed: 5)
+        let result = try await server.service.intake(file: file, provenance: VaultIntakeProvenance(fileName: "Clip.mov"))
+        let record = try XCTUnwrap(try overlay.record(result.clipId))
+        XCTAssertEqual(record.sha256, VaultHash.data(try Data(contentsOf: file)))
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: overlay.root.appendingPathComponent("Found/intake").path).contains { $0.hasPrefix(".") })
+    }
+
     // MARK: H11: uses from two processes
 
     func testUsesFromTwoProcessesAreAllKept() async throws {
