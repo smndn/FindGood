@@ -143,4 +143,235 @@ final class VaultIngestSafetyTests: XCTestCase {
         try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(120)], ofItemAtPath: movie.path)
         guard case .mismatch = status() else { return XCTFail("a changed file on the card isn't Safe to clear: \(status())") }
     }
+
+    // MARK: - C5: an upload answers only the device that began it
+
+    func testAnUploadAnswersOnlyTheDeviceThatBeganIt() async throws {
+        let base = try await serve(receiver())
+        let mine = HTTPUploadEndpoint(base: base, token: try tokens.add(name: "Travel Mac", scopes: [.intake]).secret, session: session)
+        let theirs = HTTPUploadEndpoint(base: base, token: try tokens.add(name: "Other Mac", scopes: [.intake]).secret, session: session)
+        let admin = HTTPUploadEndpoint(base: base, token: try tokens.add(name: "Admin", scopes: [.admin]).secret, session: session)
+        let data = Data(repeating: 5, count: 300_000)
+        let dest = "MAY-26/BOM-KUL-ADL/X4/A.MOV"
+        _ = try await mine.create(request("xfr_mine", dest: dest, data: data))
+
+        // Another token can't read it, add to it, finish it or start it over: as far as it can tell, there's no such upload.
+        for other in [theirs, admin] {
+            do { _ = try await other.status(uploadId: "xfr_mine"); XCTFail("status answered another token") } catch UploadError.notFound {}
+            do {
+                _ = try await other.putChunk(uploadId: "xfr_mine", index: 0, data: data, sha256: IngestHash.sha256(data))
+                XCTFail("a chunk from another token was taken")
+            } catch UploadError.notFound {}
+            do {
+                _ = try await other.finish(uploadId: "xfr_mine", .init(sha256: IngestHash.sha256(data)))
+                XCTFail("another token finished it")
+            } catch UploadError.notFound {}
+            do {
+                _ = try await other.create(request("xfr_mine", dest: dest, data: Data(repeating: 6, count: 300_000), restart: true))
+                XCTFail("another token started it over")
+            } catch is UploadError {}
+            // Nor slip a file of its own into the batch (and so into its receipt).
+            do {
+                _ = try await other.create(request("xfr_theirs", dest: "MAY-26/BOM-KUL-ADL/X4/B.MOV", data: data))
+                XCTFail("another token added a file to the batch")
+            } catch is UploadError {}
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: master.appendingPathComponent(".incoming/bat_one/xfr_mine.set-aside-1.part").path))
+
+        // The one that began it carries on, and the receipt lists only its file.
+        try await putAll(mine, "xfr_mine", data)
+        let done = try await mine.finish(uploadId: "xfr_mine", .init(sha256: IngestHash.sha256(data)))
+        XCTAssertEqual(done.state, .filed)
+        XCTAssertEqual(done.receipt?.files.map(\.filedPath), [dest])
+        XCTAssertEqual(try Data(contentsOf: master.appendingPathComponent(dest)), data)
+    }
+
+    // MARK: - H3: sizes and pieces that don't add up
+
+    func testSizesAndPiecesThatDontAddUpAreRefused() async throws {
+        let base = receiver()
+        func refused(_ bytes: Int64, _ chunkSize: Int, _ why: String) async {
+            var request = request("xfr_size", dest: "MAY-26/BOM-KUL-ADL/X4/A.MOV", data: Data(), chunkSize: chunkSize)
+            request.bytes = bytes
+            do { _ = try await base.create(request); XCTFail("\(why) was taken") } catch UploadError.refused {} catch { XCTFail("\(why): \(error)") }
+        }
+        await refused(100_000, 1, "1-byte pieces")
+        await refused(10 << 20, 64 << 10, "64 KB pieces")
+        await refused(10 << 20, (256 << 20) + 1, "pieces over 256 MB")
+        await refused(10 << 20, 0, "0-byte pieces")
+        await refused(10 << 20, -1, "negative pieces")
+        await refused(-1, Self.chunk, "a negative size")
+        XCTAssertTrue(everything(under: master).isEmpty, "nothing made for a refused upload")
+
+        // Sizes that do add up are taken, without a piece list the size of the file.
+        var big = request("xfr_big", dest: "MAY-26/BOM-KUL-ADL/X4/BIG.MOV", data: Data(), chunkSize: 64 << 20)
+        big.bytes = 200 << 30
+        let status = try await base.create(big)
+        XCTAssertEqual(status.chunkCount, 3200)
+        let empty = try await base.create(request("xfr_empty", dest: "MAY-26/BOM-KUL-ADL/X4/EMPTY.SRT", data: Data()))
+        XCTAssertEqual(empty.chunkCount, 1)
+
+        // A piece past the end, or before the start, is refused.
+        for index in [1, -1] {
+            do {
+                _ = try await base.putChunk(uploadId: "xfr_empty", index: index, data: Data(), sha256: IngestHash.sha256(Data()))
+                XCTFail("piece \(index) was taken")
+            } catch UploadError.refused {}
+        }
+    }
+
+    func testHugeSizesAreRefusedNotACrash() async throws {
+        let base = receiver()
+        for (bytes, chunkSize) in [(Int64.max, 64 << 20), (Int64(1) << 50, 1 << 20), (Int64.max - 1, 256 << 20)] {
+            var request = request("xfr_huge", dest: "MAY-26/BOM-KUL-ADL/X4/A.MOV", data: Data(), chunkSize: chunkSize)
+            request.bytes = bytes
+            do { _ = try await base.create(request); XCTFail("\(bytes) bytes was taken") } catch UploadError.refused {}
+        }
+    }
+
+    // MARK: - H4: a real round trip over HTTP, an empty file included
+
+    func testATripWithAnEmptyFileGoesHomeOverHTTP() async throws {
+        let card = tripSSD.appendingPathComponent("MAY-26/BOM-KUL-ADL", isDirectory: true)
+        let movie = try write(card.appendingPathComponent("DJI/DJI_0001.MP4"), count: 2_500_000, seed: 4)   // three pieces
+        try write(card.appendingPathComponent("DJI/DJI_0001.SRT"), count: 0, seed: 5)                          // none
+        let base = try await serve(receiver())
+        let endpoint = HTTPUploadEndpoint(base: base, token: try tokens.add(name: "Travel Mac", scopes: [.intake]).secret, session: session)
+        let book = ClearanceBook(folder: scratch.appendingPathComponent("app/receipts"))
+        let sender = queue(endpoint, book: book)
+        let plan = try IngestPlanner.plan(folder: card, trip: Self.trip, chunkSize: Self.chunk)
+        XCTAssertEqual(plan.jobs.map(\.chunkCount).sorted(), [1, 3])
+        try await sender.add(plan)
+        await sender.waitUntilIdle()
+        let snapshot = await sender.snapshot
+        await sender.shutdown()
+
+        XCTAssertEqual(snapshot.jobs.map(\.state), [.arrived, .arrived], snapshot.jobs.compactMap(\.problem).joined(separator: "; "))
+        let receipt = try XCTUnwrap(book.receipt(batchId: plan.batchId))
+        XCTAssertEqual(receipt.files.map(\.sentPath), ["DJI/DJI_0001.MP4", "DJI/DJI_0001.SRT"])
+        XCTAssertEqual(receipt.files.last?.sha256, IngestHash.sha256(Data()))
+        XCTAssertEqual(receipt.files.last?.bytes, 0)
+        XCTAssertEqual(try Data(contentsOf: master.appendingPathComponent("MAY-26/BOM-KUL-ADL/DJI/DJI_0001.MP4")), movie)
+        XCTAssertEqual(try Data(contentsOf: master.appendingPathComponent("MAY-26/BOM-KUL-ADL/DJI/DJI_0001.SRT")), Data())
+        XCTAssertEqual(book.status(for: plan.bundles[0], batchId: plan.batchId, sourceRoot: plan.sourceRoot, jobs: snapshot.jobs), .safeToClear)
+
+        // The base's refusals come back as plain words.
+        do {
+            _ = try await endpoint.create(request("xfr_bad", dest: "../outside.mov", data: movie))
+            XCTFail("a path outside the master was taken")
+        } catch UploadError.refused(let why) {
+            XCTAssertTrue(why.contains("isn't a place in the master folder"), why)
+        }
+        do {
+            _ = try await endpoint.status(uploadId: "xfr_nobody")
+            XCTFail("an unknown upload was answered")
+        } catch UploadError.notFound(let why) {
+            XCTAssertEqual(why, "The base doesn't know that upload.")
+        }
+    }
+
+    // MARK: - H6: nothing is made, or written, outside the master
+
+    func testAFolderThatLeadsOutsideTheMasterIsRefusedAndNothingIsMadeThere() async throws {
+        // MAY-26 on the master is a link to a folder somewhere else.
+        try FileManager.default.createSymbolicLink(at: master.appendingPathComponent("MAY-26"), withDestinationURL: outside)
+        let base = receiver()
+        let data = Data(repeating: 3, count: 5_000)
+        let endpoint = LocalUploadEndpoint(receiver: base)
+        do {
+            _ = try await base.create(request("xfr_link", dest: "MAY-26/BOM-KUL-ADL/X4/A.MOV", data: data))
+            try await putAll(endpoint, "xfr_link", data)
+            let status = try await base.finish(uploadId: "xfr_link", .init(sha256: IngestHash.sha256(data)))
+            XCTAssertNotEqual(status.state, .filed)
+        } catch UploadError.refused(let why) {
+            XCTAssertTrue(why.contains("outside the master"), why)
+        }
+        XCTAssertEqual(everything(under: outside), [], "nothing made or written through the link")
+    }
+
+    func testAReceiptFolderThatLeadsOutsideTheMasterIsRefused() async throws {
+        // The file's own place is fine; the trip folder (where the receipt goes) leads out through a link.
+        try FileManager.default.createSymbolicLink(at: master.appendingPathComponent("JUN-26"), withDestinationURL: outside)
+        let base = receiver()
+        let data = Data(repeating: 4, count: 5_000)
+        do {
+            _ = try await base.create(request("xfr_receipt", trip: "JUN-26/TRIP", dest: "MAY-26/BOM-KUL-ADL/X4/A.MOV", data: data))
+            try await putAll(LocalUploadEndpoint(receiver: base), "xfr_receipt", data)
+            _ = try await base.finish(uploadId: "xfr_receipt", .init(sha256: IngestHash.sha256(data)))
+            XCTFail("the upload should have been refused")
+        } catch UploadError.refused(let why) {
+            XCTAssertTrue(why.contains("outside the master"), why)
+        }
+        XCTAssertEqual(everything(under: outside), [], "no receipt written through the link")
+    }
+
+    func testStagingThatLeadsOutsideTheMasterIsRefused() async throws {
+        try FileManager.default.createSymbolicLink(at: master.appendingPathComponent(".incoming"), withDestinationURL: outside)
+        let base = receiver()
+        let data = Data(repeating: 4, count: 5_000)
+        do {
+            _ = try await base.create(request("xfr_staging", dest: "MAY-26/BOM-KUL-ADL/X4/A.MOV", data: data))
+            XCTFail("staging through a link was used")
+        } catch UploadError.refused(let why) {
+            XCTAssertTrue(why.contains("outside the master"), why)
+        }
+        XCTAssertEqual(everything(under: outside), [], "nothing staged through the link")
+    }
+
+    // MARK: - M5: a move cut off by a stop is proved by its bytes
+
+    /// Files `data`, then makes the staging look as if the base stopped just after the move, before it noted it.
+    private func fileThenForgetTheMove(_ data: Data, dest: String) async throws {
+        let base = receiver()
+        _ = try await base.create(request("xfr_move", dest: dest, data: data))
+        try await putAll(LocalUploadEndpoint(receiver: base), "xfr_move", data)
+        let filed = try await base.finish(uploadId: "xfr_move", .init(sha256: IngestHash.sha256(data)))
+        XCTAssertEqual(filed.state, .filed)
+
+        let staging = master.appendingPathComponent(".incoming/bat_one", isDirectory: true)
+        let stateURL = staging.appendingPathComponent("xfr_move.json")
+        var upload = try IngestWire.decoder.decode(IngestReceiver.UploadState.self, from: Data(contentsOf: stateURL))
+        upload.state = .receiving
+        upload.filedPath = nil
+        upload.filingTo = dest
+        try IngestWire.encoder.encode(upload).write(to: stateURL)
+        let batchURL = staging.appendingPathComponent("batch.json")
+        var batch = try IngestWire.decoder.decode(IngestReceiver.BatchState.self, from: Data(contentsOf: batchURL))
+        batch.files = [:]
+        batch.receipt = nil
+        try IngestWire.encoder.encode(batch).write(to: batchURL)
+        try FileManager.default.removeItem(at: master.appendingPathComponent("MAY-26/BOM-KUL-ADL/.findgood-arrivals"))
+    }
+
+    func testAMoveCutOffByAStopIsNotFiledOnSizeAlone() async throws {
+        let data = try write(scratch.appendingPathComponent("A.MOV"), count: 300_000, seed: 6)
+        let dest = "MAY-26/BOM-KUL-ADL/X4/A.MOV"
+        try await fileThenForgetTheMove(data, dest: dest)
+        // The file at that place now holds other bytes of the same size.
+        try Data(repeating: 0, count: data.count).write(to: master.appendingPathComponent(dest))
+
+        let restarted = receiver()
+        let status = try await restarted.status(uploadId: "xfr_move")
+        XCTAssertNotEqual(status.state, .filed, "a file is never counted as arrived by its size")
+        XCTAssertNil(status.receipt)
+        let finished = try? await restarted.finish(uploadId: "xfr_move", .init(sha256: IngestHash.sha256(data)))
+        XCTAssertNotEqual(finished?.state, .filed)
+        XCTAssertNil(finished?.receipt)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: master.appendingPathComponent("MAY-26/BOM-KUL-ADL/.findgood-arrivals").path))
+        XCTAssertEqual(try Data(contentsOf: master.appendingPathComponent(dest)), Data(repeating: 0, count: data.count), "and it's left as it is")
+    }
+
+    func testAMoveCutOffByAStopIsFiledOnceItsBytesAreReadBack() async throws {
+        let data = try write(scratch.appendingPathComponent("A.MOV"), count: 300_000, seed: 7)
+        let dest = "MAY-26/BOM-KUL-ADL/X4/A.MOV"
+        try await fileThenForgetTheMove(data, dest: dest)
+
+        let restarted = receiver()
+        let finished = try await restarted.finish(uploadId: "xfr_move", .init(sha256: IngestHash.sha256(data)))
+        XCTAssertEqual(finished.state, .filed)
+        XCTAssertEqual(finished.filedPath, dest)
+        XCTAssertEqual(finished.receipt?.files.map(\.sha256), [IngestHash.sha256(data)])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: master.appendingPathComponent("MAY-26/BOM-KUL-ADL/.findgood-arrivals/bat_one/arrival.json").path))
+    }
 }
+

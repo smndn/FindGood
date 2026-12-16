@@ -180,21 +180,33 @@ public final class VaultServer: @unchecked Sendable {
         }
         add("PUT", "/v1/uploads/{id}/chunks/{n}", .intake, limit: configuration.chunkLimit, streams: true) { request in
             guard let uploads = configuration.uploads else { throw VaultError.notYet() }
+            guard let token = request.token else { throw VaultError.unauthorized() }
             guard let index = Int(request.params["n"] ?? ""), index >= 0 else { throw VaultError.badRequest("A chunk number is 0 or more.") }
             guard let wanted = request.header("x-chunk-sha256")?.lowercased(), VaultHash.isHex(wanted) else {
                 throw VaultError.badRequest("Send the chunk's SHA-256 in X-Chunk-SHA256 (64 hex characters).")
             }
+            if request.bodyBytes == 0 {
+                // An empty file's one chunk: no body was spooled, so the receiver gets an empty file of its own.
+                guard wanted == VaultHash.data(Data()) else {
+                    throw VaultError.unprocessable("Chunk \(index) arrived damaged (its SHA-256 doesn't match): send it again.")
+                }
+                return .json(try await Self.withEmptyFile(in: configuration.stateFolder) { file in
+                    try await uploads.receiveChunk(upload: request.params["id"] ?? "", index: index, file: file, sha256: wanted, from: token)
+                })
+            }
             guard let file = request.bodyFile, let arrived = request.bodySHA256 else { throw VaultError.badRequest("The chunk was empty.") }
             guard arrived == wanted else { throw VaultError.unprocessable("Chunk \(index) arrived damaged (its SHA-256 doesn't match): send it again.") }
-            return .json(try await uploads.receiveChunk(upload: request.params["id"] ?? "", index: index, file: file, sha256: arrived))
+            return .json(try await uploads.receiveChunk(upload: request.params["id"] ?? "", index: index, file: file, sha256: arrived, from: token))
         }
         add("POST", "/v1/uploads/{id}/finish", .intake) { request in
             guard let uploads = configuration.uploads else { throw VaultError.notYet() }
-            return .json(try await uploads.finish(upload: request.params["id"] ?? "", try request.json(UploadFinishRequest.self)))
+            guard let token = request.token else { throw VaultError.unauthorized() }
+            return .json(try await uploads.finish(upload: request.params["id"] ?? "", try request.json(UploadFinishRequest.self), from: token))
         }
         add("GET", "/v1/uploads/{id}", .intake) { request in
             guard let uploads = configuration.uploads else { throw VaultError.notYet() }
-            return .json(try await uploads.status(upload: request.params["id"] ?? ""))
+            guard let token = request.token else { throw VaultError.unauthorized() }
+            return .json(try await uploads.status(upload: request.params["id"] ?? "", from: token))
         }
         add("POST", "/v1/journal", .intake) { request in
             guard let journal = configuration.journal else { throw VaultError.notYet() }
@@ -217,6 +229,18 @@ public final class VaultServer: @unchecked Sendable {
             HTTPResponse.error(VaultError(status: 405, code: "method_not_allowed", message: "This base answers MCP with plain JSON: POST /mcp."))
         }
         return router
+    }
+
+    /// Runs `body` with a new empty file in the server's spool folder, removed after.
+    static func withEmptyFile<T>(in stateFolder: URL, _ body: (URL) async throws -> T) async throws -> T {
+        let folder = stateFolder.appendingPathComponent("incoming-bodies", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("body-\(UUID().uuidString)")
+        guard FileManager.default.createFile(atPath: file.path, contents: Data()) else {
+            throw VaultError.unavailable("The base has nowhere to put that upload.")
+        }
+        defer { try? FileManager.default.removeItem(at: file) }
+        return try await body(file)
     }
 
     /// `POST /v1/intake`: the file as the whole body with its provenance in `X-FindGood-Provenance` (JSON, or base64 of

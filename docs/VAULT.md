@@ -140,7 +140,11 @@ pausable, with a speed limit. On the base: into `.incoming/<batchId>/` on the ma
 As built (`Vault/Ingest/`): the base's `/v1/uploads…` speak ingest's own shapes (`UploadCreateRequest`,
 `UploadFinishRequest`, `UploadStatus`; errors carry plain words in `message`). `IngestReceiver` is the server's
 `UploadReceiving`: each chunk, spooled to disk by the server and checked against `X-Chunk-SHA256`, is copied into the
-upload's copy (and hashed again) before the call returns. When a batch's receipt is written, `ArrivalFiling` (the
+upload's copy (and hashed again) before the call returns. An upload and its batch belong to the token that began them
+(others are told it isn't there); folders under the master are walked from its real path and a link on the way is
+refused before anything is made; a move the base was cut off in the middle of counts only once the file at its place
+reads back with the checked SHA-256. **Safe to clear** (`ClearanceBook`) is asked per batch and dropped folder, and needs
+each trip file still at the size and date it had when it was hashed. When a batch's receipt is written, `ArrivalFiling` (the
 receiver's `onFiled`): a clip the library already has (by the filed file's `fg1-` fingerprint) gets its verified master
 `ClipLocation` and, the first time, its `sha256` from the receipt (through `JournalApplier.markArrived`, so a clip a
 mirror added on the road stops being the only copy and takes the filed file as its source); a 360 bundle's other files

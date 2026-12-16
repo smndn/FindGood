@@ -54,7 +54,8 @@ final class VaultIngestTests: XCTestCase {
     private func sha(_ url: URL) throws -> String { IngestHash.sha256(try Data(contentsOf: url)) }
 
     private func receiver(events: IngestEventLog? = nil) -> IngestReceiver {
-        IngestReceiver(masterRoot: master, libraryId: "lib_test", locationId: "loc_raid", onFiled: { events?.append($0) })
+        // Small pieces keep these tests quick; the base's own floor (1 MB) is tested in VaultIngestSafetyTests.
+        IngestReceiver(masterRoot: master, libraryId: "lib_test", locationId: "loc_raid", smallestChunk: 4 << 10, onFiled: { events?.append($0) })
     }
 
     private func queue(_ endpoint: any UploadEndpoint, options: UploadQueue.Options = fast, book: ClearanceBook? = nil) -> UploadQueue {

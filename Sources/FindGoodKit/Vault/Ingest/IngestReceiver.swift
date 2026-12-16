@@ -10,7 +10,11 @@ import Darwin
 /// is filed, `arrival.json` and `ARRIVAL.txt` go in `<master>/<trip folder>/.findgood-arrivals/<batchId>/`.
 ///
 /// It writes nowhere else, and deletes nothing: a copy that fails its check stays in staging. Stopping anywhere is
-/// safe; the next call picks up from the state files in staging.
+/// safe; the next call picks up from the state files in staging. Every folder it uses under the master is walked from
+/// the master's real path first: a link (or a file) on the way is refused before anything is made or written.
+///
+/// An upload, and its batch, belong to whoever began them (`owner`: the token's id over HTTP, nil in this process):
+/// anyone else is told there is no such upload, and can't add files to the batch.
 ///
 /// The service's `UploadReceiving` (POST/PUT/GET `/v1/uploads…`) maps one to one onto `create`, `putChunk`,
 /// `finish` and `status`; `UploadError.httpStatus` gives the status code for each failure.
@@ -30,19 +34,35 @@ public actor IngestReceiver {
     public nonisolated let locationId: String
     private let onFiled: (@Sendable (Filed) -> Void)?
     private let now: @Sendable () -> Date
+    /// The smallest piece taken (`minChunkSize`; tests send smaller).
+    let smallestChunk: Int
 
     private var uploads: [String: UploadState] = [:]
     private var batches: [String: BatchState] = [:]
 
     /// Largest chunk the base takes (the sender uses 64 MB).
     public static let maxChunkSize = 256 << 20
+    /// Smallest chunk the base takes: a file is never more pieces than it can keep track of.
+    public static let minChunkSize = 1 << 20
+    /// The biggest single file taken: 4 TB.
+    public static let maxFileBytes: Int64 = 1 << 42
+    /// The most pieces one file may be (4 TB at 32 MB, 128 GB at 1 MB).
+    public static let maxChunks = 1 << 17
+    /// The most files one batch may say it has.
+    public static let maxBatchFiles = 1_000_000
     static let videoExtensions: Set<String> = ["mov", "mp4", "m4v", "insv", "mxf", "mts", "m2ts", "avi", "mkv", "360", "braw", "crm", "r3d"]
 
     /// `masterRoot` is the folder destinations start from (the RAID's RawFootage).
     public init(masterRoot: URL, libraryId: String, locationId: String, now: @escaping @Sendable () -> Date = { Date() },
                 onFiled: (@Sendable (Filed) -> Void)? = nil) {
+        self.init(masterRoot: masterRoot, libraryId: libraryId, locationId: locationId, smallestChunk: Self.minChunkSize, now: now, onFiled: onFiled)
+    }
+
+    init(masterRoot: URL, libraryId: String, locationId: String, smallestChunk: Int, now: @escaping @Sendable () -> Date = { Date() },
+         onFiled: (@Sendable (Filed) -> Void)? = nil) {
         self.masterRoot = masterRoot.standardizedFileURL
         self.libraryId = libraryId; self.locationId = locationId; self.now = now; self.onFiled = onFiled
+        self.smallestChunk = max(1, smallestChunk)
     }
 
     // MARK: - State in staging
@@ -60,6 +80,8 @@ public actor IngestReceiver {
         var verifiedSha256: String?
         /// Copies that failed their final check and were put aside (kept) when the file was started over.
         var setAside: Int = 0
+        /// Who began it: the id of the token it came in with; nil when it was begun in this process.
+        var owner: String?
 
         var chunkCount: Int { chunkHashes.count }
     }
@@ -72,6 +94,8 @@ public actor IngestReceiver {
         /// By upload id.
         var files: [String: ArrivalReceipt.File]
         var receipt: ArrivalReceipt?
+        /// Who began the batch (as `UploadState.owner`): only they can add files to it.
+        var owner: String?
     }
 
     var incoming: URL { masterRoot.appendingPathComponent(".incoming", isDirectory: true) }
@@ -85,9 +109,11 @@ public actor IngestReceiver {
 
     // MARK: - The four calls
 
-    public func create(_ request: UploadCreateRequest) throws -> UploadStatus {
-        try Self.check(request)
+    /// `owner`: the token's id over HTTP; nil in this process.
+    public func create(_ request: UploadCreateRequest, owner: String? = nil) throws -> UploadStatus {
+        try Self.check(request, smallestChunk: smallestChunk)
         if var upload = try loadUpload(request.uploadId) {
+            guard upload.owner == owner else { throw Self.notYours }
             guard upload.request.batchId == request.batchId else { throw UploadError.refused("That upload belongs to another batch.") }
             let sameFile = upload.request.bytes == request.bytes && upload.request.chunkSize == request.chunkSize
                 && upload.request.destinationPath == request.destinationPath
@@ -96,11 +122,17 @@ public actor IngestReceiver {
             } else if !sameFile, upload.state != .filed {
                 throw UploadError.refused("That upload was started for a different file. Start it over.")
             }
-            try noteBatch(request)
+            try noteBatch(request, owner: owner)
             return try status(of: upload)
         }
-        try FileManager.default.createDirectory(at: batchFolder(request.batchId), withIntermediateDirectories: true)
-        let upload = UploadState(request: request, chunkHashes: Array(repeating: nil, count: Self.chunkCount(request)), state: .receiving)
+        if let batch = try loadBatch(request.batchId), batch.owner != owner { throw Self.notYours }
+        // Every folder this file will need, proved inside the master before anything is made: its own place, its
+        // trip's receipt folder and staging.
+        try checkFolders(Self.parent(of: request.destinationPath))
+        try checkFolders(request.tripFolder)
+        _ = try folder(".incoming/" + request.batchId)
+        var upload = UploadState(request: request, chunkHashes: Array(repeating: nil, count: Self.chunkCount(request)), state: .receiving)
+        upload.owner = owner
         let part = partURL(upload)
         if !FileManager.default.fileExists(atPath: part.path) {
             let fd = open(part.path, O_WRONLY | O_CREAT | O_EXCL, 0o644)
@@ -108,12 +140,12 @@ public actor IngestReceiver {
             close(fd)
         }
         try save(upload)
-        try noteBatch(request)
+        try noteBatch(request, owner: owner)
         return try status(of: upload)
     }
 
-    public func putChunk(uploadId: String, index: Int, data: Data, sha256: String) throws -> UploadStatus {
-        guard var upload = try loadUpload(uploadId) else { throw UploadError.notFound("The base doesn't know that upload.") }
+    public func putChunk(uploadId: String, index: Int, data: Data, sha256: String, owner: String? = nil) throws -> UploadStatus {
+        var upload = try owned(uploadId, by: owner)
         switch upload.state {
         case .filed, .checking: return try status(of: upload)
         case .mismatch: throw UploadError.refused("That file didn't match when it was checked. Start it over.")
@@ -137,8 +169,8 @@ public actor IngestReceiver {
 
     /// A chunk that arrived as a file (the home base's server spools each body to disk): its bytes are copied into the
     /// upload's copy at their place, hashed as they go, before this returns (the server deletes the file after).
-    public func putChunk(uploadId: String, index: Int, file: URL, sha256: String) throws -> UploadStatus {
-        guard var upload = try loadUpload(uploadId) else { throw UploadError.notFound("The base doesn't know that upload.") }
+    public func putChunk(uploadId: String, index: Int, file: URL, sha256: String, owner: String? = nil) throws -> UploadStatus {
+        var upload = try owned(uploadId, by: owner)
         switch upload.state {
         case .filed, .checking: return try status(of: upload)
         case .mismatch: throw UploadError.refused("That file didn't match when it was checked. Start it over.")
@@ -170,14 +202,27 @@ public actor IngestReceiver {
         return try status(of: upload)
     }
 
-    public func finish(uploadId: String, _ request: UploadFinishRequest) async throws -> UploadStatus {
-        guard var upload = try loadUpload(uploadId) else { throw UploadError.notFound("The base doesn't know that upload.") }
-        if let files = request.batchFiles, var batch = try loadBatch(upload.request.batchId), batch.batchFiles != files {
-            batch.batchFiles = files
-            try save(batch)
-            try writeReceiptIfComplete(upload.request.batchId)
+    public func finish(uploadId: String, _ request: UploadFinishRequest, owner: String? = nil) async throws -> UploadStatus {
+        var upload = try owned(uploadId, by: owner)
+        if let files = request.batchFiles {
+            guard (1...Self.maxBatchFiles).contains(files) else { throw UploadError.refused("A batch has at least one file.") }
+            if var batch = try loadBatch(upload.request.batchId), batch.batchFiles != files {
+                batch.batchFiles = files
+                try save(batch)
+                try writeReceiptIfComplete(upload.request.batchId)
+            }
         }
-        if upload.state == .filed || upload.state == .checking { return try status(of: upload) }
+        if upload.state == .filed {
+            // Its receipt, if writing it didn't work last time.
+            try writeReceiptIfComplete(upload.request.batchId)
+            return try status(of: upload)
+        }
+        if upload.state == .checking { return try status(of: upload) }
+        // The base stopped in the middle of moving this file into place: whatever is there now counts only once it is
+        // read back in full and matches.
+        if upload.state == .receiving, upload.filingTo != nil, !Self.exists(partURL(upload)) {
+            return try await confirmMove(&upload)
+        }
         let missing = upload.chunkHashes.indices.filter { upload.chunkHashes[$0] == nil }
         if !missing.isEmpty {
             upload.state = .receiving
@@ -228,13 +273,33 @@ public actor IngestReceiver {
             return try status(of: upload)
         }
         upload.verifiedSha256 = readBack.whole
-        try file(&upload)
+        do { try file(&upload) } catch {
+            // Not moved: the checked copy waits in staging and the next finish tries again.
+            if upload.state != .filed {
+                upload.state = .receiving
+                upload.filingTo = nil
+                upload.problem = (error as? LocalizedError)?.errorDescription
+                try? save(upload)
+            }
+            throw error
+        }
         return try status(of: upload)
     }
 
-    public func status(uploadId: String) throws -> UploadStatus {
-        guard let upload = try loadUpload(uploadId) else { throw UploadError.notFound("The base doesn't know that upload.") }
-        return try status(of: upload)
+    public func status(uploadId: String, owner: String? = nil) throws -> UploadStatus {
+        try status(of: try owned(uploadId, by: owner))
+    }
+
+    /// What anyone but an upload's owner is told: the same as for an upload that isn't there.
+    static var unknown: UploadError { .notFound("The base doesn't know that upload.") }
+    /// Beginning (or starting over) an upload or batch someone else began.
+    static var notYours: UploadError {
+        .refused("That file was begun from another device (or before this Mac was paired again), so it can't be carried on from here.")
+    }
+
+    private func owned(_ uploadId: String, by owner: String?) throws -> UploadState {
+        guard let upload = try loadUpload(uploadId), upload.owner == owner else { throw Self.unknown }
+        return upload
     }
 
     // MARK: - Filing
@@ -245,13 +310,10 @@ public actor IngestReceiver {
         try Self.fullSync(part)
         let wanted = upload.request.destinationPath
         var candidate = wanted, attempt = 1
+        // Its folder, walked from the master and made only once every folder already there is proved inside.
+        let parent = try folder(Self.parent(of: wanted))
         while true {
-            let target = masterRoot.appendingPathComponent(candidate)
-            let parent = target.deletingLastPathComponent()
-            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-            guard Self.isInside(parent, masterRoot) else {
-                throw UploadError.refused("\(wanted) leads outside the master folder.")
-            }
+            let target = parent.appendingPathComponent((candidate as NSString).lastPathComponent)
             upload.filingTo = candidate
             try save(upload)
             if renamex_np(part.path, target.path, UInt32(RENAME_EXCL)) == 0 {
@@ -302,8 +364,7 @@ public actor IngestReceiver {
         if let old = batch.receipt, old.files == files { return }
         let receipt = ArrivalReceipt(batchId: batchId, libraryId: libraryId, locationId: locationId, fromDevice: batch.fromDevice,
                                      files: files, verifiedAt: now())
-        let folder = arrivalsFolder(tripFolder: batch.tripFolder, batchId: batchId)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let folder = try folder(batch.tripFolder + "/.findgood-arrivals/" + batchId)
         try Self.writeAtomically(try IngestWire.encoder.encode(receipt), to: folder.appendingPathComponent("arrival.json"))
         try Self.writeAtomically(Data(Self.plainReceipt(receipt).utf8), to: folder.appendingPathComponent("ARRIVAL.txt"))
         batch.receipt = receipt
@@ -341,7 +402,7 @@ public actor IngestReceiver {
     private func loadUpload(_ uploadId: String) throws -> UploadState? {
         if let upload = uploads[uploadId] { return upload }
         guard Self.isSafeId(uploadId) else { throw UploadError.refused("That isn't an upload id.") }
-        guard let batches = try? FileManager.default.contentsOfDirectory(atPath: incoming.path) else { return nil }
+        guard Self.isRealFolder(incoming), let batches = try? FileManager.default.contentsOfDirectory(atPath: incoming.path) else { return nil }
         for batchId in batches where Self.isSafeId(batchId) {
             let url = stateURL(batchId, uploadId)
             guard let data = try? Data(contentsOf: url) else { continue }
@@ -355,22 +416,46 @@ public actor IngestReceiver {
         return nil
     }
 
-    /// After a stop: a check that was running runs again, and a move that was under way is found out.
+    /// After a stop: a check that was running runs again. A move that was under way and never happened (the copy is
+    /// still in staging) is forgotten; one that may have happened is left for `finish`, which reads the file at its
+    /// place back in full before it counts (its size proves nothing).
     private func recover(_ upload: inout UploadState) throws {
         if upload.state == .checking { upload.state = .receiving }
-        if let target = upload.filingTo, upload.state != .filed {
-            let part = partURL(upload)
-            let filed = masterRoot.appendingPathComponent(target)
-            if FileManager.default.fileExists(atPath: part.path) {
-                upload.filingTo = nil
-            } else if let size = (try? FileManager.default.attributesOfItem(atPath: filed.path))?[.size] as? NSNumber,
-                      size.int64Value == upload.request.bytes, upload.verifiedSha256 != nil {
-                uploads[upload.request.uploadId] = upload
-                try markFiled(&upload, at: target)
-                return
-            }
+        if upload.filingTo != nil, upload.state == .receiving, Self.exists(partURL(upload)) {
+            upload.filingTo = nil
         }
         try save(upload)
+    }
+
+    /// The copy left staging while it was being filed, and the base stopped before it noted where it went. It counts as
+    /// filed only when the file at that place is a plain file inside the master, the right size, and reads back (past
+    /// the file cache) with the SHA-256 the copy was checked against. Otherwise it is left as it is, and the upload is a
+    /// mismatch: starting it over sends the file again, and it is filed beside (never over) whatever is there.
+    private func confirmMove(_ upload: inout UploadState) async throws -> UploadStatus {
+        guard let target = upload.filingTo else { return try status(of: upload) }
+        upload.state = .checking
+        upload.problem = nil
+        try save(upload)
+        let url = masterRoot.appendingPathComponent(target)
+        let inside = (try? checkFolders(Self.parent(of: target))) != nil
+        let bytes = upload.request.bytes
+        var readBack: String?
+        if inside {
+            readBack = try? await Task.detached(priority: .utility) { () -> String? in
+                var info = stat()
+                guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, Int64(info.st_size) == bytes else { return nil }
+                return try ContentHash.digest(of: url).sha256
+            }.value
+        }
+        if let expected = upload.verifiedSha256, let readBack, readBack == expected {
+            try markFiled(&upload, at: target)
+            return try status(of: upload)
+        }
+        upload.state = .mismatch
+        upload.filingTo = nil
+        upload.problem = "The base stopped while it was filing \(upload.request.sentPath), and the file at \(target) isn't the copy it checked. Nothing was changed there; send this file again."
+        try save(upload)
+        return try status(of: upload)
     }
 
     private func loadBatch(_ batchId: String) throws -> BatchState? {
@@ -382,12 +467,13 @@ public actor IngestReceiver {
         return batch
     }
 
-    private func noteBatch(_ request: UploadCreateRequest) throws {
+    private func noteBatch(_ request: UploadCreateRequest, owner: String?) throws {
         guard var batch = try loadBatch(request.batchId) else {
             try save(BatchState(batchId: request.batchId, tripFolder: request.tripFolder, fromDevice: request.fromDevice,
-                                batchFiles: request.batchFiles, files: [:], receipt: nil))
+                                batchFiles: request.batchFiles, files: [:], receipt: nil, owner: owner))
             return
         }
+        guard batch.owner == owner else { throw Self.notYours }
         guard batch.batchFiles != request.batchFiles else { return }
         batch.batchFiles = request.batchFiles
         try save(batch)
@@ -438,17 +524,40 @@ public actor IngestReceiver {
 
     // MARK: - Rules and file helpers
 
-    static func chunkCount(_ request: UploadCreateRequest) -> Int {
-        request.bytes == 0 ? 1 : Int((request.bytes + Int64(request.chunkSize) - 1) / Int64(request.chunkSize))
+    /// Pieces in a file of `bytes` (an empty file is one empty piece). `chunkSize` must be more than 0; never overflows.
+    static func chunkCount(bytes: Int64, chunkSize: Int) -> Int64 {
+        guard bytes > 0 else { return 1 }
+        let size = Int64(max(1, chunkSize))
+        return bytes / size + (bytes % size == 0 ? 0 : 1)
     }
 
-    static func check(_ request: UploadCreateRequest) throws {
+    static func chunkCount(_ request: UploadCreateRequest) -> Int {
+        Int(chunkCount(bytes: request.bytes, chunkSize: request.chunkSize))
+    }
+
+    static func check(_ request: UploadCreateRequest, smallestChunk: Int = minChunkSize) throws {
         guard isSafeId(request.uploadId), isSafeId(request.batchId) else { throw UploadError.refused("That isn't an upload or batch id.") }
         guard isSafeRelative(request.destinationPath) else { throw UploadError.refused("\(request.destinationPath) isn't a place in the master folder.") }
         guard isSafeRelative(request.tripFolder) else { throw UploadError.refused("\(request.tripFolder) isn't a trip folder.") }
-        guard request.bytes >= 0, request.chunkSize > 0, request.chunkSize <= maxChunkSize else { throw UploadError.refused("That file's size or pieces don't add up.") }
-        guard request.batchFiles > 0 else { throw UploadError.refused("A batch needs at least one file.") }
+        guard request.chunkSize >= smallestChunk, request.chunkSize <= maxChunkSize else {
+            throw UploadError.refused("Pieces must be 1 MB to 256 MB; this upload's are \(request.chunkSize) bytes.")
+        }
+        guard request.bytes >= 0, request.bytes <= maxFileBytes else { throw UploadError.refused("That file's size doesn't add up (\(request.bytes) bytes).") }
+        guard chunkCount(bytes: request.bytes, chunkSize: request.chunkSize) <= Int64(maxChunks) else {
+            throw UploadError.refused("That file would be too many pieces; send it in bigger ones.")
+        }
+        guard request.batchFiles > 0, request.batchFiles <= maxBatchFiles else { throw UploadError.refused("A batch needs at least one file.") }
+        guard request.sha256.map(isHex) ?? true else { throw UploadError.refused("That file's SHA-256 isn't 64 hex characters.") }
+        guard !request.sentPath.isEmpty, request.sentPath.count <= 1024, !request.sentPath.contains("\0"),
+              request.fromDevice.count <= 200 else { throw UploadError.refused("That file's name or device is too long.") }
     }
+
+    static func isHex(_ text: String) -> Bool {
+        text.count == 64 && text.allSatisfy { $0.isHexDigit && $0.isASCII }
+    }
+
+    /// The folder part of a path under the master (`""` for one at the top).
+    static func parent(of path: String) -> String { (path as NSString).deletingLastPathComponent }
 
     /// Lowercase letters, digits, `_` and `-`: safe as a file name.
     static func isSafeId(_ id: String) -> Bool {
@@ -462,13 +571,86 @@ public actor IngestReceiver {
     }
 
     static func isInside(_ folder: URL, _ root: URL) -> Bool {
-        let folder = folder.resolvingSymlinksInPath().standardizedFileURL.path
-        let root = root.resolvingSymlinksInPath().standardizedFileURL.path
+        guard let folder = realPath(folder), let root = realPath(root) else { return false }
         return folder == root || folder.hasPrefix(root + "/")
     }
 
+    /// Every link on the way resolved (`realpath`); nil when it isn't there.
+    static func realPath(_ url: URL) -> String? {
+        guard let resolved = Darwin.realpath(url.path, nil) else { return nil }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+
+    /// Something is at `url` itself (a link counts, whether or not it leads anywhere).
+    static func exists(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0
+    }
+
+    /// A folder, not a link to one.
+    static func isRealFolder(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
+    }
+
+    // MARK: - Folders under the master
+
+    /// Walks `relative`'s folders down from the master's real path, without making anything: each one already there
+    /// must be a real folder (not a link, not a file). Returns the master's real path and the folders, and the index of
+    /// the first one that isn't there yet (`parts.count` when all are).
+    @discardableResult
+    func checkFolders(_ relative: String) throws -> (root: URL, parts: [String], missingFrom: Int) {
+        guard let rootPath = Self.realPath(masterRoot), Self.isRealFolder(URL(fileURLWithPath: rootPath)) else {
+            throw UploadError.transient("The master folder \(masterRoot.path) isn't there. Is the drive connected?")
+        }
+        let root = URL(fileURLWithPath: rootPath, isDirectory: true)
+        let parts = relative.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard parts.allSatisfy({ $0 != "." && $0 != ".." && !$0.contains("\0") }) else {
+            throw UploadError.refused("\(relative) leads outside the master folder.")
+        }
+        var url = root
+        for (index, part) in parts.enumerated() {
+            url = url.appendingPathComponent(part, isDirectory: true)
+            var info = stat()
+            if lstat(url.path, &info) != 0 {
+                guard errno == ENOENT else {
+                    throw UploadError.transient("The base couldn't look at \(relative) (\(String(cString: strerror(errno)))).")
+                }
+                return (root, parts, index)
+            }
+            guard info.st_mode & S_IFMT == S_IFDIR else {
+                let what = info.st_mode & S_IFMT == S_IFLNK ? "a link" : "a file"
+                throw UploadError.refused("\(relative) leads outside the master folder (\(parts[0...index].joined(separator: "/")) is \(what)).")
+            }
+        }
+        return (root, parts, parts.count)
+    }
+
+    /// `relative`'s folder under the master, made if need be. Nothing is made until every folder already there is
+    /// proved to be a real folder inside the master; each new one is made inside one that was. The answer is under the
+    /// master's real path.
+    func folder(_ relative: String) throws -> URL {
+        let (root, parts, missingFrom) = try checkFolders(relative)
+        var url = root
+        for (index, part) in parts.enumerated() {
+            url = url.appendingPathComponent(part, isDirectory: true)
+            guard index >= missingFrom else { continue }
+            if mkdir(url.path, 0o755) != 0 {
+                let code = errno
+                // Made meanwhile: it still has to be a real folder.
+                guard code == EEXIST, Self.isRealFolder(url) else {
+                    if code == EEXIST { throw UploadError.refused("\(relative) leads outside the master folder.") }
+                    throw UploadError.transient("The base couldn't make the folder \(relative) (\(String(cString: strerror(code)))).")
+                }
+            }
+        }
+        guard Self.isInside(url, root) else { throw UploadError.refused("\(relative) leads outside the master folder.") }
+        return url
+    }
+
     private func write(_ data: Data, at offset: Int64, to url: URL) throws {
-        let fd = open(url.path, O_WRONLY)
+        let fd = open(url.path, O_WRONLY | O_NOFOLLOW)
         guard fd >= 0 else { throw UploadError.transient("The base couldn't open its copy (\(String(cString: strerror(errno)))).") }
         defer { close(fd) }
         var written = 0
@@ -504,20 +686,22 @@ public actor IngestReceiver {
 // MARK: - The home base's `/v1/uploads…`
 
 extension IngestReceiver: UploadReceiving {
+    // Each upload belongs to the token that began it (`token.id`); any other token, admin too, is told it isn't there.
+
     public func start(_ request: UploadCreateRequest, from token: VaultTokens.Token) async throws -> UploadStatus {
-        try Self.answer { try create(request) }
+        try Self.answer { try create(request, owner: token.id) }
     }
 
-    public func receiveChunk(upload: String, index: Int, file: URL, sha256: String) async throws -> UploadStatus {
-        try Self.answer { try putChunk(uploadId: upload, index: index, file: file, sha256: sha256) }
+    public func receiveChunk(upload: String, index: Int, file: URL, sha256: String, from token: VaultTokens.Token) async throws -> UploadStatus {
+        try Self.answer { try putChunk(uploadId: upload, index: index, file: file, sha256: sha256, owner: token.id) }
     }
 
-    public func finish(upload: String, _ request: UploadFinishRequest) async throws -> UploadStatus {
-        do { return try await finish(uploadId: upload, request) } catch { throw Self.vaultError(error) }
+    public func finish(upload: String, _ request: UploadFinishRequest, from token: VaultTokens.Token) async throws -> UploadStatus {
+        do { return try await finish(uploadId: upload, request, owner: token.id) } catch { throw Self.vaultError(error) }
     }
 
-    public func status(upload: String) async throws -> UploadStatus {
-        try Self.answer { try status(uploadId: upload) }
+    public func status(upload: String, from token: VaultTokens.Token) async throws -> UploadStatus {
+        try Self.answer { try status(uploadId: upload, owner: token.id) }
     }
 
     private static func answer(_ body: () throws -> UploadStatus) throws -> UploadStatus {
