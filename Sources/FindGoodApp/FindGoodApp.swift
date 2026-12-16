@@ -179,11 +179,12 @@ struct GoCommands: Commands {
 
     var body: some Commands {
         CommandMenu("Go") {
-            Button("B-roll") { openWindow(id: "search"); model.search.scope = .broll }.keyboardShortcut("1")
-            Button("Overlay") { openWindow(id: "search"); model.search.scope = .overlay }.keyboardShortcut("2")
-            Button("Memes") { openWindow(id: "search"); model.search.scope = .memes }.keyboardShortcut("3")
-            Button("Music") { openWindow(id: "search"); model.search.scope = .music }.keyboardShortcut("4")
-            Button("Public Domain") { openWindow(id: "search"); model.search.scope = .publicDomain }.keyboardShortcut("5")
+            Button("B-roll") { openWindow(id: "search"); model.search.scope = .broll; VaultLibrariesModel.shared.isShowing = false }.keyboardShortcut("1")
+            Button("Overlay") { openWindow(id: "search"); model.search.scope = .overlay; VaultLibrariesModel.shared.isShowing = false }.keyboardShortcut("2")
+            Button("Memes") { openWindow(id: "search"); model.search.scope = .memes; VaultLibrariesModel.shared.isShowing = false }.keyboardShortcut("3")
+            Button("Music") { openWindow(id: "search"); model.search.scope = .music; VaultLibrariesModel.shared.isShowing = false }.keyboardShortcut("4")
+            Button("Public Domain") { openWindow(id: "search"); model.search.scope = .publicDomain; VaultLibrariesModel.shared.isShowing = false }.keyboardShortcut("5")
+            Button("Libraries") { openWindow(id: "search"); VaultLibrariesModel.shared.isShowing = true }.keyboardShortcut("6")
             Divider()
             Button("Gather…") { openWindow(id: "gather") }.keyboardShortcut("g", modifiers: [.command, .shift])
         }

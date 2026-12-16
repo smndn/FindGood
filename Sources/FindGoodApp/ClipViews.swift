@@ -241,6 +241,7 @@ struct ClipDetail: View {
                 }
                 if let origin = record.origin { originSection(origin) }
                 if let quote { quoteSection(quote) }
+                VaultClipWhere(record: record, section: shot.map { min($0.start, $0.end)...max($0.start, $0.end) })
                 if record.classification != nil || ExtrasShots.has(record, root: model.home(record)?.root) { shots }
                 if showingMore { more }
             }
