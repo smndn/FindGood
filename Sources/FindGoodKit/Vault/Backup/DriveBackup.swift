@@ -544,12 +544,21 @@ public final class DriveBackup: @unchecked Sendable {
 
             onEvent?(.batchStarted(files: batch.map(\.relativePath), bytes: batchBytes))
             let batchStart = clock()
+            let progressBox = ProgressBox()
             let copyResult: RcloneRunResult
             do {
-                copyResult = try await copyBatch(batch, onEvent: onEvent)
+                copyResult = try await copyBatch(batch, progressBox: progressBox, onEvent: onEvent)
             } catch is CancellationError {
                 let nowCancel = clock()
-                syncPauseFromDisk(&ledger)
+                clearLiveSpeed()
+                let cancelDuration = max(0.001, nowCancel.timeIntervalSince(batchStart))
+                if let p = progressBox.latest, p.bytesTransferred > 0 {
+                    let duration = p.bytesPerSecond > 0 ? Double(p.bytesTransferred) / p.bytesPerSecond : cancelDuration
+                    ledger.recordTransfer(bytes: p.bytesTransferred, durationSeconds: duration, at: nowCancel)
+                    try? saveLedgerPreservingPause(&ledger)
+                } else {
+                    syncPauseFromDisk(&ledger)
+                }
                 if isPaused(ledger: ledger) {
                     let st = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: nowCancel)
                     onEvent?(.stopped(.paused, "Paused"))
@@ -584,8 +593,17 @@ public final class DriveBackup: @unchecked Sendable {
             let batchDuration = max(0.001, batchEnd.timeIntervalSince(batchStart))
             clearLiveSpeed()
 
+            let reportedProgress = Self.bestProgress(result: copyResult.lastProgress, streamed: progressBox.latest)
+            let reportedBytes = max(Int64(0), reportedProgress?.bytesTransferred ?? 0)
+
             if copyResult.uploadLimitHit {
                 let msg = "Google's daily limit reached, carrying on tomorrow"
+                if reportedBytes > 0 {
+                    let duration = (reportedProgress?.bytesPerSecond ?? 0) > 0
+                        ? Double(reportedBytes) / (reportedProgress!.bytesPerSecond)
+                        : batchDuration
+                    ledger.recordTransfer(bytes: reportedBytes, durationSeconds: duration, at: batchEnd)
+                }
                 ledger.limitCooldownUntil = batchEnd.addingTimeInterval(24 * 3600)
                 ledger.lastProblem = msg
                 try saveLedgerPreservingPause(&ledger)
@@ -604,28 +622,18 @@ public final class DriveBackup: @unchecked Sendable {
                 )
             }
 
+            let copyFailureMessage: String?
             if copyResult.exitStatus != 0 {
                 let detail = RcloneRunner.summarizeError(stderr: copyResult.stderr)
-                let msg = detail.isEmpty ? "rclone copy failed (exit \(copyResult.exitStatus))." : detail
-                ledger.lastProblem = msg
-                for item in batch {
-                    failedFiles.append((item.relativePath, msg))
-                    ledger.entries[item.relativePath] = BackupLedgerEntry(
-                        relativePath: item.relativePath,
-                        bytes: item.bytes,
-                        state: .failed,
-                        problem: msg,
-                        updatedAt: batchEnd
-                    )
-                    onEvent?(.failed(relativePath: item.relativePath, message: msg))
-                }
-                try saveLedgerPreservingPause(&ledger)
-                _ = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: batchEnd)
-                continue
+                copyFailureMessage = detail.isEmpty ? "rclone copy failed (exit \(copyResult.exitStatus))." : detail
+            } else {
+                copyFailureMessage = nil
             }
 
-            // Verify every file in the batch against Drive's own SHA-256.
+            // Verify every file in the batch against Drive's own SHA-256 (even on non-zero copy exit,
+            // so files that already landed on Drive are verified and kept instead of discarded).
             let totalBatchBytes = max(Int64(1), batchBytes)
+            var verifiedBytesInBatch: Int64 = 0
             for item in batch {
                 let verifyNow = clock()
                 let localURL: URL
@@ -666,6 +674,13 @@ public final class DriveBackup: @unchecked Sendable {
                     remoteItem = try await runner.listFile(remote: config.remote, relativePath: item.relativePath)
                 } catch BackupError.uploadLimitReached {
                     let msg = "Google's daily limit reached, carrying on tomorrow"
+                    let uncounted = max(Int64(0), reportedBytes - verifiedBytesInBatch)
+                    if uncounted > 0 {
+                        let duration = (reportedProgress?.bytesPerSecond ?? 0) > 0
+                            ? Double(uncounted) / (reportedProgress!.bytesPerSecond)
+                            : batchDuration
+                        ledger.recordTransfer(bytes: uncounted, durationSeconds: duration, at: verifyNow)
+                    }
                     ledger.limitCooldownUntil = verifyNow.addingTimeInterval(24 * 3600)
                     ledger.lastProblem = msg
                     try saveLedgerPreservingPause(&ledger)
@@ -683,7 +698,7 @@ public final class DriveBackup: @unchecked Sendable {
                         failedFiles: failedFiles
                     )
                 } catch {
-                    let msg = "Couldn't check \(item.relativePath) on Google Drive after upload: \(error.localizedDescription)"
+                    let msg = copyFailureMessage ?? "Couldn't check \(item.relativePath) on Google Drive after upload: \(error.localizedDescription)"
                     failedFiles.append((item.relativePath, msg))
                     ledger.lastProblem = msg
                     ledger.entries[item.relativePath] = BackupLedgerEntry(
@@ -699,7 +714,7 @@ public final class DriveBackup: @unchecked Sendable {
                 }
 
                 guard let remoteItem else {
-                    let msg = "File wasn't found on Google Drive after upload: \(item.relativePath)"
+                    let msg = copyFailureMessage ?? "File wasn't found on Google Drive after upload: \(item.relativePath)"
                     failedFiles.append((item.relativePath, msg))
                     ledger.lastProblem = msg
                     ledger.entries[item.relativePath] = BackupLedgerEntry(
@@ -798,14 +813,27 @@ public final class DriveBackup: @unchecked Sendable {
                 // Record transfer for rolling 24h budget and measured speed.
                 let share = Double(currentBytes) / Double(totalBatchBytes)
                 let itemDuration: Double
-                if let rcloneSpeed = copyResult.lastProgress?.bytesPerSecond, rcloneSpeed > 0, currentBytes > 0 {
+                if let rcloneSpeed = reportedProgress?.bytesPerSecond, rcloneSpeed > 0, currentBytes > 0 {
                     itemDuration = Double(currentBytes) / rcloneSpeed
                 } else {
                     itemDuration = max(0.001, batchDuration * share)
                 }
                 ledger.recordTransfer(bytes: currentBytes, durationSeconds: itemDuration, at: verifyNow)
+                verifiedBytesInBatch += currentBytes
                 verifiedFiles.append(item.relativePath)
                 onEvent?(.verified(relativePath: item.relativePath, bytes: currentBytes, clipId: clip?.id))
+            }
+
+            // Account for any additional bytes rclone actually sent (e.g. partial upload before failure or unverified file).
+            let uncountedBytes = max(Int64(0), reportedBytes - verifiedBytesInBatch)
+            if uncountedBytes > 0 {
+                let extraDuration: Double
+                if let rcloneSpeed = reportedProgress?.bytesPerSecond, rcloneSpeed > 0 {
+                    extraDuration = Double(uncountedBytes) / rcloneSpeed
+                } else {
+                    extraDuration = batchDuration
+                }
+                ledger.recordTransfer(bytes: uncountedBytes, durationSeconds: extraDuration, at: clock())
             }
 
             if mismatches.isEmpty && failedFiles.isEmpty && skippedOverwrites.isEmpty {
@@ -871,6 +899,7 @@ public final class DriveBackup: @unchecked Sendable {
 
     private func copyBatch(
         _ batch: [BackupPlanItem],
+        progressBox: ProgressBox,
         onEvent: (@Sendable (BackupEvent) -> Void)?
     ) async throws -> RcloneRunResult {
         for item in batch {
@@ -893,6 +922,7 @@ public final class DriveBackup: @unchecked Sendable {
         let task = Task {
             do {
                 let res = try await self.runner.run(arguments: args) { progress in
+                    progressBox.update(progress)
                     if progress.bytesPerSecond > 0 {
                         self.setLiveSpeed(progress.bytesPerSecond)
                     }
@@ -913,6 +943,39 @@ public final class DriveBackup: @unchecked Sendable {
         }
 
         return try resultBox.get()
+    }
+
+    private final class ProgressBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var progress: RcloneProgress?
+        func update(_ next: RcloneProgress) {
+            lock.lock()
+            if let existing = progress {
+                if next.bytesTransferred >= existing.bytesTransferred {
+                    progress = next
+                }
+            } else {
+                progress = next
+            }
+            lock.unlock()
+        }
+        var latest: RcloneProgress? {
+            lock.lock(); defer { lock.unlock() }
+            return progress
+        }
+    }
+
+    private static func bestProgress(result: RcloneProgress?, streamed: RcloneProgress?) -> RcloneProgress? {
+        switch (result, streamed) {
+        case let (a?, b?):
+            return a.bytesTransferred >= b.bytesTransferred ? a : b
+        case let (a?, nil):
+            return a
+        case let (nil, b?):
+            return b
+        case (nil, nil):
+            return nil
+        }
     }
 
     private final class ResultBox: @unchecked Sendable {

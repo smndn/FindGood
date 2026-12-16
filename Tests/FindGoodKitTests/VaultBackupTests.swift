@@ -888,6 +888,76 @@ final class VaultBackupTests: XCTestCase {
         let scanned = try validPlanner.scanLocalFiles()
         XCTAssertEqual(scanned.map(\.relativePath), ["RawFootage/MAY-26/ok.mov"])
     }
+
+    // MARK: - M9: cancelled or partially-failed batches count transferred bytes toward 24h budget
+
+    func testM9PartiallyFailedBatchVerifiesLandedFilesAndCountsTransferredBytesTowardBudget() async throws {
+        let payload = String(repeating: "a", count: 100)
+        try writeFile(under: masterRoot, relativePath: "RawFootage/MAY-26/clip1.mov", content: payload)
+        try writeFile(under: masterRoot, relativePath: "RawFootage/APR-26/clip2.mov", content: payload)
+        try writeFile(under: masterRoot, relativePath: "RawFootage/MAR-26/clip3.mov", content: payload)
+
+        let clock = MutableClock(makeDate(year: 2026, month: 6, day: 1, hour: 1))
+        let runner = FakeRcloneRunner(remoteRoot: remoteRoot)
+        // Copy first 2 files, send 60 partial bytes of file 3, then fail with exitStatus 1.
+        runner.partialCopyFailure = (copyCount: 2, reportedBytes: 260, exitStatus: 1, stderr: "transient network drop on clip3.mov")
+
+        let config = BackupConfig(
+            masterRoot: masterRoot,
+            remote: remoteRoot.path,
+            folders: ["RawFootage"],
+            dailyBudgetBytes: 300, // 260 sent -> only 40 left, so clip3 (100 B) cannot run in the same 24h window.
+            schedule: .anyTime,
+            batchSize: 10
+        )
+        let backup = DriveBackup(config: config, runner: runner, stateFolder: stateFolder, calendar: utcCalendar, clock: { clock.now })
+        let run1 = try await backup.run()
+
+        XCTAssertEqual(run1.stopReason, .completedWithProblems)
+        XCTAssertEqual(Set(run1.verifiedFiles), [
+            "RawFootage/MAY-26/clip1.mov",
+            "RawFootage/APR-26/clip2.mov"
+        ])
+        XCTAssertEqual(run1.failedFiles.map(\.path), ["RawFootage/MAR-26/clip3.mov"])
+        XCTAssertEqual(backup.status().bytesToday, 260, "Must count all 260 bytes reported by rclone (200 verified + 60 partial)")
+
+        // Immediate retry must see 260 bytes already used and stop on budget instead of sending clip3 (100 B).
+        let run2 = try await backup.run()
+        XCTAssertEqual(run2.stopReason, .budgetReached)
+        XCTAssertTrue(run2.verifiedFiles.isEmpty)
+    }
+
+    func testM9CancelledBatchCountsStreamedProgressBytesTowardDailyBudget() async throws {
+        let payload = String(repeating: "b", count: 100)
+        try writeFile(under: masterRoot, relativePath: "RawFootage/MAY-26/clip1.mov", content: payload)
+        try writeFile(under: masterRoot, relativePath: "RawFootage/APR-26/clip2.mov", content: payload)
+
+        let clock = MutableClock(makeDate(year: 2026, month: 6, day: 1, hour: 1))
+        let runner = FakeRcloneRunner(remoteRoot: remoteRoot)
+        // Emit 140 transferred bytes on progress, then cancel mid-batch.
+        runner.cancelCopyAfterReportingBytes = 140
+
+        let config = BackupConfig(
+            masterRoot: masterRoot,
+            remote: remoteRoot.path,
+            folders: ["RawFootage"],
+            dailyBudgetBytes: 200, // 140 sent -> only 60 left, so retrying a 100 B clip must hit budgetReached.
+            schedule: .anyTime,
+            batchSize: 10
+        )
+        let backup = DriveBackup(config: config, runner: runner, stateFolder: stateFolder, calendar: utcCalendar, clock: { clock.now })
+        let cancelled = try await backup.run()
+
+        XCTAssertEqual(cancelled.stopReason, .cancelled)
+        XCTAssertEqual(backup.status().bytesToday, 140, "Must count 140 bytes reported before cancellation")
+        XCTAssertEqual(backup.store.loadLedger()?.bytesSent(before: clock.now), 140)
+
+        // Retrying in the same 24h window must honour the 140 bytes already consumed.
+        runner.cancelCopyAfterReportingBytes = nil
+        let retry = try await backup.run()
+        XCTAssertEqual(retry.stopReason, .budgetReached)
+        XCTAssertTrue(retry.verifiedFiles.isEmpty)
+    }
 }
 
 // MARK: - Test doubles
@@ -925,6 +995,8 @@ private final class FakeRcloneRunner: RcloneRunning, @unchecked Sendable {
     var omitHashForPaths: Set<String> = []
     var overrideRemoteIds: [String: String] = [:]
     var simulateUploadLimitOnNextCopy = false
+    var partialCopyFailure: (copyCount: Int, reportedBytes: Int64, exitStatus: Int32, stderr: String)?
+    var cancelCopyAfterReportingBytes: Int64?
     var simulatedSpeedBytesPerSecond: Double = 5_000_000
     var onCopyStarted: (@Sendable () -> Void)?
     var onCopyFinished: (@Sendable () -> Void)?
@@ -940,12 +1012,16 @@ private final class FakeRcloneRunner: RcloneRunning, @unchecked Sendable {
 
     func run(arguments: [String], onProgress: (@Sendable (RcloneProgress) -> Void)?) async throws -> RcloneRunResult {
         try Self.validateSafeCommand(arguments)
-        let (shouldHitLimit, omitted, remoteIds, speed, copyStartHook, copyFinishHook) = lock.withLock {
-            () -> (Bool, Set<String>, [String: String], Double, (@Sendable () -> Void)?, (@Sendable () -> Void)?) in
+        let (shouldHitLimit, partialFail, cancelBytes, omitted, remoteIds, speed, copyStartHook, copyFinishHook) = lock.withLock {
+            () -> (Bool, (copyCount: Int, reportedBytes: Int64, exitStatus: Int32, stderr: String)?, Int64?, Set<String>, [String: String], Double, (@Sendable () -> Void)?, (@Sendable () -> Void)?) in
             calls.append(arguments)
-            let hit = simulateUploadLimitOnNextCopy && arguments.first == "copy"
+            let isCopy = arguments.first == "copy"
+            let hit = simulateUploadLimitOnNextCopy && isCopy
             if hit { simulateUploadLimitOnNextCopy = false }
-            return (hit, omitHashForPaths, overrideRemoteIds, simulatedSpeedBytesPerSecond, onCopyStarted, onCopyFinished)
+            let pf = isCopy ? partialCopyFailure : nil
+            if pf != nil { partialCopyFailure = nil }
+            let cb = isCopy ? cancelCopyAfterReportingBytes : nil
+            return (hit, pf, cb, omitHashForPaths, overrideRemoteIds, simulatedSpeedBytesPerSecond, onCopyStarted, onCopyFinished)
         }
 
         guard let verb = arguments.first else {
@@ -957,6 +1033,17 @@ private final class FakeRcloneRunner: RcloneRunning, @unchecked Sendable {
             return try handleListJSON(arguments: arguments, omitHashForPaths: omitted, overrideRemoteIds: remoteIds)
         case "copy":
             copyStartHook?()
+            if let cancelBytes {
+                onProgress?(RcloneProgress(
+                    bytesTransferred: cancelBytes,
+                    totalBytes: cancelBytes * 2,
+                    bytesPerSecond: speed,
+                    etaSeconds: 1,
+                    transfersDone: 1,
+                    totalTransfers: 2
+                ))
+                throw CancellationError()
+            }
             if shouldHitLimit {
                 let errLine = #"{"level":"error","msg":"Failed to copy: googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded"}"#
                 return RcloneRunResult(
@@ -966,7 +1053,7 @@ private final class FakeRcloneRunner: RcloneRunning, @unchecked Sendable {
                     rateLimitDetail: "User rate limit exceeded"
                 )
             }
-            let res = try handleCopy(arguments: arguments, speed: speed, onProgress: onProgress)
+            let res = try handleCopy(arguments: arguments, speed: speed, partialFailure: partialFail, onProgress: onProgress)
             copyFinishHook?()
             return res
         default:
@@ -1024,6 +1111,7 @@ private final class FakeRcloneRunner: RcloneRunning, @unchecked Sendable {
     private func handleCopy(
         arguments: [String],
         speed: Double,
+        partialFailure: (copyCount: Int, reportedBytes: Int64, exitStatus: Int32, stderr: String)? = nil,
         onProgress: (@Sendable (RcloneProgress) -> Void)?
     ) throws -> RcloneRunResult {
         let srcRoot: URL
@@ -1054,8 +1142,9 @@ private final class FakeRcloneRunner: RcloneRunning, @unchecked Sendable {
         }
 
         let ignoreExisting = arguments.contains("--ignore-existing")
+        let filesToCopy = partialFailure.map { Array(relPaths.prefix($0.copyCount)) } ?? relPaths
         var totalBytes: Int64 = 0
-        for rel in relPaths {
+        for rel in filesToCopy {
             let src = srcRoot.appendingPathComponent(rel)
             let dst = dstRoot.appendingPathComponent(rel)
             if ignoreExisting && FileManager.default.fileExists(atPath: dst.path) {
@@ -1065,6 +1154,23 @@ private final class FakeRcloneRunner: RcloneRunning, @unchecked Sendable {
             let data = try Data(contentsOf: src)
             try data.write(to: dst, options: .atomic)
             totalBytes += Int64(data.count)
+        }
+        if let partialFailure {
+            let progress = RcloneProgress(
+                bytesTransferred: partialFailure.reportedBytes,
+                totalBytes: partialFailure.reportedBytes,
+                bytesPerSecond: speed,
+                etaSeconds: nil,
+                transfersDone: filesToCopy.count,
+                totalTransfers: relPaths.count,
+                currentFile: relPaths.dropFirst(filesToCopy.count).first
+            )
+            onProgress?(progress)
+            return RcloneRunResult(
+                exitStatus: partialFailure.exitStatus,
+                stderr: partialFailure.stderr,
+                lastProgress: progress
+            )
         }
         let progress = RcloneProgress(
             bytesTransferred: totalBytes,
