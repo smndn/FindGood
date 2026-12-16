@@ -230,7 +230,9 @@ public struct HTTPUploadEndpoint: UploadEndpoint {
         if problem?.error == "not_yours" { throw UploadError.notYours(why) }
         switch code {
         case 400, 403, 409, 413: throw UploadError.refused(why)
-        case 401: throw UploadError.refused("The home base didn't accept this Mac's pass. Pair it again in Settings › Home base.")
+        // Not the file's fault: the trip waits (nothing is failed) until this Mac is paired again, then carries on, or
+        // is offered to be sent again if the base won't let the new pass carry it on.
+        case 401: throw UploadError.transient("The home base didn't accept this Mac's pass. Pair it again in Settings › Home base.")
         case 404: throw UploadError.notFound(why)
         case 422: throw UploadError.chunkRejected(why)
         default: throw UploadError.transient(why)

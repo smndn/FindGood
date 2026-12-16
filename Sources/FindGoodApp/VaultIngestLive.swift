@@ -164,8 +164,10 @@ import FindGoodKit
                 if model?.trip?.folder.standardizedFileURL.path != root {
                     show(unsent: found, folder: folder, trip: trip)
                 }
-                render(snapshot)
-                await send(TripCheck.check(found, queue: snapshot, book: clearance).toSend, folder: folder, trip: trip, queue: queue)
+                // What's new goes in the queue first, so it shows as waiting, not as not sent.
+                let toSend = TripCheck.check(found, queue: snapshot, book: clearance).toSend
+                if toSend.isEmpty { render(snapshot) }
+                await send(toSend, folder: folder, trip: trip, queue: queue)
             }
         }
     }
@@ -259,6 +261,7 @@ import FindGoodKit
                 let state = trip.cameras[c].bundles[b].state
                 if state == .safeToClear || state == .arrived { trip.cameras[c].bundles[b].receipt = rows[id]?.receipt }
                 trip.cameras[c].bundles[b].starred = starred.contains(id)
+                trip.cameras[c].bundles[b].sendsAgain = rows[id].map { $0.stranded || !$0.changed.isEmpty } ?? false
             }
         }
         model.trip = trip
@@ -305,7 +308,7 @@ import FindGoodKit
         let rows = check.rows
         if let note = note(check), !check.complete { return note }
         if rows.contains(where: \.stranded) {
-            return "Part of this trip was begun before this Mac was paired again. Press Try Again on it to send it again: files already on the base are checked there, not sent twice."
+            return "Part of this trip was begun before this Mac was paired again. Press Send Again on it: files already on the base are checked there, not sent twice."
         }
         let changed = rows.filter { !$0.changed.isEmpty }.count
         if changed > 0 { return "\(count(changed, "recording", "recordings")) changed on the trip drive since \(changed == 1 ? "it was" : "they were") sent. Keep the cards." }

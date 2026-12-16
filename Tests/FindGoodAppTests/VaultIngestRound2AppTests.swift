@@ -170,7 +170,156 @@ final class VaultIngestRound2AppTests: XCTestCase {
         XCTAssertNotEqual(s.model.transfer.phase, .done)
         try await Task.sleep(for: .milliseconds(500))
         XCTAssertFalse(filed(s.master).contains { $0.contains("IMG_7513 2") }, "not sent again by itself")
+
+        // Try Again sends the recording as it is now, whole, beside the old copy; then it is Safe to clear again.
+        s.model.service.retry(bundle: try XCTUnwrap(s.model.trip?.bundles.first { $0.id.contains("IMG_7513") }?.id))
+        try await wait(what: "the new copy to be safe") { s.model.trip?.safe == 2 && s.model.transfer.phase == .done }
+        XCTAssertEqual(filed(s.master).filter { $0.contains("IMG_7513") },
+                       ["MAY-26/BOM-KUL-ADL/iPhone/IMG_7513 2.AAE", "MAY-26/BOM-KUL-ADL/iPhone/IMG_7513 2.MOV",
+                        "MAY-26/BOM-KUL-ADL/iPhone/IMG_7513.AAE", "MAY-26/BOM-KUL-ADL/iPhone/IMG_7513.MOV"])
     }
+
+    // MARK: - A stale Safe to clear
+
+    /// Safe to clear is asked again without a drop (the page appearing, the app coming back, the timer: `refresh`), and
+    /// right before Reveal in Finder, which shows the folder only while the kit still says every recording is safe.
+    func testSafeToClearIsAskedAgainBeforeRevealAndOnRefresh() async throws {
+        let s = try await sent()
+        var shown: [URL] = []
+        let revealed = await s.model.reveal { shown = $0 }
+        XCTAssertTrue(revealed)
+        XCTAssertEqual(shown.map(\.standardizedFileURL.path), [s.folder.standardizedFileURL.path])
+
+        // Rewritten in place on the trip SSD, no drop: a refresh (page shown, app active, timer) notices.
+        let video = s.folder.appendingPathComponent("iPhone/IMG_7513.MOV")
+        try Data(repeating: 3, count: 250_000).write(to: video)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(90)], ofItemAtPath: video.path)
+        s.model.refresh()
+        try await wait(what: "the change to be seen") { s.model.trip?.bundles.first { $0.id.contains("IMG_7513") }?.state.isProblem == true }
+        XCTAssertEqual(s.model.trip?.clearable, false)
+        XCTAssertNotEqual(s.model.transfer.phase, .done)
+
+        // The preview gone from the card too, then Reveal: asked again first, and not shown.
+        try FileManager.default.removeItem(at: s.folder.appendingPathComponent("X4/LRV_20260512_101233_01_004.lrv"))
+        shown = []
+        let again = await s.model.reveal { shown = $0 }
+        XCTAssertFalse(again)
+        XCTAssertTrue(shown.isEmpty, "not shown for clearing")
+        XCTAssertEqual(s.model.trip?.bundles.first { $0.kind == .insta360 }?.state, .arrived, "a file gone can't be compared")
+    }
+
+    /// Reveal right after a change nobody refreshed for: the check it makes first catches it.
+    func testRevealAsksAgainFirst() async throws {
+        let s = try await sent()
+        let video = s.folder.appendingPathComponent("iPhone/IMG_7513.MOV")
+        try Data(repeating: 3, count: 250_000).write(to: video)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(90)], ofItemAtPath: video.path)
+        var shown: [URL] = []
+        let revealed = await s.model.reveal { shown = $0 }
+        XCTAssertFalse(revealed)
+        XCTAssertTrue(shown.isEmpty)
+        XCTAssertEqual(s.model.trip?.clearable, false)
+    }
+
+    /// New footage copied in without a drop: a refresh lists it as Not sent (without sending a half-copied file on its
+    /// own), says why the trip isn't clear, and Send New sends it.
+    func testARefreshListsNewFootageAndSendNewSendsIt() async throws {
+        let s = try await sent()
+        try write(s.folder.appendingPathComponent("iPhone/IMG_7600.MOV"), 180_000, seed: 77)
+        s.model.refresh()
+        try await wait(what: "the new recording to be listed") { s.model.trip?.count == 3 }
+        XCTAssertEqual(s.model.trip?.unsent, 1)
+        XCTAssertEqual(s.model.trip?.clearable, false)
+        guard case .attention(let why) = s.model.transfer.phase else { return XCTFail("\(s.model.transfer.phase)") }
+        XCTAssertTrue(why.contains("hasn't been sent"), why)
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertFalse(filed(s.master).contains { $0.contains("IMG_7600") })
+
+        s.model.sendNew()
+        try await wait(what: "the new recording to be safe") { s.model.trip?.safe == 3 && s.model.transfer.phase == .done }
+        XCTAssertTrue(filed(s.master).contains("MAY-26/BOM-KUL-ADL/iPhone/IMG_7600.MOV"))
+    }
+
+    // MARK: - N10
+
+    /// Paired again halfway through a trip: the page says so in plain words, Try Again sends the trip again as a new
+    /// batch, and the file already on the base is checked there, not sent or filed twice.
+    func testATripBegunBeforePairingAgainCanBeSentAgain() async throws {
+        let folder = try trip()
+        let master = temp.appendingPathComponent("RAID/RawFootage", isDirectory: true)
+        try FileManager.default.createDirectory(at: master, withIntermediateDirectories: true)
+        let receiver = IngestReceiver(masterRoot: master, libraryId: "lib_test", locationId: "loc_test")
+        let pairing = Pairing()
+        let service = VaultIngestLive(
+            destination: {
+                let (owner, allowed) = pairing.now
+                return .init(endpoint: TokenEndpoint(receiver, owner: owner, uploadsAllowed: allowed), name: "Studio", route: "on this network",
+                             client: nil, key: owner)
+            },
+            stateURL: temp.appendingPathComponent("queue/queue.json"),
+            clearance: ClearanceBook(folder: temp.appendingPathComponent("receipts", isDirectory: true)),
+            deviceId: { "dev_test" }, watchConnection: false)
+        let model = VaultIngestModel(service: service)
+        model.open(folder)
+        let first = master.appendingPathComponent("MAY-26/BOM-KUL-ADL/X4/LRV_20260512_101233_01_004.lrv")
+        try await wait(what: "one file to arrive") { FileManager.default.fileExists(atPath: first.path) && model.trip?.count == 2 }
+        try await Task.sleep(for: .milliseconds(500))
+
+        pairing.pairAgain()
+        model.refresh()
+        try await wait(what: "the trip to be stranded") { model.trip?.bundles.allSatisfy(\.state.isProblem) == true }
+        guard case .problem(let why) = model.trip?.bundles.first?.state else { return XCTFail() }
+        XCTAssertTrue(why.contains("paired with the home base again"), why)
+        XCTAssertEqual(model.trip?.bundles.allSatisfy(\.sendsAgain), true, "the button says Send Again")
+        guard case .attention = model.transfer.phase else { return XCTFail("\(model.transfer.phase)") }
+        XCTAssertEqual(model.trip?.clearable, false)
+
+        model.service.retry(bundle: try XCTUnwrap(model.trip?.bundles.first?.id))
+        try await wait(what: "the trip to be safe") { model.trip?.safe == 2 && model.transfer.phase == .done }
+        XCTAssertEqual(filed(master), ["MAY-26/BOM-KUL-ADL/X4/LRV_20260512_101233_01_004.lrv",
+                                       "MAY-26/BOM-KUL-ADL/X4/VID_20260512_101233_00_004.insv",
+                                       "MAY-26/BOM-KUL-ADL/iPhone/IMG_7513.AAE",
+                                       "MAY-26/BOM-KUL-ADL/iPhone/IMG_7513.MOV"], "nothing filed twice")
+    }
+}
+
+/// This Mac's pairing with the test base: a token, and (before pairing again) a connection that lets one file through.
+final class Pairing: @unchecked Sendable {
+    private let lock = NSLock()
+    private var owner = "tok_old"
+    private var allowed: Int? = 1
+    var now: (String, Int?) { lock.withLock { (owner, allowed) } }
+    func pairAgain() { lock.withLock { owner = "tok_new"; allowed = nil } }
+}
+
+/// One token's side of the receiver (`owner` is the token's id); `uploadsAllowed`: only that many different uploads may
+/// begin, any other can't reach the base.
+final class TokenEndpoint: UploadEndpoint, @unchecked Sendable {
+    let receiver: IngestReceiver
+    let owner: String
+    private let lock = NSLock()
+    private let uploadsAllowed: Int?
+    private var begun: Set<String> = []
+
+    init(_ receiver: IngestReceiver, owner: String, uploadsAllowed: Int?) {
+        self.receiver = receiver; self.owner = owner; self.uploadsAllowed = uploadsAllowed
+    }
+
+    func create(_ request: UploadCreateRequest) async throws -> UploadStatus {
+        try lock.withLock {
+            guard let limit = uploadsAllowed, !begun.contains(request.uploadId) else { begun.insert(request.uploadId); return }
+            guard begun.count < limit else { throw UploadError.transient("The hotel Wi-Fi dropped.") }
+            begun.insert(request.uploadId)
+        }
+        return try await receiver.create(request, owner: owner)
+    }
+    func putChunk(uploadId: String, index: Int, data: Data, sha256: String) async throws -> UploadStatus {
+        try await receiver.putChunk(uploadId: uploadId, index: index, data: data, sha256: sha256, owner: owner)
+    }
+    func finish(uploadId: String, _ request: UploadFinishRequest) async throws -> UploadStatus {
+        try await receiver.finish(uploadId: uploadId, request, owner: owner)
+    }
+    func status(uploadId: String) async throws -> UploadStatus { try await receiver.status(uploadId: uploadId, owner: owner) }
 }
 
 /// Lets batches through until `hold()`; then only the batches already begun get through until `release()`.

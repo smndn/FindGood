@@ -473,7 +473,8 @@ struct VaultBundleRow: View {
             }
             Spacer(minLength: 8)
             if case .problem = bundle.state {
-                Button("Try Again") { model.service.retry(bundle: bundle.id) }.buttonStyle(.vault(.quiet, compact: true))
+                Button(bundle.sendsAgain ? "Send Again" : "Try Again") { model.service.retry(bundle: bundle.id) }
+                    .buttonStyle(.vault(.quiet, compact: true))
             }
             Text(VaultWords.size(bundle.bytes)).font(Palette.mono(11)).foregroundStyle(Tone.muted).frame(width: 70, alignment: .trailing)
             StateChip(state: bundle.state).frame(width: 118, alignment: .leading)

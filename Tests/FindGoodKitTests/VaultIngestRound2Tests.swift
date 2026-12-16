@@ -171,6 +171,154 @@ final class VaultIngestRound2Tests: XCTestCase {
         let numbered = try XCTUnwrap(bundles.first { $0.id.contains(" 2") })
         XCTAssertTrue(numbered.members.allSatisfy { $0.relativePath.contains(" 2.") }, "\(numbered.members.map(\.relativePath))")
     }
+
+    // MARK: - N2: the folder dropped again (the kit's side)
+
+    /// A 360 recording's second lens file was copied to the trip SSD after the rest had gone home. Dropped again, the
+    /// recording goes again whole as a new batch; the files the base already has are checked there and not filed twice,
+    /// so the recording stays under its own names, and the trip is clear once the new receipt matches.
+    func testALensAddedLaterSendsTheRecordingWholeWithoutFilingTwice() async throws {
+        try tripFile("X4/VID_20260512_101233_00_004.insv", bytes: 300_000, seed: 1)
+        try tripFile("X4/LRV_20260512_101233_11_004.lrv", bytes: 40_000, seed: 3)
+        let receipts = book()
+        let sender = queue(LocalUploadEndpoint(receiver: receiver()), book: receipts)
+        let first = try IngestPlanner.plan(folder: trip, trip: Self.tripName, chunkSize: Self.chunk)
+        try await sender.add(first)
+        await sender.waitUntilIdle()
+        var check = TripCheck.check(try TripScan.take(trip), queue: await sender.snapshot, book: receipts)
+        XCTAssertTrue(check.allSafe)
+
+        try tripFile("X4/VID_20260512_101233_10_004.insv", bytes: 310_000, seed: 2)
+        check = TripCheck.check(try TripScan.take(trip), queue: await sender.snapshot, book: receipts)
+        XCTAssertFalse(check.allSafe, "a lens no batch has")
+        XCTAssertEqual(check.rows.count, 1)
+        XCTAssertEqual(check.rows[0].unsent, ["X4/VID_20260512_101233_10_004.insv"])
+        XCTAssertEqual(check.rows[0].status, .notSent)
+        XCTAssertEqual(check.toSend.map { $0.members.count }, [3])
+
+        let second = try IngestPlanner.plan(folder: trip, trip: Self.tripName, bundles: check.toSend, chunkSize: Self.chunk)
+        try await sender.add(second)
+        await sender.waitUntilIdle()
+        let snapshot = await sender.snapshot
+        await sender.shutdown()
+        XCTAssertEqual(filedOnMaster(), ["MAY-26/BOM-KUL-ADL/X4/LRV_20260512_101233_11_004.lrv",
+                                         "MAY-26/BOM-KUL-ADL/X4/VID_20260512_101233_00_004.insv",
+                                         "MAY-26/BOM-KUL-ADL/X4/VID_20260512_101233_10_004.insv"])
+        XCTAssertEqual(receipts.receipt(batchId: second.batchId)?.files.count, 3)
+        check = TripCheck.check(try TripScan.take(trip), queue: snapshot, book: receipts)
+        XCTAssertTrue(check.allSafe, "\(check.rows.map(\.status))")
+        XCTAssertEqual(check.rows[0].batchIds, [second.batchId])
+    }
+
+    /// Something in the folder FindGood doesn't send (a hidden file that isn't the Mac's own) keeps the trip from being
+    /// called clear, even with every recording Safe to clear. The Mac's own `.DS_Store` doesn't. A trip judged from the
+    /// queue's plans alone (the drive not read) is never clear.
+    func testWhatIsntSentKeepsTheFolderFromBeingClear() async throws {
+        try tripFile("iPhone/IMG_0001.MOV", bytes: 200_000, seed: 1)
+        let receipts = book()
+        let sender = queue(LocalUploadEndpoint(receiver: receiver()), book: receipts)
+        let plan = try IngestPlanner.plan(folder: trip, trip: Self.tripName, chunkSize: Self.chunk)
+        try await sender.add(plan)
+        await sender.waitUntilIdle()
+        let snapshot = await sender.snapshot
+        await sender.shutdown()
+        try Data("x".utf8).write(to: trip.appendingPathComponent(".DS_Store"))
+        XCTAssertTrue(TripCheck.check(try TripScan.take(trip), queue: snapshot, book: receipts).allSafe)
+
+        try tripFile("iPhone/.IMG_0002.MOV", bytes: 1_000, seed: 2)
+        let check = TripCheck.check(try TripScan.take(trip), queue: snapshot, book: receipts)
+        XCTAssertEqual(check.notSent, ["iPhone/.IMG_0002.MOV"])
+        XCTAssertEqual(check.rows.map(\.status), [.safeToClear])
+        XCTAssertFalse(check.allSafe)
+
+        let planned = TripCheck.check(TripScan.planned(root: trip.path, queue: snapshot), queue: snapshot, book: receipts)
+        XCTAssertEqual(planned.rows.map(\.status), [.safeToClear])
+        XCTAssertFalse(planned.allSafe, "the drive wasn't looked at")
+    }
+
+    // MARK: - The base's check of a file it already has
+
+    /// The place an earlier batch is said to have filed a file holds other bytes: the file is taken as usual and filed
+    /// beside it. A place outside the file's own folder is never read.
+    func testACopyOnTheBaseThatDoesntMatchIsNotCounted() async throws {
+        let data = try file(scratch.appendingPathComponent("payload"), bytes: 200_000, seed: 4)
+        let dest = "MAY-26/BOM-KUL-ADL/iPhone/IMG_0001.MOV"
+        let other = try file(master.appendingPathComponent(dest), bytes: 200_000, seed: 5)
+        let base = receiver()
+        let wrong = UploadCreateRequest(uploadId: "xfr_one", batchId: "bat_two", tripFolder: "MAY-26/BOM-KUL-ADL", batchFiles: 2, fromDevice: "dev_test",
+                                        sentPath: "iPhone/IMG_0001.MOV", destinationPath: dest, bytes: Int64(data.count), chunkSize: Self.chunk,
+                                        sha256: IngestHash.sha256(data), alreadyFiledAt: dest)
+        var status = try await base.create(wrong)
+        XCTAssertEqual(status.state, .checking)
+        try await eventually(what: "the check to end") { (try? await base.status(uploadId: "xfr_one").state) == .receiving }
+        var offset = 0, index = 0
+        while offset < data.count {
+            let piece = data.subdata(in: offset..<min(data.count, offset + Self.chunk))
+            _ = try await base.putChunk(uploadId: "xfr_one", index: index, data: piece, sha256: IngestHash.sha256(piece))
+            offset += Self.chunk; index += 1
+        }
+        status = try await base.finish(uploadId: "xfr_one", .init(sha256: IngestHash.sha256(data)))
+        XCTAssertEqual(status.state, .filed)
+        XCTAssertEqual(status.filedPath, "MAY-26/BOM-KUL-ADL/iPhone/IMG_0001 2.MOV")
+        XCTAssertEqual(try Data(contentsOf: master.appendingPathComponent(dest)), other, "what was there is untouched")
+
+        let outside = UploadCreateRequest(uploadId: "xfr_two", batchId: "bat_two", tripFolder: "MAY-26/BOM-KUL-ADL", batchFiles: 2, fromDevice: "dev_test",
+                                          sentPath: "iPhone/IMG_0002.MOV", destinationPath: "MAY-26/BOM-KUL-ADL/iPhone/IMG_0002.MOV",
+                                          bytes: Int64(data.count), chunkSize: Self.chunk, sha256: IngestHash.sha256(data),
+                                          alreadyFiledAt: "MAY-26/BOM-KUL-ADL/iPhone/IMG_0001 2.MOV")
+        let ignored = try await base.create(outside)
+        XCTAssertEqual(ignored.state, .receiving, "another file's place is never taken as this one's")
+        XCTAssertNil(IngestReceiver.suffixNumber("MAY-26/X/IMG_0001.MOV", of: dest))
+        XCTAssertEqual(IngestReceiver.suffixNumber("MAY-26/BOM-KUL-ADL/iPhone/IMG_0001 12.MOV", of: dest), 12)
+        XCTAssertNil(IngestReceiver.suffixNumber("MAY-26/BOM-KUL-ADL/iPhone/IMG_0001 02.MOV", of: dest))
+    }
+
+    // MARK: - N10 over HTTP
+
+    /// Over the real routes, a batch begun with one token answers another with `not_yours`, which the sender reads as
+    /// "send it again", not as a refusal of the file.
+    func testAnotherTokensBatchAnswersNotYoursOverHTTP() async throws {
+        let tokens = VaultTokens(url: scratch.appendingPathComponent("tokens.json"))
+        let base = receiver()
+        let configuration = VaultServer.Configuration(libraries: [], name: "Test base", version: "test", port: 0, listen: .local,
+                                                      stateFolder: scratch.appendingPathComponent("HomeBase", isDirectory: true),
+                                                      tokens: tokens, uploads: base)
+        let server = VaultServer(configuration: configuration)
+        let port = try await server.start()
+        defer { server.stop() }
+        let url = URL(string: "http://127.0.0.1:\(port)")!
+        let session = URLSession(configuration: .ephemeral)
+        let old = HTTPUploadEndpoint(base: url, token: try tokens.add(name: "Laptop", scopes: [.intake]).secret, session: session)
+        let new = HTTPUploadEndpoint(base: url, token: try tokens.add(name: "Laptop (paired again)", scopes: [.intake]).secret, session: session)
+        let data = Data(repeating: 5, count: 1 << 20)
+        func request(_ id: String, _ name: String) -> UploadCreateRequest {
+            UploadCreateRequest(uploadId: id, batchId: "bat_trip", tripFolder: "MAY-26/BOM-KUL-ADL", batchFiles: 2, fromDevice: "dev_test",
+                                sentPath: name, destinationPath: "MAY-26/BOM-KUL-ADL/" + name, bytes: Int64(data.count), chunkSize: 1 << 20,
+                                sha256: IngestHash.sha256(data))
+        }
+        _ = try await old.create(request("xfr_a", "A.MOV"))
+        do {
+            _ = try await new.create(request("xfr_b", "B.MOV"))
+            XCTFail("another token added to the batch")
+        } catch UploadError.notYours(let why) {
+            XCTAssertTrue(why.contains("paired again"), why)
+        }
+        do {
+            _ = try await new.create(request("xfr_a", "A.MOV"))
+            XCTFail("another token carried the upload on")
+        } catch UploadError.notYours {}
+
+        // A pass taken back: the trip waits for pairing again (nothing is failed), it isn't refused file by file.
+        let revoked = try tokens.add(name: "Old laptop", scopes: [.intake])
+        _ = try tokens.revoke(revoked.token.id)
+        let gone = HTTPUploadEndpoint(base: url, token: revoked.secret, session: session)
+        do {
+            _ = try await gone.create(request("xfr_c", "C.MOV"))
+            XCTFail("a revoked pass was let in")
+        } catch UploadError.transient(let why) {
+            XCTAssertTrue(why.contains("Pair it again"), why)
+        }
+    }
 }
 
 /// One token's side of the receiver, as the base's routes give it (`owner` is the token's id). `uploadsAllowed`: only

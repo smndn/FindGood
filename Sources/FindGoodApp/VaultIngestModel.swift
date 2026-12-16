@@ -112,6 +112,9 @@ struct IngestBundle: Identifiable, Equatable {
     var takenAt: Date?
     var seconds: Double?
     var receipt: ArrivalReceipt?
+    /// Its problem is mended by sending it again as a new batch (begun before this Mac was paired again, or changed on
+    /// the trip drive since it was sent): the button says Send Again.
+    var sendsAgain = false
 
     var id: String { bundle.id }
     var kind: CaptureBundle.Kind { bundle.kind }
