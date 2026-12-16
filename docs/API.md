@@ -120,8 +120,10 @@ X-Content-SHA256: <64 hex: SHA-256 of the body; of no bytes when there is none>
 - The base checks the signature as soon as the head arrives: a token it doesn't know, a `ts` more than 5 minutes off
   its clock (`clock_skew`), a wrong `sig`, or a nonce it has taken in the last 10 minutes (`replayed`) is a 401 before
   any body is read. Then the body must match the declared SHA-256 (422). A body sent without `X-Content-SHA256` is 400.
-- Nonces are remembered in memory: a base that restarts forgets them, so a request captured in the 5 minutes before a
-  restart could be taken once more after it.
+- Nonces are remembered on disk beside the tokens file (`vault-tokens.json.nonces`, yours alone), so a request captured
+  on the way is refused after the base restarts too, and by another server sharing the tokens (the app's base and
+  `findgood serve`). The file stays bounded: a nonce is forgotten 10 minutes after its `ts`, and past 50,000 the oldest
+  are forgotten and a request signed at or before them is refused as `replayed` too (it can't be checked).
 
 ```
 ts=$(date +%s); nonce=$(openssl rand -hex 32); body='{"text":"wing"}'

@@ -305,8 +305,9 @@ after pairing:
 
 - **Signed requests.** Every call carries `Authorization: FindGood-HMAC id=<token id>, ts=, nonce=, sig=` (HMAC-SHA256
   with K over method, path and query, time, nonce, the body's SHA-256, which goes in `X-Content-SHA256` (a chunk's is
-  its `X-Chunk-SHA256`), and the headers the base acts on: `Content-Type`, `Range` and every `X-FindGood-*`). The base refuses a time more than five minutes off its clock and a nonce seen in ten minutes,
-  so a relay can't learn K, change a request or send it again.
+  its `X-Chunk-SHA256`), and the headers the base acts on: `Content-Type`, `Range` and every `X-FindGood-*`). The base refuses a time more than five minutes off its clock and a
+  nonce seen in ten minutes (kept on disk beside the tokens, so a restart or the other server sharing them refuses it
+  too), so a relay can't learn K, change a request or send it again.
 - **No redirects.** No vault call follows one; a 3xx is an error in plain words (an impostor's redirect of the hello to
   the real base is how round 3 got the token, F1).
 - **Hello.** Before anything goes to a base not proved lately on this network, `POST /v1/hello {nonce, keyId}` →

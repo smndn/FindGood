@@ -114,10 +114,9 @@ public final class VaultTokens: @unchecked Sendable {
     public let url: URL
     private let lock = NSLock()
     private var cached: (file: File, stamp: Stamp?)?
-    /// Nonces of signed requests taken lately (`tokenId nonce` → when), so a request sent again is refused.
-    private let nonceLock = NSLock()
-    private var seenNonces: [String: Date] = [:]
-    private var prunedAt = Date.distantPast
+    /// Nonces of signed requests taken lately, kept beside the tokens file (`vault-tokens.json.nonces`), so a request
+    /// sent again is refused after a restart too, and by another server sharing these tokens.
+    let nonces: VaultNonceBook
 
     /// What the tokens file is on disk now: a new one (written by this process or another) always has a new inode.
     private struct Stamp: Equatable {
@@ -134,7 +133,10 @@ public final class VaultTokens: @unchecked Sendable {
         }
     }
 
-    public init(url: URL) { self.url = url }
+    public init(url: URL) {
+        self.url = url
+        nonces = VaultNonceBook(url: URL(fileURLWithPath: url.path + ".nonces"))
+    }
 
     /// `~/Library/Application Support/FindGood/vault-tokens.json`.
     public static var defaultURL: URL {
@@ -255,21 +257,20 @@ public final class VaultTokens: @unchecked Sendable {
                                         message: "This Mac's clock and the home base's are more than 5 minutes apart, so the base refused the request. "
                                             + "Turn on Set time automatically on both (System Settings › General › Date & Time).")), key)
         }
-        let seen = "\(found.id) \(signature.nonce)"
-        let fresh: Bool = nonceLock.withLock {
-            if request.now.timeIntervalSince(prunedAt) > 60 {
-                seenNonces = seenNonces.filter { request.now.timeIntervalSince($0.value) < VaultRequestSignature.nonceMemory }
-                prunedAt = request.now
-            }
-            guard seenNonces[seen] == nil else { return false }
-            seenNonces[seen] = request.now
-            return true
+        let outcome: VaultNonceBook.Outcome
+        do { outcome = try nonces.take(tokenId: found.id, nonce: signature.nonce, ts: signature.ts, now: request.now) } catch {
+            return (.failure(VaultError.from(error)), key)
         }
-        guard fresh else {
+        switch outcome {
+        case .fresh:
+            return (.success(noteUsed(found)), key)
+        case .seen:
             return (.failure(VaultError(status: 401, code: "replayed",
                                         message: "That request was already taken once (a copy of it was sent again), so the base refused it.")), key)
+        case .tooOld:
+            return (.failure(VaultError(status: 401, code: "replayed",
+                                        message: "That request is older than the home base can check right now (it took a great many lately), so it refused it. Send it again.")), key)
         }
-        return (.success(noteUsed(found)), key)
     }
 
     // MARK: A device's own drive

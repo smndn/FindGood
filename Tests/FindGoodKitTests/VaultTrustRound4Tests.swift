@@ -434,6 +434,54 @@ final class VaultTrustRound4Tests: XCTestCase {
         XCTAssertEqual(again.status, 401, "a request captured before the restart was taken again")
     }
 
+    /// The app's base and `findgood serve` share the tokens file: a request one took is refused by the other.
+    func testTwoServersSharingTheTokensRefuseEachOthersReplays() async throws {
+        let tokensURL = root.appendingPathComponent("tokens.json")
+        let (first, _) = try await makeBase(tokens: VaultTokens(url: tokensURL))
+        let (second, _) = try await makeBase(tokens: VaultTokens(url: tokensURL))
+        let mac = try await pairedMac(first, VaultTokens(url: tokensURL))
+        let captured = Box<HTTPRequest?>(nil)
+        let relayURL = try await relay([("POST", "/v1/hello"), ("GET", "/v1/libraries")]) { request in
+            if request.path == "/v1/libraries" { captured.set(request) }
+            return try await Self.pass(request, to: first)
+        }
+        _ = try await client(relayURL, mac).libraries()
+        let again = try await Self.pass(try XCTUnwrap(captured.get), to: second)
+        XCTAssertEqual(again.status, 401, "the other server took a request the first had taken")
+        // Each still takes this Mac's own new requests.
+        _ = try await client(second, mac).libraries()
+        _ = try await client(first, mac).libraries()
+    }
+
+    /// The book on disk stays bounded: what's past the limit is forgotten and anything signed at or before it is
+    /// refused; what's older than the nonce memory goes; another book on the same file sees what this one took.
+    func testTheNonceBookStaysBounded() throws {
+        let url = root.appendingPathComponent("tokens.json.nonces")
+        let book = VaultNonceBook(url: url, limit: 10)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let t0: Int64 = 1_800_000_000 - 200
+        func nonce(_ n: Int) -> String { String(format: "%064x", n) }
+        for n in 0..<25 { XCTAssertEqual(try book.take(tokenId: "tok_a", nonce: nonce(n), ts: t0 + Int64(n), now: now), .fresh) }
+        XCTAssertLessThanOrEqual(book.counts.remembered, 10)
+        XCTAssertLessThanOrEqual(book.counts.lines, 2 * 512)
+        // The newest are still checked; the forgotten ones can't be, so they (and anything as old) are refused.
+        XCTAssertEqual(try book.take(tokenId: "tok_a", nonce: nonce(24), ts: t0 + 24, now: now), .seen)
+        XCTAssertEqual(try book.take(tokenId: "tok_a", nonce: nonce(0), ts: t0, now: now), .tooOld)
+        XCTAssertEqual(try book.take(tokenId: "tok_a", nonce: nonce(99), ts: t0 + 1, now: now), .tooOld)
+        // Another server reading the same file knows them.
+        let other = VaultNonceBook(url: url, limit: 10)
+        XCTAssertEqual(try other.take(tokenId: "tok_a", nonce: nonce(23), ts: t0 + 23, now: now), .seen)
+        XCTAssertEqual(try other.take(tokenId: "tok_b", nonce: nonce(23), ts: t0 + 23, now: now), .fresh, "another token's nonce is its own")
+        XCTAssertEqual(try book.take(tokenId: "tok_b", nonce: nonce(23), ts: t0 + 23, now: now), .seen, "the first didn't see the other's line")
+        // Twenty minutes on, every one of them is past the nonce memory and forgotten (it's off the clock anyway).
+        let later = now.addingTimeInterval(20 * 60)
+        XCTAssertEqual(try book.take(tokenId: "tok_a", nonce: nonce(500), ts: Int64(later.timeIntervalSince1970), now: later), .fresh)
+        XCTAssertEqual(book.counts.remembered, 1)
+        var info = stat()
+        XCTAssertEqual(stat(url.path, &info), 0)
+        XCTAssertEqual(info.st_mode & 0o777, 0o600)
+    }
+
     // MARK: L2. A relay's words never reach the page as the base's
 
     /// The reviewer's R6: after a proved hello, a relay answers 401 with its own "pair this Mac again now". FindGood shows
