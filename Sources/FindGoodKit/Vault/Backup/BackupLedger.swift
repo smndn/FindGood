@@ -148,6 +148,20 @@ public struct BackupLedger: Codable, Equatable, Sendable {
         }
     }
 
+    /// When the rolling window has room for `bytes` again under `budget`: the moment enough of the window's uploads
+    /// have aged out of it. Nil when there is room now, or never (`bytes` alone is over the budget).
+    public func budgetRoom(for bytes: Int64, budget: Int64, window: TimeInterval = 86_400, now: Date) -> Date? {
+        guard bytes <= budget else { return nil }
+        var sent = bytesSent(inLast: window, before: now)
+        guard sent + bytes > budget else { return nil }
+        let cutoff = now.addingTimeInterval(-window)
+        for sample in transfers.filter({ $0.at > cutoff && $0.at <= now }).sorted(by: { $0.at < $1.at }) {
+            sent -= sample.bytes
+            if sent + bytes <= budget { return sample.at.addingTimeInterval(window) }
+        }
+        return now.addingTimeInterval(window)
+    }
+
     /// Records a completed upload, updates the rolling speed estimate, and prunes samples older than 7 days.
     public mutating func recordTransfer(bytes: Int64, durationSeconds: Double, at now: Date) {
         if bytes > 0 {

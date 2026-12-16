@@ -246,6 +246,69 @@ final class VaultRound3FixTests: XCTestCase {
         XCTAssertNotNil(Pruning.vaultSkipReason(for: clip("fg1-r3raw", [copy(raw.id), copy(mirror.id)]), in: library))
     }
 
+    // MARK: F6. A spent budget: the backup loop waits without listing Drive or walking the master
+
+    final class CountingRclone: RcloneRunning, @unchecked Sendable {
+        let inner: LocalRclone
+        private let lock = NSLock()
+        private var lists = 0
+        init(remoteRoot: URL) { inner = LocalRclone(remoteRoot: remoteRoot) }
+        var listings: Int { lock.withLock { lists } }
+        func run(arguments: [String], onProgress: (@Sendable (RcloneProgress) -> Void)?) async throws -> RcloneRunResult {
+            if arguments.first == "lsjson" { lock.withLock { lists += 1 } }
+            return try await inner.run(arguments: arguments, onProgress: onProgress)
+        }
+    }
+
+    func testF6_ASpentBudgetSleepsUntilItHasRoomWithoutListing() async throws {
+        let library = Library(root: root.appendingPathComponent("Library", isDirectory: true))
+        try library.label(.broll, name: "B-roll")
+        let master = root.appendingPathComponent("RAID/RawFootage", isDirectory: true)
+        let drive = root.appendingPathComponent("Drive/RawFootage", isDirectory: true)
+        let a = master.appendingPathComponent("MAY-26/a.mov"), b = master.appendingPathComponent("MAY-26/b.mov")
+        try FileManager.default.createDirectory(at: a.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: drive, withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 1024).write(to: a)
+        try Data(repeating: 2, count: 1024).write(to: b)
+        let clock = ClockBox(Date(timeIntervalSince1970: 1_790_000_000))
+        let rclone = CountingRclone(remoteRoot: drive)
+        let base = HomeBase(stateFolder: root.appendingPathComponent("HomeBase", isDirectory: true),
+                            tokens: VaultTokens(url: root.appendingPathComponent("tokens.json")), name: "Test base",
+                            routeSpeeds: RouteSpeeds(url: root.appendingPathComponent("speeds.json")), backupSchedule: .anyTime,
+                            dailyBudgetBytes: 1500, rclone: { rclone }, clock: { clock.now }, backupPollInterval: 0.05, backupRecheckInterval: 0.05)
+        bases.append(base)
+        try await base.start(HomeBaseSettings(isOn: true, port: 0, listen: "local", libraryFolders: [library.root.path], masterRoot: master.path,
+                                              driveRemote: drive.path))
+        func onDrive() -> Int { [a, b].filter { FileManager.default.fileExists(atPath: drive.appendingPathComponent("MAY-26/\($0.lastPathComponent)").path) }.count }
+        let deadline = Date().addingTimeInterval(5)
+        while onDrive() < 1 && Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(onDrive(), 1, "one file fits the budget")
+        try await Task.sleep(for: .milliseconds(300))
+        let settled = rclone.listings
+        // An arrival's nudge doesn't wake it either.
+        await base.nudgeBackup(byHand: false)
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertEqual(rclone.listings, settled, "Drive was listed again while the budget was spent")
+        XCTAssertEqual(onDrive(), 1)
+
+        // A day on, the budget has room: it carries on by itself.
+        clock.now = clock.now.addingTimeInterval(25 * 3600)
+        let later = Date().addingTimeInterval(5)
+        while onDrive() < 2 && Date() < later { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(onDrive(), 2, "the second file went once the budget had room")
+    }
+
+    func testF6_TheBudgetHasRoomWhenEnoughOfTheDaysUploadsAgeOut() {
+        let now = Date(timeIntervalSince1970: 1_790_000_000)
+        var ledger = BackupLedger()
+        ledger.transfers = [BackupTransferSample(at: now.addingTimeInterval(-20 * 3600), bytes: 600, durationSeconds: 1),
+                            BackupTransferSample(at: now.addingTimeInterval(-2 * 3600), bytes: 600, durationSeconds: 1)]
+        XCTAssertNil(ledger.budgetRoom(for: 300, budget: 1500, now: now), "room now")
+        XCTAssertEqual(ledger.budgetRoom(for: 500, budget: 1500, now: now), now.addingTimeInterval(4 * 3600))
+        XCTAssertEqual(ledger.budgetRoom(for: 1000, budget: 1500, now: now), now.addingTimeInterval(22 * 3600))
+        XCTAssertNil(ledger.budgetRoom(for: 2000, budget: 1500, now: now), "never fits")
+    }
+
     // MARK: F13. The status probe never makes a run say "already running"
 
     func testF13_ARunWaitsOutAStatusProbe() throws {

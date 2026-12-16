@@ -89,6 +89,8 @@ public struct BackupRunResult: Equatable, Sendable {
     public var skippedOverwrites: [BackupPlanItem]
     /// Files that failed to upload or verify during this run.
     public var failedFiles: [(path: String, problem: String)]
+    /// With `.budgetReached`: when the rolling 24-hour budget has room for the next file again.
+    public var budgetFreesAt: Date? = nil
 
     public static func == (lhs: BackupRunResult, rhs: BackupRunResult) -> Bool {
         lhs.stopReason == rhs.stopReason
@@ -101,6 +103,7 @@ public struct BackupRunResult: Equatable, Sendable {
             && lhs.skippedOverwrites == rhs.skippedOverwrites
             && lhs.failedFiles.count == rhs.failedFiles.count
             && zip(lhs.failedFiles, rhs.failedFiles).allSatisfy { $0.path == $1.path && $0.problem == $1.problem }
+            && lhs.budgetFreesAt == rhs.budgetFreesAt
     }
 }
 
@@ -593,7 +596,8 @@ public final class DriveBackup: @unchecked Sendable {
                     verifiedClipLocations: verifiedClips,
                     mismatches: mismatches,
                     skippedOverwrites: skippedOverwrites,
-                    failedFiles: failedFiles
+                    failedFiles: failedFiles,
+                    budgetFreesAt: ledger.budgetRoom(for: nextItem.bytes, budget: config.dailyBudgetBytes, now: now)
                 )
             }
 
