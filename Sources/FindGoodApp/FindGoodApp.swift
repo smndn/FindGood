@@ -62,7 +62,8 @@ struct FindGoodApp: App {
 
         // Settings (⌘,): which AI does each job.
         Settings {
-            SettingsWindow()
+            // AI (which AI does each job), Home base and Backup.
+            VaultSettingsTabs { SettingsWindow() }
                 .environmentObject(model)
                 .environmentObject(goodJunk)
                 .preferredColorScheme(.light)

@@ -10,7 +10,7 @@ import CutGoodCore
 @MainActor
 final class ReviewModel: ObservableObject {
     enum GatherTab: String, Hashable { case archive, web }
-    enum IngestPage: Hashable { case trips, review }
+    enum IngestPage: Hashable { case send, trips, review }
 
     let search = Results(surface: .search)
     let review = Results(surface: .review)
@@ -270,6 +270,7 @@ final class ReviewModel: ObservableObject {
         if arguments.contains("--public-domain-tab") { search.scope = .publicDomain }
         if let tab = argument("--gather").flatMap(GatherTab.init(rawValue:)) { gatherTab = tab }
         if arguments.contains("--review") { ingestPage = .review }
+        if arguments.contains("--send-home") { ingestPage = .send }
         if let page = argument("--project-page").flatMap(ProjectPage.init(rawValue:)) { projectPage = page }
         launchBeat = argument("--beat")
         launchHunt = argument("--hunt").map { Set($0.uppercased().split(separator: ",").map(String.init)) }

@@ -1,0 +1,170 @@
+import SwiftUI
+import FindGoodKit
+
+// Settings › Backup and the backup card on Ingest: the plain Google Drive mirror of the RAID's RawFootage
+// (docs/VAULT.md, "Google Drive backup").
+// INTEGRATION: `DriveBackup` implements `VaultBackupService` and pushes `setup` and `progress` into the model.
+
+/// How far setting the backup up has got.
+enum BackupSetup: Equatable {
+    /// rclone's version when installed; whether Google Drive is connected to it.
+    case notSetUp(rclone: String?, driveConnected: Bool)
+    case ready
+}
+
+/// When the backup may upload.
+enum BackupSchedule: String, CaseIterable, Equatable {
+    case overnight, anyTime
+
+    var words: String { self == .overnight ? "Overnight, 11 pm–8 am" : "Any time" }
+    /// Hours a day it can upload.
+    var hours: Double { self == .overnight ? 9 : 24 }
+}
+
+/// The backup as the pages show it: `BackupStatus` plus what it's doing now.
+struct BackupProgress: Equatable {
+    enum Phase: Equatable {
+        case running
+        case paused
+        /// Outside the schedule: "11 pm".
+        case waitingForWindow(String)
+        /// Google's 750 GB a day is used up.
+        case dailyLimit
+        /// Everything on the RAID is on Drive.
+        case caughtUp
+    }
+    struct Folder: Equatable, Identifiable {
+        var name: String
+        var included: Bool
+        var bytes: Int64?
+        /// Why it's left off, when it is: "Too big and changes all the time".
+        var note: String?
+        var id: String { name }
+    }
+
+    var status: BackupStatus
+    var phase: Phase
+    var bitsPerSecond: Double?
+    var schedule: BackupSchedule
+    var folders: [Folder]
+    /// "gdrive:FlightFormula/RawFootage".
+    var remote: String
+    var lastProblemAt: Date?
+
+    var fraction: Double { status.bytesTotal > 0 ? Double(status.bytesBackedUp) / Double(status.bytesTotal) : 0 }
+    var todayFraction: Double { Double(status.bytesToday) / Double(BackupMath.dailyCap) }
+
+    /// "about 3 weeks at this speed".
+    var eta: String? {
+        guard phase != .caughtUp, let bitsPerSecond, bitsPerSecond > 0 else { return nil }
+        let days = BackupMath.days(remaining: status.bytesTotal - status.bytesBackedUp, bitsPerSecond: bitsPerSecond, hoursPerDay: schedule.hours)
+        return "\(VaultWords.duration(days * 86_400)) at this speed"
+    }
+
+    /// One line on what it's doing.
+    var headline: String {
+        switch phase {
+        case .running: "Backing up" + (bitsPerSecond.map { " · \(VaultWords.speed($0))" } ?? "")
+        case .paused: "Paused"
+        case .waitingForWindow(let at): "Waiting for \(at)"
+        case .dailyLimit: "Google's daily limit reached, carrying on tomorrow"
+        case .caughtUp: "Everything is backed up"
+        }
+    }
+}
+
+enum BackupMath {
+    /// Google lets an account upload 750 GB a day.
+    static let dailyCap: Int64 = 750_000_000_000
+
+    /// Days to upload `remaining` at a speed for so many hours a day, never more than the daily cap a day.
+    static func days(remaining: Int64, bitsPerSecond: Double, hoursPerDay: Double, cap: Int64 = dailyCap) -> Double {
+        guard remaining > 0, bitsPerSecond > 0, hoursPerDay > 0 else { return 0 }
+        let perDay = min(Double(cap), bitsPerSecond / 8 * hoursPerDay * 3600)
+        return Double(remaining) / perDay
+    }
+}
+
+@MainActor protocol VaultBackupService: AnyObject {
+    func attach(_ model: VaultBackupModel)
+    /// Looks for rclone again (after it's installed).
+    func checkAgain()
+    /// Runs rclone's Google Drive sign-in in the browser.
+    func connectDrive()
+    func start()
+    func setPaused(_ paused: Bool)
+    func setSchedule(_ schedule: BackupSchedule)
+}
+
+@MainActor final class VaultBackupModel: ObservableObject {
+    @Published var setup: BackupSetup = .notSetUp(rclone: nil, driveConnected: false)
+    @Published var progress: BackupProgress?
+    let service: VaultBackupService
+
+    init(service: VaultBackupService) {
+        self.service = service
+        service.attach(self)
+    }
+
+    /// INTEGRATION: swap `VaultBackupUnwired()` for `DriveBackup`'s service.
+    static let shared = VaultBackupModel(service: CommandLine.arguments.contains("--vault-fixture")
+                                         ? VaultBackupFixture(.running) : VaultBackupUnwired())
+}
+
+/// Until `DriveBackup` is wired: not set up, and nothing happens.
+@MainActor final class VaultBackupUnwired: VaultBackupService {
+    func attach(_ model: VaultBackupModel) { model.setup = .notSetUp(rclone: nil, driveConnected: false) }
+    func checkAgain() {}
+    func connectDrive() {}
+    func start() {}
+    func setPaused(_ paused: Bool) {}
+    func setSchedule(_ schedule: BackupSchedule) {}
+}
+
+/// Made-up backups for snapshots and `--vault-fixture`: 4.2 of 13 TB at 42 Mbps.
+@MainActor final class VaultBackupFixture: VaultBackupService {
+    enum Scenario { case notInstalled, notConnected, running, dailyLimit, paused }
+    private let scenario: Scenario
+    private weak var model: VaultBackupModel?
+    init(_ scenario: Scenario) { self.scenario = scenario }
+
+    static func progress(_ phase: BackupProgress.Phase, today: Int64 = 512_000_000_000, problem: String? = nil) -> BackupProgress {
+        BackupProgress(
+            status: BackupStatus(locationId: "loc_googledrivebackup7k2m4q9xw", filesTotal: 948_112, filesBackedUp: 312_480,
+                                 bytesTotal: 13_000_000_000_000, bytesBackedUp: 4_200_000_000_000, bytesToday: today,
+                                 paused: phase == .paused, lastProblem: problem),
+            phase: phase, bitsPerSecond: phase == .running ? 42e6 : nil, schedule: .anyTime,
+            folders: [.init(name: "RawFootage", included: true, bytes: 13_000_000_000_000),
+                      .init(name: "Final Cut libraries", included: false, bytes: 6_400_000_000_000, note: "Left off: big, and they change all the time"),
+                      .init(name: "Exports", included: false, bytes: 2_100_000_000_000, note: "Left off")],
+            remote: "gdrive:FlightFormula/RawFootage",
+            lastProblemAt: problem == nil ? nil : Date().addingTimeInterval(-9 * 3600))
+    }
+
+    func attach(_ model: VaultBackupModel) {
+        self.model = model
+        switch scenario {
+        case .notInstalled: model.setup = .notSetUp(rclone: nil, driveConnected: false)
+        case .notConnected: model.setup = .notSetUp(rclone: "1.72.1", driveConnected: false)
+        case .running:
+            model.setup = .ready
+            model.progress = Self.progress(.running, problem: "Google Drive didn't answer for a few minutes at 3:12 am. It tried again at 3:20 and carried on.")
+        case .dailyLimit:
+            model.setup = .ready
+            model.progress = Self.progress(.dailyLimit, today: 742_000_000_000)
+        case .paused:
+            model.setup = .ready
+            model.progress = Self.progress(.paused)
+        }
+    }
+
+    func checkAgain() {}
+    func connectDrive() { model?.setup = .notSetUp(rclone: "1.72.1", driveConnected: true) }
+    func start() { model?.setup = .ready; model?.progress = Self.progress(.running) }
+    func setPaused(_ paused: Bool) {
+        model?.progress?.phase = paused ? .paused : .running
+        model?.progress?.bitsPerSecond = paused ? nil : 42e6
+        model?.progress?.status.paused = paused
+    }
+    func setSchedule(_ schedule: BackupSchedule) { model?.progress?.schedule = schedule }
+}

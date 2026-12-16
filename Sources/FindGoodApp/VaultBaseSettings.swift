@@ -1,0 +1,255 @@
+import SwiftUI
+import AppKit
+import FindGoodKit
+
+/// Settings › Home base. On the base: the switch, where it can be reached, who may reach it, and Add a device. On any
+/// other Mac: connecting to the base.
+struct VaultBaseSettings: View {
+    @ObservedObject var model: VaultBaseModel
+
+    @MainActor init(model: VaultBaseModel? = nil) { self.model = model ?? .shared }
+
+    static let duties: [(symbol: String, words: String)] = [
+        ("tray.and.arrow.down", "Takes trip uploads and files them into the RAID"),
+        ("text.magnifyingglass", "Indexes new footage, so every Mac can search it"),
+        ("externaldrive.badge.icloud", "Backs up to Google Drive"),
+        ("app.connected.to.app.below.fill", "Answers CutGood, PilotGood and agents")
+    ]
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle(isOn: Binding(get: { model.isBase }, set: { model.service.setHomeBase($0) })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("This Mac is the home base").font(.system(size: 13, weight: .semibold))
+                        Text("The Mac that keeps the RAID. It needs to stay on.").font(.system(size: 11)).foregroundStyle(.secondary)
+                    }
+                }
+                .toggleStyle(.switch)
+                VStack(alignment: .leading, spacing: 7) {
+                    ForEach(Self.duties, id: \.words) { duty in
+                        HStack(spacing: 10) {
+                            Image(systemName: duty.symbol).font(.system(size: 12)).foregroundStyle(model.isBase ? Tone.blue : Color.secondary)
+                                .frame(width: 20)
+                            Text(duty.words).font(.system(size: 12)).foregroundStyle(model.isBase ? .primary : .secondary)
+                        }
+                    }
+                }
+                .padding(.vertical, 3)
+                .accessibilityElement(children: .combine)
+            }
+            if model.isBase {
+                reachable
+                clients
+                addDevice
+            } else {
+                connect
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: The base
+
+    private var reachable: some View {
+        Section {
+            LabeledContent("Status") {
+                HStack(spacing: 6) {
+                    StatusDot(color: model.running ? Tone.keep : Tone.danger)
+                    Text(model.running ? "Answering" + (model.since.map { " since \($0.formatted(.dateTime.weekday(.wide).hour().minute()))" } ?? "") : "Stopped")
+                }
+            }
+            ForEach(model.addresses, id: \.host) { address in
+                LabeledContent(address.label) {
+                    HStack(spacing: 6) {
+                        Text("\(address.host):\(String(model.port))").font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
+                            .lineLimit(1).truncationMode(.middle)
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString("http://\(address.host):\(model.port)", forType: .string)
+                        } label: { Image(systemName: "doc.on.doc").font(.system(size: 11)) }
+                        .buttonStyle(.borderless)
+                        .help("Copy the address")
+                        .accessibilityLabel("Copy \(address.label) address")
+                    }
+                }
+            }
+            LabeledContent("Port") {
+                TextField("Port", value: Binding(get: { model.port }, set: { model.service.setPort($0) }), format: .number.grouping(.never))
+                    .labelsHidden().frame(width: 70).multilineTextAlignment(.trailing)
+            }
+        } header: {
+            Text("Reachable at")
+        } footer: {
+            VaultHint("Other Macs use the home network address when they're home, and Tailscale when they're away.")
+        }
+    }
+
+    private var clients: some View {
+        Section {
+            if model.clients.isEmpty {
+                Text("Nothing yet. Add a device below.").foregroundStyle(.secondary)
+            }
+            ForEach(model.clients) { client in
+                HStack(spacing: 12) {
+                    Image(systemName: client.symbol).font(.system(size: 15)).foregroundStyle(Tone.ink.opacity(0.75))
+                        .frame(width: 32, height: 32)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(client.name).font(.system(size: 13, weight: .semibold))
+                        Text(VaultWords.scopes(client.scopes)).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
+                    }
+                    Spacer(minLength: 8)
+                    Text(client.lastSeen.map { VaultWords.ago($0).vaultSentence } ?? "Never").font(.system(size: 11)).foregroundStyle(.secondary)
+                        .help("Last seen")
+                    Button("Remove") { model.service.remove(client: client.id) }.controlSize(.small)
+                        .help("It will need a new code to connect again")
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("\(client.name). \(VaultWords.scopes(client.scopes)). Last seen \(client.lastSeen.map { VaultWords.ago($0) } ?? "never").")
+            }
+        } header: {
+            Text("Devices and apps")
+        }
+    }
+
+    @ViewBuilder private var addDevice: some View {
+        Section {
+            if let pairing = model.pairing {
+                VaultPairingCode(pairing: pairing) { model.service.cancelPairing() }
+            } else {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Add a device").font(.system(size: 13, weight: .semibold))
+                        Text("Shows a 6-digit code to type on the other Mac, in Settings › Home base.").font(.system(size: 11)).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Show a Code") { model.service.startPairing() }
+                }
+            }
+        }
+    }
+
+    // MARK: Not the base
+
+    @ViewBuilder private var connect: some View {
+        if case .connected(let name, let route) = model.connection {
+            Section {
+                HStack(spacing: 10) {
+                    StatusDot(color: Tone.keep, size: 9)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Connected to \(name)").font(.system(size: 13, weight: .semibold))
+                        Text("Reaching it \(route). Trips you drop on Ingest go there.").font(.system(size: 11)).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Disconnect") { model.service.disconnect() }.controlSize(.small)
+                }
+            } header: {
+                Text("Your home base")
+            }
+        } else {
+            if let bases = model.accountBases {
+                Section {
+                    if bases.isEmpty { Text("No home base in your account yet.").foregroundStyle(.secondary) }
+                    ForEach(bases) { base in
+                        HStack(spacing: 12) {
+                            Image(systemName: "house").font(.system(size: 15)).foregroundStyle(Tone.blue)
+                                .frame(width: 32, height: 32)
+                                .background(RoundedRectangle(cornerRadius: 8).fill(Tone.blue.opacity(0.1)))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(base.name).font(.system(size: 13, weight: .semibold))
+                                Text([base.lastSeen.map { "Seen \(VaultWords.ago($0))" }, base.route].compactMap { $0 }.joined(separator: " · "))
+                                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Connect") { model.service.connect(accountBase: base.id) }.buttonStyle(.borderedProminent)
+                        }
+                    }
+                } header: {
+                    Text("From your Good Junk account")
+                }
+            }
+            Section {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(model.accountBases == nil ? "Connect to your home base" : "Or type its code").font(.system(size: 13, weight: .semibold))
+                    Text("On the home base, open Settings › Home base and click Show a Code. Type the 6 digits here.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 12) {
+                        TextField("Pairing code", text: $model.code, prompt: Text("000 000"))
+                            .labelsHidden()
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 26, weight: .semibold, design: .monospaced))
+                            .frame(width: 170)
+                            .padding(.horizontal, 12).padding(.vertical, 6)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.05)))
+                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(isFailed ? Tone.danger.opacity(0.6) : Color.primary.opacity(0.12)))
+                            .onSubmit { connectWithCode() }
+                            .accessibilityLabel("Pairing code")
+                        Button("Connect") { connectWithCode() }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(digits.count != 6 || model.connection == .connecting)
+                        if model.connection == .connecting { ProgressView().controlSize(.small) }
+                    }
+                    if case .failed(let why) = model.connection {
+                        Text(why).font(.system(size: 11)).foregroundStyle(Tone.danger).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.vertical, 4)
+            } header: {
+                if model.accountBases == nil { Text("Your home base") }
+            } footer: {
+                if model.accountBases == nil {
+                    VaultHint("Signed in with Good Junk (in Gather), FindGood finds your home base without a code.")
+                }
+            }
+        }
+    }
+
+    private var digits: String { model.code.filter(\.isNumber) }
+    private var isFailed: Bool { if case .failed = model.connection { true } else { false } }
+    private func connectWithCode() { if digits.count == 6 { model.service.connect(code: digits) } }
+}
+
+/// The pairing code, big, with how long it still works.
+struct VaultPairingCode: View {
+    let pairing: PairingCode
+    let cancel: () -> Void
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let left = max(0, pairing.expires.timeIntervalSince(context.date))
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Text("Add a device").font(.system(size: 13, weight: .semibold))
+                    Spacer()
+                    Button("Cancel", action: cancel).controlSize(.small)
+                }
+                HStack(spacing: 8) {
+                    ForEach(Array(pairing.code.enumerated()), id: \.offset) { index, digit in
+                        Text(String(digit))
+                            .font(.system(size: 34, weight: .semibold, design: .rounded)).monospacedDigit()
+                            .frame(width: 46, height: 60)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(left > 0 ? Tone.blue.opacity(0.08) : Color.primary.opacity(0.04)))
+                            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(left > 0 ? Tone.blue.opacity(0.35) : Color.primary.opacity(0.1)))
+                            .foregroundStyle(left > 0 ? Tone.ink : Color.secondary)
+                        if index == 2 { Spacer().frame(width: 10) }
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .accessibilityElement()
+                .accessibilityLabel("Pairing code \(pairing.code.map(String.init).joined(separator: " "))")
+                VStack(alignment: .leading, spacing: 6) {
+                    Meter(fraction: left / PairingCode.lasts, tint: left < 60 ? Tone.amber : Tone.blue, height: 3, track: Color.primary.opacity(0.08))
+                    HStack {
+                        Text("Type it on the other Mac, in Settings › Home base.").font(.system(size: 11)).foregroundStyle(.secondary)
+                        Spacer()
+                        Text(left > 0 ? "Works for \(Int(left) / 60):\(String(format: "%02d", Int(left) % 60))" : "Ran out. Show a new one.")
+                            .font(.system(size: 11, weight: .medium)).monospacedDigit()
+                            .foregroundStyle(left < 60 ? Tone.amber : .secondary)
+                    }
+                }
+            }
+            .padding(.vertical, 6)
+        }
+    }
+}
