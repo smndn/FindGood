@@ -57,6 +57,15 @@ public struct ClipRecord: Codable, Equatable, Sendable {
     /// Music libraries only: how a track was made and what it sounds like, copied from CutGood's note
     /// (`MusicTracks`); empty for a track dropped in by hand. Never footage.
     public var music: Music?
+    /// The vault (docs/VAULT.md): the full file's SHA-256, lowercase hex, once the whole original was read
+    /// (`LocationVerifier`). A copy anywhere counts only when its bytes hash to this. Kept in the sidecar too.
+    public var sha256: String?
+    /// The vault: the home base's revision of this record, raised on every change it applies, so a mirror asks only
+    /// for what changed since. Catalogue only, never in a sidecar.
+    public var rev: Int?
+    /// The vault: every place the clip's bytes are known to be (`ClipLocation`, by `VaultLocation.id`). Catalogue only,
+    /// never in a sidecar: a verify pass must not rewrite files CutGood watches.
+    public var locations: [ClipLocation]?
     /// The transcript and shot index, decoded or still to be read (`ClipDetails`), shared by copies until one changes.
     var details = ClipDetails()
 
@@ -80,7 +89,7 @@ public struct ClipRecord: Codable, Equatable, Sendable {
         return details
     }
 
-    private enum CodingKeys: String, CodingKey { case schema, id, source, media, facts, transcript, sheet, classification, skipped, review, library, problem, origin, usage, rating, foundFor, shelf, screenText, shotIndex, music }
+    private enum CodingKeys: String, CodingKey { case schema, id, source, media, facts, transcript, sheet, classification, skipped, review, library, problem, origin, usage, rating, foundFor, shelf, screenText, shotIndex, music, sha256, rev, locations }
 
     /// Facts and the sheet are worked out again for free, so an older shape of either is
     /// dropped rather than making the whole record unreadable. Everything else must decode:
@@ -109,12 +118,17 @@ public struct ClipRecord: Codable, Equatable, Sendable {
         let shotIndex = (try? c.decodeIfPresent(ShotIndex.self, forKey: .shotIndex)) ?? nil
         // Copied from CutGood's note, so it is read again rather than making the record unreadable.
         music = (try? c.decodeIfPresent(Music.self, forKey: .music)) ?? nil
+        // The vault's fields: checked again from the files rather than making the record unreadable.
+        sha256 = (try? c.decodeIfPresent(String.self, forKey: .sha256)) ?? nil
+        rev = (try? c.decodeIfPresent(Int.self, forKey: .rev)) ?? nil
+        locations = (try? c.decodeIfPresent([ClipLocation].self, forKey: .locations)) ?? nil
         details = ClipDetails(transcript: transcript, shotIndex: shotIndex)
     }
 
     /// Every field as the record format has it (`encode` would have been made the same way: optional fields left out
     /// when nil). With `ClipRecord.lightKey` set in the encoder's user info, the transcript and shot index are left out
-    /// (the record index keeps them apart, `RecordIndex`).
+    /// (the record index keeps them apart, `RecordIndex`). With `ClipRecord.sidecarKey`, `locations` and `rev` are left
+    /// out (the sidecar beside media, `Library.save`).
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(schema, forKey: .schema)
@@ -138,10 +152,17 @@ public struct ClipRecord: Codable, Equatable, Sendable {
         try c.encodeIfPresent(screenText, forKey: .screenText)
         if !light { try c.encodeIfPresent(shotIndex, forKey: .shotIndex) }
         try c.encodeIfPresent(music, forKey: .music)
+        try c.encodeIfPresent(sha256, forKey: .sha256)
+        if encoder.userInfo[Self.sidecarKey] as? Bool != true {
+            try c.encodeIfPresent(rev, forKey: .rev)
+            try c.encodeIfPresent(locations, forKey: .locations)
+        }
     }
 
     /// Encoder user info: leave out the transcript and the shot index.
     public static let lightKey = CodingUserInfoKey(rawValue: "findgood.light")!
+    /// Encoder user info: the sidecar beside media, without `locations` and `rev`.
+    public static let sidecarKey = CodingUserInfoKey(rawValue: "findgood.sidecar")!
 
     /// The shelves of an Overlay library, by the folder a file sits in.
     public enum Shelf {

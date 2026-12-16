@@ -44,7 +44,8 @@ public struct Library: Sendable {
     }
 
     /// Labels the folder, making it a library of that kind if it isn't one yet. Refuses to turn a
-    /// library of another kind into this one: they never mix.
+    /// library of another kind into this one: they never mix. A library gets its permanent id (`LibraryInfo.id`) here
+    /// if it has none yet, and a new name keeps the old one in `formerNames`.
     @discardableResult
     public func label(_ kind: LibraryInfo.Kind, name: String? = nil) throws -> LibraryInfo {
         if FileManager.default.fileExists(atPath: infoURL.path), info() == nil {
@@ -55,9 +56,10 @@ public struct Library: Sendable {
         }
         var info = (try? Data(contentsOf: infoURL)).flatMap { try? FileIO.decoder.decode(LibraryInfo.self, from: $0) }
             ?? LibraryInfo(kind: kind, name: name ?? root.lastPathComponent)
-        if let name { info.name = name }
+        if let name { info.rename(to: name) }
+        if info.id == nil { info.id = VaultID.make("lib") }
         try prepare()
-        try FileIO.writeAtomically(try FileIO.encoder.encode(info), to: infoURL)
+        try FileIO.writeIfChanged(try FileIO.encoder.encode(info), to: infoURL)
         return info
     }
 
@@ -134,11 +136,18 @@ public struct Library: Sendable {
 
     /// Writes the catalog entry, and the sidecar beside the copy when the clip is in the library. A file that already
     /// holds the same record is left alone (nothing changed, so nothing is written and no reader is woken).
-    public func save(_ record: ClipRecord) throws {
+    ///
+    /// The sidecar is the record without `locations` and `rev` (`ClipRecord.sidecarKey`): where copies are and the
+    /// base's revision change with every verify pass and sync, and must never rewrite the files CutGood watches.
+    public func save(_ record: ClipRecord) throws { try save(record, sidecar: true) }
+
+    /// `sidecar: false` writes only the catalog entry: for a change no sidecar carries (`locations`, `rev`), so the
+    /// files beside media are not even compared.
+    public func save(_ record: ClipRecord, sidecar: Bool) throws {
         let data = try FileIO.encoder.encode(record)
         if try FileIO.writeIfChanged(data, to: recordURL(record.id)) { LibraryStore.shared.saved(record, data: data, in: self) }
-        if let copy = record.library {
-            try FileIO.writeIfChanged(data, to: root.appendingPathComponent(copy.relativePath + ".findgood.json"))
+        if sidecar, let copy = record.library {
+            try FileIO.writeIfChanged(try FileIO.sidecarEncoder.encode(record), to: root.appendingPathComponent(copy.relativePath + ".findgood.json"))
         }
     }
 
@@ -262,19 +271,50 @@ public struct LibraryInfo: Codable, Equatable, Sendable {
     public var kind: Kind
     public var name: String
     public var created = Date()
+    /// The library's permanent id (`lib_…`, `VaultID`): made the first time FindGood writes this file, never changed,
+    /// and the same on every drive that holds this library. Nil in a file from before the vault until FindGood next
+    /// writes it (`Library.ensureIdentity()`); reading never makes one.
+    public var id: String?
+    /// Who the library belongs to: a Good Junk organisation when signed in, else just a name.
+    public var org: OrgRef?
+    /// Names it had before, oldest first. A reader that remembered the library by name (CutGood's `broll:<name>`)
+    /// still finds it. The folder on disk keeps its name.
+    public var formerNames: [String]?
 
-    public init(kind: Kind, name: String) { self.kind = kind; self.name = name }
+    public init(kind: Kind, name: String, id: String? = nil, org: OrgRef? = nil, formerNames: [String]? = nil) {
+        self.kind = kind; self.name = name; self.id = id; self.org = org; self.formerNames = formerNames
+    }
 
-    private enum CodingKeys: String, CodingKey { case schema, kind, name, created }
+    private enum CodingKeys: String, CodingKey { case schema, kind, name, created, id, org, formerNames }
 
-    /// CutGood labels a Music library with only `schema`, `kind` and `name`; the rest take defaults.
+    /// CutGood labels a Music library with only `schema`, `kind` and `name`; the rest take defaults. A file from before
+    /// the vault has no `id`, `org` or `formerNames`. Present but unreadable, they make the file unreadable, so it is
+    /// left alone rather than given a second id or losing its old names.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         schema = try c.decodeIfPresent(String.self, forKey: .schema) ?? "findgood.library.v1"
         kind = try c.decode(Kind.self, forKey: .kind)
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         created = (try? c.decodeIfPresent(Date.self, forKey: .created)) ?? Date()
+        id = try c.decodeIfPresent(String.self, forKey: .id)
+        org = try c.decodeIfPresent(OrgRef.self, forKey: .org)
+        formerNames = try c.decodeIfPresent([String].self, forKey: .formerNames)
     }
+
+    /// A new name; the old one goes into `formerNames` (once), and a former name taken back leaves that list.
+    /// Blank names are ignored.
+    public mutating func rename(to newName: String) {
+        let newName = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !newName.isEmpty, newName != name else { return }
+        var former = formerNames ?? []
+        if !name.isEmpty, !former.contains(name) { former.append(name) }
+        former.removeAll { $0 == newName }
+        formerNames = former.isEmpty ? nil : former
+        name = newName
+    }
+
+    /// Whether the library is called this now or was once (exact words, as CutGood stored them).
+    public func isNamed(_ candidate: String) -> Bool { candidate == name || (formerNames ?? []).contains(candidate) }
 }
 
 extension Library {
@@ -291,6 +331,15 @@ enum FileIO {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .iso8601
+        return encoder
+    }()
+
+    /// As `encoder`, for the sidecar beside media: the record without `locations` and `rev` (`ClipRecord.sidecarKey`).
+    static let sidecarEncoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.userInfo[ClipRecord.sidecarKey] = true
         return encoder
     }()
 
