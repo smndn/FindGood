@@ -1,0 +1,346 @@
+import Foundation
+import Darwin
+
+/// Hybrid logical clock producing strictly monotonic `VaultStamp` values for one device,
+/// even if the Mac's wall clock stays flat or jumps backwards.
+public final class VaultClock: @unchecked Sendable {
+    public let deviceId: String
+    private let nowMs: @Sendable () -> Int64
+    private let lock = NSLock()
+    private var lastStamp: VaultStamp?
+
+    public init(
+        deviceId: String,
+        initial: VaultStamp? = nil,
+        nowMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
+    ) {
+        self.deviceId = deviceId
+        self.lastStamp = initial
+        self.nowMs = nowMs
+    }
+
+    /// The last stamp issued or observed, if any.
+    public var current: VaultStamp? {
+        lock.withLock { lastStamp }
+    }
+
+    /// Issues the next stamp, guaranteed strictly greater than every earlier stamp from this clock.
+    public func tick() -> VaultStamp {
+        lock.withLock {
+            let physical = nowMs()
+            let next: VaultStamp
+            if let last = lastStamp {
+                if physical > last.ms {
+                    next = VaultStamp(ms: physical, counter: 0, device: deviceId)
+                } else {
+                    next = VaultStamp(ms: last.ms, counter: last.counter + 1, device: deviceId)
+                }
+            } else {
+                next = VaultStamp(ms: physical, counter: 0, device: deviceId)
+            }
+            lastStamp = next
+            return next
+        }
+    }
+
+    /// Advances the clock past a stamp seen from another device (or a restored journal entry).
+    @discardableResult
+    public func observe(_ remote: VaultStamp) -> VaultStamp {
+        lock.withLock {
+            let physical = nowMs()
+            let lastMs = lastStamp?.ms ?? Int64.min
+            let lastCounter = lastStamp?.counter ?? 0
+            let maxMs = max(physical, max(lastMs, remote.ms))
+            let counter: Int
+            if maxMs == lastMs && maxMs == remote.ms {
+                counter = max(lastCounter, remote.counter) + 1
+            } else if maxMs == lastMs {
+                counter = lastCounter + 1
+            } else if maxMs == remote.ms {
+                counter = remote.counter + 1
+            } else {
+                counter = 0
+            }
+            let next = VaultStamp(ms: maxMs, counter: counter, device: deviceId)
+            lastStamp = next
+            return next
+        }
+    }
+
+    /// Seeds the clock from an already-issued local stamp (when re-opening an existing journal).
+    func restore(_ stamp: VaultStamp) {
+        lock.withLock {
+            if let last = lastStamp {
+                if stamp > last { lastStamp = stamp }
+            } else {
+                lastStamp = stamp
+            }
+        }
+    }
+}
+
+/// Tracks what sequence number the home base has confirmed for one mirror journal.
+public struct JournalCursor: Codable, Equatable, Sendable {
+    public var deviceId: String
+    public var acknowledgedSeq: Int
+    public var updatedAt: Date
+
+    public init(deviceId: String, acknowledgedSeq: Int = 0, updatedAt: Date = Date()) {
+        self.deviceId = deviceId
+        self.acknowledgedSeq = acknowledgedSeq
+        self.updatedAt = updatedAt
+    }
+}
+
+/// A corrupted or half-written journal line skipped during reading (for example after a crash mid-write).
+public struct TornLine: Equatable, Sendable {
+    /// 1-based line number in the `.jsonl` file.
+    public var lineNumber: Int
+    public var raw: String
+    public var reason: String
+
+    public init(lineNumber: Int, raw: String, reason: String) {
+        self.lineNumber = lineNumber
+        self.raw = raw
+        self.reason = reason
+    }
+}
+
+/// Valid entries read from a journal, along with any torn lines that were skipped instead of breaking reading.
+public struct JournalReadResult: Equatable, Sendable {
+    public var entries: [JournalEntry]
+    public var tornLines: [TornLine]
+
+    public init(entries: [JournalEntry] = [], tornLines: [TornLine] = []) {
+        self.entries = entries
+        self.tornLines = tornLines
+    }
+}
+
+/// Append-only per-device journal at `.findgood/journal/<deviceId>.jsonl`, one `JournalEntry` per line.
+/// Survives crashes mid-write (a torn last line is skipped and reported, never breaks reading) and keeps
+/// a cursor file at `.findgood/journal/<deviceId>.cursor.json` for what the home base has acknowledged.
+public final class MirrorJournal: @unchecked Sendable {
+    public let deviceId: String
+    public let journalURL: URL
+    public let cursorURL: URL
+    public let clock: VaultClock
+
+    private let lock = NSLock()
+    private var lastSeq: Int = 0
+    private var initializedFromDisk = false
+
+    private static let lineEncoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .iso8601
+        return encoder
+    }()
+
+    public init(
+        library: Library,
+        deviceId: String,
+        clock: VaultClock? = nil
+    ) {
+        self.deviceId = deviceId
+        let folder = library.workspace.appendingPathComponent("journal", isDirectory: true)
+        self.journalURL = folder.appendingPathComponent("\(deviceId).jsonl")
+        self.cursorURL = folder.appendingPathComponent("\(deviceId).cursor.json")
+        self.clock = clock ?? VaultClock(deviceId: deviceId)
+    }
+
+    public init(
+        directory: URL,
+        deviceId: String,
+        clock: VaultClock? = nil
+    ) {
+        self.deviceId = deviceId
+        self.journalURL = directory.appendingPathComponent("\(deviceId).jsonl")
+        self.cursorURL = directory.appendingPathComponent("\(deviceId).cursor.json")
+        self.clock = clock ?? VaultClock(deviceId: deviceId)
+    }
+
+    /// Appends one entry with the next monotonic `seq` and hybrid logical clock stamp, fsynced to disk.
+    @discardableResult
+    public func append(
+        libraryId: String,
+        clipId: String,
+        baseRev: Int?,
+        op: JournalEntry.Op
+    ) throws -> JournalEntry {
+        try lock.withLock {
+            try recoverStateLocked()
+            let seq = lastSeq + 1
+            let stamp = clock.tick()
+            let entry = JournalEntry(
+                seq: seq,
+                stamp: stamp,
+                libraryId: libraryId,
+                clipId: clipId,
+                baseRev: baseRev,
+                op: op
+            )
+            let encoded = try Self.lineEncoder.encode(entry)
+            try appendLineLocked(encoded)
+            lastSeq = seq
+            return entry
+        }
+    }
+
+    /// Reads all valid entries with `seq > after`, reporting any torn lines instead of failing.
+    public func read(after seq: Int = 0) throws -> JournalReadResult {
+        try lock.withLock {
+            try readLocked(after: seq)
+        }
+    }
+
+    /// Convenience returning entries with `seq > after` and optionally notifying on skipped torn lines.
+    public func entries(after seq: Int, onTornLine: ((TornLine) -> Void)? = nil) throws -> [JournalEntry] {
+        let result = try read(after: seq)
+        if let onTornLine {
+            for torn in result.tornLines { onTornLine(torn) }
+        }
+        return result.entries
+    }
+
+    /// Reads the acknowledgement cursor (defaults to `acknowledgedSeq = 0` when no cursor file exists yet).
+    public func cursor() throws -> JournalCursor {
+        try lock.withLock {
+            try loadCursorLocked()
+        }
+    }
+
+    /// Advances the acknowledgement cursor monotonically (never moves backwards).
+    @discardableResult
+    public func acknowledge(seq: Int, at date: Date = Date()) throws -> JournalCursor {
+        try lock.withLock {
+            var current = try loadCursorLocked()
+            if seq > current.acknowledgedSeq {
+                current.acknowledgedSeq = seq
+                current.updatedAt = date
+                let data = try FileIO.encoder.encode(current)
+                try FileIO.writeAtomically(data, to: cursorURL)
+            }
+            return current
+        }
+    }
+
+    /// Entries not yet acknowledged by the home base (those with `seq > cursor().acknowledgedSeq`).
+    public func unacknowledged() throws -> JournalReadResult {
+        try lock.withLock {
+            let ack = try loadCursorLocked().acknowledgedSeq
+            return try readLocked(after: ack)
+        }
+    }
+
+    // MARK: - Internals
+
+    private func recoverStateLocked() throws {
+        guard !initializedFromDisk else { return }
+        let result = try readLocked(after: 0)
+        for entry in result.entries {
+            if entry.seq > lastSeq { lastSeq = entry.seq }
+            clock.restore(entry.stamp)
+        }
+        initializedFromDisk = true
+    }
+
+    private func readLocked(after seq: Int) throws -> JournalReadResult {
+        guard FileManager.default.fileExists(atPath: journalURL.path) else {
+            return JournalReadResult()
+        }
+        let data = try Data(contentsOf: journalURL)
+        if data.isEmpty { return JournalReadResult() }
+
+        let newline: UInt8 = 0x0A
+        var entries: [JournalEntry] = []
+        var tornLines: [TornLine] = []
+
+        var lineNumber = 0
+        var start = data.startIndex
+        let end = data.endIndex
+
+        while start < end {
+            lineNumber += 1
+            let lineEnd = data[start..<end].firstIndex(of: newline) ?? end
+            let slice = data[start..<lineEnd]
+            start = lineEnd < end ? data.index(after: lineEnd) : end
+
+            // Skip completely empty or whitespace-only lines.
+            if slice.isEmpty || slice.allSatisfy({ $0 == 0x20 || $0 == 0x09 || $0 == 0x0D }) {
+                continue
+            }
+
+            do {
+                let entry = try FileIO.decoder.decode(JournalEntry.self, from: Data(slice))
+                if entry.seq > seq {
+                    entries.append(entry)
+                }
+            } catch {
+                let raw = String(data: Data(slice), encoding: .utf8) ?? "<invalid UTF-8 (\(slice.count) bytes)>"
+                tornLines.append(TornLine(
+                    lineNumber: lineNumber,
+                    raw: raw,
+                    reason: error.localizedDescription
+                ))
+            }
+        }
+
+        entries.sort { $0.seq < $1.seq }
+        return JournalReadResult(entries: entries, tornLines: tornLines)
+    }
+
+    private func appendLineLocked(_ jsonBytes: Data) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: journalURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        var payload = Data()
+        // If a prior crash left a torn line without a trailing newline, isolate it before writing the new entry.
+        if fm.fileExists(atPath: journalURL.path) {
+            let existingHandle = try FileHandle(forReadingFrom: journalURL)
+            defer { try? existingHandle.close() }
+            let size = try existingHandle.seekToEnd()
+            if size > 0 {
+                try existingHandle.seek(toOffset: size - 1)
+                if let lastByte = try existingHandle.read(upToCount: 1)?.first, lastByte != 0x0A {
+                    payload.append(0x0A)
+                }
+            }
+        }
+        payload.append(jsonBytes)
+        payload.append(0x0A)
+
+        let fd = open(journalURL.path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+        guard fd >= 0 else {
+            throw FindGoodError.invalid("Could not open journal \(journalURL.path): \(String(cString: strerror(errno)))")
+        }
+        defer { close(fd) }
+
+        try payload.withUnsafeBytes { rawBuffer in
+            guard var base = rawBuffer.baseAddress else { return }
+            var remaining = rawBuffer.count
+            while remaining > 0 {
+                let written = Darwin.write(fd, base, remaining)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    throw FindGoodError.invalid("Failed to write journal \(journalURL.path): \(String(cString: strerror(errno)))")
+                }
+                remaining -= written
+                base = base.advanced(by: written)
+            }
+        }
+
+        // Flush to stable storage so a power loss does not drop acknowledged writes.
+        if fcntl(fd, F_FULLFSYNC) != 0 && errno == ENOTSUP {
+            _ = fsync(fd)
+        }
+    }
+
+    private func loadCursorLocked() throws -> JournalCursor {
+        guard FileManager.default.fileExists(atPath: cursorURL.path) else {
+            return JournalCursor(deviceId: deviceId, acknowledgedSeq: 0, updatedAt: Date(timeIntervalSince1970: 0))
+        }
+        let data = try Data(contentsOf: cursorURL)
+        return try FileIO.decoder.decode(JournalCursor.self, from: data)
+    }
+}

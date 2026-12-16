@@ -1,0 +1,921 @@
+import Foundation
+
+/// A conflict the home base refused to resolve silently: Simon decides which value stands.
+/// Stored in `.findgood/needs-a-look.json`.
+public struct NeedsALookItem: Codable, Equatable, Identifiable, Sendable {
+    public enum Field: String, Codable, Sendable { case review, rating }
+
+    public var id: String
+    public var libraryId: String
+    public var clipId: String
+    public var field: Field
+    /// What the master currently holds ("keep", "reject", "4", or nil when unset).
+    public var masterValue: String?
+    /// What the mirror asked to set.
+    public var mirrorValue: String?
+    public var fromDevice: String
+    public var entrySeq: Int
+    public var entryStamp: VaultStamp
+    public var entryBaseRev: Int?
+    public var masterRev: Int
+    /// Plain-English explanation of why this needs Simon's attention.
+    public var reason: String
+    public var createdAt: Date
+
+    public init(
+        id: String = VaultID.make("nal"),
+        libraryId: String,
+        clipId: String,
+        field: Field,
+        masterValue: String?,
+        mirrorValue: String?,
+        fromDevice: String,
+        entrySeq: Int,
+        entryStamp: VaultStamp,
+        entryBaseRev: Int?,
+        masterRev: Int,
+        reason: String,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.libraryId = libraryId
+        self.clipId = clipId
+        self.field = field
+        self.masterValue = masterValue
+        self.mirrorValue = mirrorValue
+        self.fromDevice = fromDevice
+        self.entrySeq = entrySeq
+        self.entryStamp = entryStamp
+        self.entryBaseRev = entryBaseRev
+        self.masterRev = masterRev
+        self.reason = reason
+        self.createdAt = createdAt
+    }
+}
+
+/// On-disk envelope for `.findgood/needs-a-look.json`.
+public struct NeedsALookList: Codable, Equatable, Sendable {
+    public static let currentSchema = "findgood.needs-a-look.v1"
+
+    public var schema: String
+    public var items: [NeedsALookItem]
+
+    public init(items: [NeedsALookItem] = []) {
+        self.schema = Self.currentSchema
+        self.items = items
+    }
+}
+
+/// A journal entry the base refused to apply (for example, evicting the only verified copy).
+public struct RefusedEntry: Codable, Equatable, Sendable {
+    public var seq: Int
+    public var clipId: String
+    public var reason: String
+
+    public init(seq: Int, clipId: String, reason: String) {
+        self.seq = seq
+        self.clipId = clipId
+        self.reason = reason
+    }
+}
+
+/// A delete request from a mirror, queued for Simon to confirm on the base. Never deletes automatically.
+public struct DeleteRequest: Codable, Equatable, Identifiable, Sendable {
+    public var id: String
+    public var libraryId: String
+    public var clipId: String
+    public var fromDevice: String
+    public var entrySeq: Int
+    public var stamp: VaultStamp
+    public var reason: String?
+    public var requestedAt: Date
+
+    public init(
+        id: String = VaultID.make("del"),
+        libraryId: String,
+        clipId: String,
+        fromDevice: String,
+        entrySeq: Int,
+        stamp: VaultStamp,
+        reason: String?,
+        requestedAt: Date = Date()
+    ) {
+        self.id = id
+        self.libraryId = libraryId
+        self.clipId = clipId
+        self.fromDevice = fromDevice
+        self.entrySeq = entrySeq
+        self.stamp = stamp
+        self.reason = reason
+        self.requestedAt = requestedAt
+    }
+}
+
+/// On-disk envelope for `.findgood/mirror/pending-deletes.json`.
+public struct PendingDeleteList: Codable, Equatable, Sendable {
+    public static let currentSchema = "findgood.pending-deletes.v1"
+
+    public var schema: String
+    public var requests: [DeleteRequest]
+
+    public init(requests: [DeleteRequest] = []) {
+        self.schema = Self.currentSchema
+        self.requests = requests
+    }
+}
+
+/// Outcome of applying a batch of journal entries on the home base (`POST /v1/journal` or `DirectTransport`).
+public struct ApplyResult: Codable, Equatable, Sendable {
+    /// Highest sequence number processed for the sending device.
+    public var acknowledgedSeq: Int
+    /// Sequence numbers newly applied in this call.
+    public var applied: [Int]
+    /// Sequence numbers already processed earlier (idempotent no-ops).
+    public var skippedDuplicates: [Int]
+    /// New items routed to `.findgood/needs-a-look.json` instead of being applied.
+    public var needsALook: [NeedsALookItem]
+    /// Entries refused (with plain-English reasons).
+    public var refused: [RefusedEntry]
+    /// Delete requests newly queued (never deleted).
+    public var pendingDeletes: [DeleteRequest]
+    /// Highest base revision seen after applying this batch.
+    public var newRev: Int
+
+    public init(
+        acknowledgedSeq: Int = 0,
+        applied: [Int] = [],
+        skippedDuplicates: [Int] = [],
+        needsALook: [NeedsALookItem] = [],
+        refused: [RefusedEntry] = [],
+        pendingDeletes: [DeleteRequest] = [],
+        newRev: Int = 0
+    ) {
+        self.acknowledgedSeq = acknowledgedSeq
+        self.applied = applied
+        self.skippedDuplicates = skippedDuplicates
+        self.needsALook = needsALook
+        self.refused = refused
+        self.pendingDeletes = pendingDeletes
+        self.newRev = newRev
+    }
+}
+
+/// Base-side merge engine for mirror journal entries (docs/VAULT.md, "Mirror sync").
+/// Plain Swift so the home base HTTP service (`JournalApplying` / `POST /v1/journal`) and `DirectTransport`
+/// both call `apply(entries:from:) -> ApplyResult`.
+public final class JournalApplier: @unchecked Sendable {
+    public let store: MirrorRecordStore
+    public let needsALookURL: URL
+    public let pendingDeletesURL: URL
+    public let stateURL: URL
+    /// Location IDs known to be master locations (never renamed or evicted by a mirror journal).
+    public let masterLocationIds: Set<String>
+    /// Optional mapping from device ID (`dev_…`) to that mirror's `VaultLocation.id` (`loc_…`).
+    public let deviceLocations: [String: String]
+
+    private let lock = NSLock()
+
+    private struct ClipMergeMeta: Codable, Equatable {
+        var tagAddedAt: [String: VaultStamp] = [:]
+        var tagRemovedAt: [String: VaultStamp] = [:]
+        var reviewStamp: VaultStamp?
+        var reviewChangedAtRev: Int?
+        var hasSeenReview: Bool = false
+        var lastReviewDecision: ClipRecord.Review.Decision?
+        var ratingStamp: VaultStamp?
+        var ratingChangedAtRev: Int?
+        var hasSeenRating: Bool = false
+        var lastRating: Int?
+    }
+
+    private struct ApplierState: Codable, Equatable {
+        var schema = "findgood.applier-state.v1"
+        var appliedSeqs: [String: [Int]] = [:]
+        var acknowledgedSeq: [String: Int] = [:]
+        var clips: [String: ClipMergeMeta] = [:]
+    }
+
+    public init(
+        library: Library,
+        store: MirrorRecordStore? = nil,
+        masterLocationIds: Set<String> = [],
+        deviceLocations: [String: String] = [:]
+    ) {
+        self.store = store ?? FileMirrorRecordStore(library: library)
+        self.needsALookURL = library.workspace.appendingPathComponent("needs-a-look.json")
+        let mirrorDir = library.workspace.appendingPathComponent("mirror", isDirectory: true)
+        self.pendingDeletesURL = mirrorDir.appendingPathComponent("pending-deletes.json")
+        self.stateURL = mirrorDir.appendingPathComponent("applier-state.json")
+        self.masterLocationIds = masterLocationIds
+        self.deviceLocations = deviceLocations
+    }
+
+    public init(
+        store: MirrorRecordStore,
+        workspace: URL,
+        masterLocationIds: Set<String> = [],
+        deviceLocations: [String: String] = [:]
+    ) {
+        self.store = store
+        self.needsALookURL = workspace.appendingPathComponent("needs-a-look.json")
+        let mirrorDir = workspace.appendingPathComponent("mirror", isDirectory: true)
+        self.pendingDeletesURL = mirrorDir.appendingPathComponent("pending-deletes.json")
+        self.stateURL = mirrorDir.appendingPathComponent("applier-state.json")
+        self.masterLocationIds = masterLocationIds
+        self.deviceLocations = deviceLocations
+    }
+
+    /// Applies mirror journal entries in sequence order. Applying the same entries twice changes nothing.
+    public func apply(entries: [JournalEntry], from deviceId: String) throws -> ApplyResult {
+        try lock.withLock {
+            var state = try loadStateLocked()
+            var needsALookList = try loadNeedsALookLocked()
+            var pendingDeletesList = try loadPendingDeletesLocked()
+            var seenSet = Set(state.appliedSeqs[deviceId] ?? [])
+            var ackSeq = state.acknowledgedSeq[deviceId] ?? 0
+            var result = ApplyResult(acknowledgedSeq: ackSeq)
+
+            var stateDirty = false
+            var needsALookDirty = false
+            var pendingDeletesDirty = false
+
+            let ordered = entries.sorted { ($0.seq, $0.stamp) < ($1.seq, $1.stamp) }
+
+            for entry in ordered {
+                if seenSet.contains(entry.seq) {
+                    result.skippedDuplicates.append(entry.seq)
+                    ackSeq = max(ackSeq, entry.seq)
+                    continue
+                }
+
+                switch entry.op {
+                case .addTags(let tags):
+                    try applyAddTags(tags, entry: entry, state: &state, result: &result)
+                case .removeTags(let tags):
+                    try applyRemoveTags(tags, entry: entry, state: &state, result: &result)
+                case .setReview(let decision):
+                    try applySetReview(
+                        decision,
+                        entry: entry,
+                        from: deviceId,
+                        state: &state,
+                        needsALookList: &needsALookList,
+                        needsALookDirty: &needsALookDirty,
+                        result: &result
+                    )
+                case .setRating(let rating):
+                    try applySetRating(
+                        rating,
+                        entry: entry,
+                        from: deviceId,
+                        state: &state,
+                        needsALookList: &needsALookList,
+                        needsALookDirty: &needsALookDirty,
+                        result: &result
+                    )
+                case .renameLocal(let fromPath, let toPath):
+                    try applyRenameLocal(from: fromPath, to: toPath, entry: entry, deviceId: deviceId, result: &result)
+                case .evictLocal(let locationId):
+                    try applyEvictLocal(locationId: locationId, entry: entry, result: &result)
+                case .requestDelete(let reason):
+                    let request = DeleteRequest(
+                        libraryId: entry.libraryId,
+                        clipId: entry.clipId,
+                        fromDevice: deviceId,
+                        entrySeq: entry.seq,
+                        stamp: entry.stamp,
+                        reason: reason,
+                        requestedAt: Date(timeIntervalSince1970: Double(entry.stamp.ms) / 1000.0)
+                    )
+                    pendingDeletesList.requests.append(request)
+                    pendingDeletesDirty = true
+                    result.pendingDeletes.append(request)
+                    result.applied.append(entry.seq)
+                case .addClip(let location):
+                    try applyAddClip(location, entry: entry, result: &result)
+                }
+
+                seenSet.insert(entry.seq)
+                ackSeq = max(ackSeq, entry.seq)
+                stateDirty = true
+            }
+
+            if stateDirty {
+                state.appliedSeqs[deviceId] = seenSet.sorted()
+                state.acknowledgedSeq[deviceId] = ackSeq
+                try saveStateLocked(state)
+            }
+            if needsALookDirty {
+                try saveNeedsALookLocked(needsALookList)
+            }
+            if pendingDeletesDirty {
+                try savePendingDeletesLocked(pendingDeletesList)
+            }
+
+            result.acknowledgedSeq = ackSeq
+            let allRecords = try store.all()
+            result.newRev = allRecords.map(\.rev).max() ?? result.newRev
+            return result
+        }
+    }
+
+    // MARK: - Master-side edit hooks (so the applier knows when the base itself edited a field)
+
+    /// Records a review change made directly on the home base, bumping `rev` and tracking its stamp.
+    @discardableResult
+    public func recordMasterReview(
+        clipId: String,
+        decision: ClipRecord.Review.Decision?,
+        stamp: VaultStamp
+    ) throws -> VaultClipRecord {
+        try lock.withLock {
+            guard var clip = try store.get(clipId: clipId) else {
+                throw FindGoodError.invalid("Clip \(clipId) was not found.")
+            }
+            var state = try loadStateLocked()
+            var meta = state.clips[clipId] ?? ClipMergeMeta()
+            snapshotUnseenFields(from: clip, baseRev: nil, into: &meta)
+            let stampDate = Date(timeIntervalSince1970: Double(stamp.ms) / 1000.0)
+            clip.record.review = decision.map { ClipRecord.Review(decision: $0, at: stampDate) }
+            clip.rev = try store.nextRev()
+            try store.put(clip)
+            meta.reviewStamp = stamp
+            meta.reviewChangedAtRev = clip.rev
+            meta.hasSeenReview = true
+            meta.lastReviewDecision = decision
+            state.clips[clipId] = meta
+            try saveStateLocked(state)
+            return clip
+        }
+    }
+
+    /// Records a rating change made directly on the home base, bumping `rev` and tracking its stamp.
+    @discardableResult
+    public func recordMasterRating(
+        clipId: String,
+        rating: Int?,
+        stamp: VaultStamp
+    ) throws -> VaultClipRecord {
+        try lock.withLock {
+            if let rating, !(1...5).contains(rating) {
+                throw FindGoodError.invalid("Rating must be between 1 and 5.")
+            }
+            guard var clip = try store.get(clipId: clipId) else {
+                throw FindGoodError.invalid("Clip \(clipId) was not found.")
+            }
+            var state = try loadStateLocked()
+            var meta = state.clips[clipId] ?? ClipMergeMeta()
+            snapshotUnseenFields(from: clip, baseRev: nil, into: &meta)
+            clip.record.rating = rating
+            clip.rev = try store.nextRev()
+            try store.put(clip)
+            meta.ratingStamp = stamp
+            meta.ratingChangedAtRev = clip.rev
+            meta.hasSeenRating = true
+            meta.lastRating = rating
+            state.clips[clipId] = meta
+            try saveStateLocked(state)
+            return clip
+        }
+    }
+
+    /// Records tags added or removed directly on the home base so concurrent mirror removals know what existed.
+    @discardableResult
+    public func recordMasterTags(
+        clipId: String,
+        added: [String] = [],
+        removed: [String] = [],
+        stamp: VaultStamp
+    ) throws -> VaultClipRecord {
+        try lock.withLock {
+            guard var clip = try store.get(clipId: clipId) else {
+                throw FindGoodError.invalid("Clip \(clipId) was not found.")
+            }
+            var state = try loadStateLocked()
+            var meta = state.clips[clipId] ?? ClipMergeMeta()
+            snapshotUnseenFields(from: clip, baseRev: nil, into: &meta)
+            var tags = clip.effectiveTags
+            for raw in added {
+                let tag = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !tag.isEmpty else { continue }
+                meta.tagAddedAt[tag] = maxStamp(meta.tagAddedAt[tag], stamp)
+                if !tags.contains(tag) { tags.append(tag) }
+            }
+            for raw in removed {
+                let tag = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !tag.isEmpty else { continue }
+                meta.tagRemovedAt[tag] = maxStamp(meta.tagRemovedAt[tag], stamp)
+                tags.removeAll { $0 == tag }
+            }
+            setTags(tags, on: &clip)
+            clip.rev = try store.nextRev()
+            try store.put(clip)
+            state.clips[clipId] = meta
+            try saveStateLocked(state)
+            return clip
+        }
+    }
+
+    /// Records an arrival receipt on the base: adds the verified master location and clears `onlyCopy`.
+    @discardableResult
+    public func markArrived(clipId: String, masterLocation: ClipLocation) throws -> VaultClipRecord {
+        try lock.withLock {
+            guard var clip = try store.get(clipId: clipId) else {
+                throw FindGoodError.invalid("Clip \(clipId) was not found.")
+            }
+            upsertLocation(masterLocation, in: &clip.locations)
+            if clip.sha256 == nil { clip.sha256 = masterLocation.sha256 }
+            if masterLocation.isVerifiedOriginal, let hash = masterLocation.sha256, clip.sha256 == nil || clip.sha256 == hash {
+                clip.onlyCopy = false
+            }
+            clip.rev = try store.nextRev()
+            try store.put(clip)
+            return clip
+        }
+    }
+
+    // MARK: - Reading & resolving review queues
+
+    public func loadNeedsALook() throws -> [NeedsALookItem] {
+        try lock.withLock { try loadNeedsALookLocked().items }
+    }
+
+    public func loadPendingDeletes() throws -> [DeleteRequest] {
+        try lock.withLock { try loadPendingDeletesLocked().requests }
+    }
+
+    /// Resolves a **Needs a look** item: `keepMirror = true` applies the mirror's value; `false` keeps the master's.
+    public func resolveNeedsALook(id: String, keepMirror: Bool, at stamp: VaultStamp) throws {
+        try lock.withLock {
+            var list = try loadNeedsALookLocked()
+            guard let index = list.items.firstIndex(where: { $0.id == id }) else { return }
+            let item = list.items.remove(at: index)
+            if keepMirror, var clip = try store.get(clipId: item.clipId) {
+                var state = try loadStateLocked()
+                var meta = state.clips[item.clipId] ?? ClipMergeMeta()
+                switch item.field {
+                case .review:
+                    let decision = item.mirrorValue.flatMap(ClipRecord.Review.Decision.init(rawValue:))
+                    let date = Date(timeIntervalSince1970: Double(stamp.ms) / 1000.0)
+                    clip.record.review = decision.map { ClipRecord.Review(decision: $0, at: date) }
+                    clip.rev = try store.nextRev()
+                    try store.put(clip)
+                    meta.reviewStamp = stamp
+                    meta.reviewChangedAtRev = clip.rev
+                    meta.hasSeenReview = true
+                    meta.lastReviewDecision = decision
+                case .rating:
+                    let rating = item.mirrorValue.flatMap(Int.init)
+                    clip.record.rating = rating
+                    clip.rev = try store.nextRev()
+                    try store.put(clip)
+                    meta.ratingStamp = stamp
+                    meta.ratingChangedAtRev = clip.rev
+                    meta.hasSeenRating = true
+                    meta.lastRating = rating
+                }
+                state.clips[item.clipId] = meta
+                try saveStateLocked(state)
+            }
+            try saveNeedsALookLocked(list)
+        }
+    }
+
+    // MARK: - Operation Handlers
+
+    private func applyAddTags(
+        _ rawTags: [String],
+        entry: JournalEntry,
+        state: inout ApplierState,
+        result: inout ApplyResult
+    ) throws {
+        guard var clip = try store.get(clipId: entry.clipId) else {
+            result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "Clip \(entry.clipId) was not found in the catalogue."))
+            return
+        }
+        var meta = state.clips[entry.clipId] ?? ClipMergeMeta()
+        snapshotUnseenFields(from: clip, baseRev: entry.baseRev, into: &meta)
+        var tags = clip.effectiveTags
+        var changed = false
+
+        for raw in rawTags {
+            let tag = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !tag.isEmpty else { continue }
+            if let removedAt = meta.tagRemovedAt[tag], removedAt > entry.stamp {
+                // A newer removal already won over this add.
+                continue
+            }
+            meta.tagAddedAt[tag] = maxStamp(meta.tagAddedAt[tag], entry.stamp)
+            if !tags.contains(tag) {
+                tags.append(tag)
+                changed = true
+            }
+        }
+
+        state.clips[entry.clipId] = meta
+        if changed {
+            setTags(tags, on: &clip)
+            clip.rev = try store.nextRev()
+            try store.put(clip)
+        }
+        result.applied.append(entry.seq)
+    }
+
+    private func applyRemoveTags(
+        _ rawTags: [String],
+        entry: JournalEntry,
+        state: inout ApplierState,
+        result: inout ApplyResult
+    ) throws {
+        guard var clip = try store.get(clipId: entry.clipId) else {
+            result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "Clip \(entry.clipId) was not found in the catalogue."))
+            return
+        }
+        var meta = state.clips[entry.clipId] ?? ClipMergeMeta()
+        snapshotUnseenFields(from: clip, baseRev: entry.baseRev, into: &meta)
+        var tags = clip.effectiveTags
+        var changed = false
+        let epochStamp = VaultStamp(ms: 0, counter: 0, device: "")
+
+        for raw in rawTags {
+            let tag = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !tag.isEmpty else { continue }
+            // A removal only removes tags that existed when the entry was made.
+            let addedAt = meta.tagAddedAt[tag] ?? epochStamp
+            if addedAt > entry.stamp {
+                continue
+            }
+            meta.tagRemovedAt[tag] = maxStamp(meta.tagRemovedAt[tag], entry.stamp)
+            let before = tags.count
+            tags.removeAll { $0 == tag }
+            if tags.count != before { changed = true }
+        }
+
+        state.clips[entry.clipId] = meta
+        if changed {
+            setTags(tags, on: &clip)
+            clip.rev = try store.nextRev()
+            try store.put(clip)
+        }
+        result.applied.append(entry.seq)
+    }
+
+    private func applySetReview(
+        _ rawDecision: String?,
+        entry: JournalEntry,
+        from deviceId: String,
+        state: inout ApplierState,
+        needsALookList: inout NeedsALookList,
+        needsALookDirty: inout Bool,
+        result: inout ApplyResult
+    ) throws {
+        guard var clip = try store.get(clipId: entry.clipId) else {
+            result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "Clip \(entry.clipId) was not found in the catalogue."))
+            return
+        }
+
+        let incoming: ClipRecord.Review.Decision?
+        if let rawDecision {
+            guard let parsed = ClipRecord.Review.Decision(rawValue: rawDecision) else {
+                result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "Unknown review decision '\(rawDecision)'."))
+                return
+            }
+            incoming = parsed
+        } else {
+            incoming = nil
+        }
+
+        var meta = state.clips[entry.clipId] ?? ClipMergeMeta()
+        if !meta.hasSeenRating {
+            if let baseRev = entry.baseRev, clip.rev > baseRev, clip.record.rating != nil {
+                meta.ratingChangedAtRev = clip.rev
+            }
+            meta.hasSeenRating = true
+            meta.lastRating = clip.record.rating
+        }
+        let currentDecision = clip.record.review?.decision
+
+        // Notice direct master changes made outside recordMasterReview.
+        if meta.hasSeenReview {
+            if currentDecision != meta.lastReviewDecision {
+                meta.reviewChangedAtRev = clip.rev
+                meta.lastReviewDecision = currentDecision
+            }
+        } else if let baseRev = entry.baseRev, clip.rev > baseRev, currentDecision != nil {
+            meta.reviewChangedAtRev = clip.rev
+        }
+
+        let isKeepVsReject = (currentDecision == .keep && incoming == .reject)
+            || (currentDecision == .reject && incoming == .keep)
+        let masterChangedAfterBase = entry.baseRev.map { baseRev in
+            (meta.reviewChangedAtRev ?? 0) > baseRev
+        } ?? false
+
+        if isKeepVsReject || (masterChangedAfterBase && currentDecision != incoming) {
+            let reason = isKeepVsReject
+                ? "Master and mirror disagree (keep vs reject)."
+                : "Review changed on the base after this mirror last synced."
+            let item = NeedsALookItem(
+                libraryId: entry.libraryId,
+                clipId: entry.clipId,
+                field: .review,
+                masterValue: currentDecision?.rawValue,
+                mirrorValue: incoming?.rawValue,
+                fromDevice: deviceId,
+                entrySeq: entry.seq,
+                entryStamp: entry.stamp,
+                entryBaseRev: entry.baseRev,
+                masterRev: clip.rev,
+                reason: reason,
+                createdAt: Date(timeIntervalSince1970: Double(entry.stamp.ms) / 1000.0)
+            )
+            needsALookList.items.append(item)
+            needsALookDirty = true
+            result.needsALook.append(item)
+            state.clips[entry.clipId] = meta
+            return
+        }
+
+        // Latest stamp wins.
+        if let existingStamp = meta.reviewStamp, entry.stamp < existingStamp {
+            state.clips[entry.clipId] = meta
+            result.applied.append(entry.seq)
+            return
+        }
+
+        let stampDate = Date(timeIntervalSince1970: Double(entry.stamp.ms) / 1000.0)
+        clip.record.review = incoming.map { ClipRecord.Review(decision: $0, at: stampDate) }
+        meta.reviewStamp = entry.stamp
+        meta.hasSeenReview = true
+        meta.lastReviewDecision = incoming
+
+        if currentDecision != incoming {
+            clip.rev = try store.nextRev()
+            meta.reviewChangedAtRev = clip.rev
+            try store.put(clip)
+        }
+        state.clips[entry.clipId] = meta
+        result.applied.append(entry.seq)
+    }
+
+    private func applySetRating(
+        _ incoming: Int?,
+        entry: JournalEntry,
+        from deviceId: String,
+        state: inout ApplierState,
+        needsALookList: inout NeedsALookList,
+        needsALookDirty: inout Bool,
+        result: inout ApplyResult
+    ) throws {
+        if let incoming, !(1...5).contains(incoming) {
+            result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "Rating \(incoming) is out of range (must be 1 to 5)."))
+            return
+        }
+        guard var clip = try store.get(clipId: entry.clipId) else {
+            result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "Clip \(entry.clipId) was not found in the catalogue."))
+            return
+        }
+
+        var meta = state.clips[entry.clipId] ?? ClipMergeMeta()
+        if !meta.hasSeenReview {
+            if let baseRev = entry.baseRev, clip.rev > baseRev, clip.record.review != nil {
+                meta.reviewChangedAtRev = clip.rev
+            }
+            meta.hasSeenReview = true
+            meta.lastReviewDecision = clip.record.review?.decision
+        }
+        let currentRating = clip.record.rating
+
+        if meta.hasSeenRating {
+            if currentRating != meta.lastRating {
+                meta.ratingChangedAtRev = clip.rev
+                meta.lastRating = currentRating
+            }
+        } else if let baseRev = entry.baseRev, clip.rev > baseRev, currentRating != nil {
+            meta.ratingChangedAtRev = clip.rev
+        }
+
+        let masterChangedAfterBase = entry.baseRev.map { baseRev in
+            (meta.ratingChangedAtRev ?? 0) > baseRev
+        } ?? false
+
+        if masterChangedAfterBase && currentRating != incoming {
+            let item = NeedsALookItem(
+                libraryId: entry.libraryId,
+                clipId: entry.clipId,
+                field: .rating,
+                masterValue: currentRating.map(String.init),
+                mirrorValue: incoming.map(String.init),
+                fromDevice: deviceId,
+                entrySeq: entry.seq,
+                entryStamp: entry.stamp,
+                entryBaseRev: entry.baseRev,
+                masterRev: clip.rev,
+                reason: "Rating changed on the base after this mirror last synced.",
+                createdAt: Date(timeIntervalSince1970: Double(entry.stamp.ms) / 1000.0)
+            )
+            needsALookList.items.append(item)
+            needsALookDirty = true
+            result.needsALook.append(item)
+            state.clips[entry.clipId] = meta
+            return
+        }
+
+        if let existingStamp = meta.ratingStamp, entry.stamp < existingStamp {
+            state.clips[entry.clipId] = meta
+            result.applied.append(entry.seq)
+            return
+        }
+
+        clip.record.rating = incoming
+        meta.ratingStamp = entry.stamp
+        meta.hasSeenRating = true
+        meta.lastRating = incoming
+
+        if currentRating != incoming {
+            clip.rev = try store.nextRev()
+            meta.ratingChangedAtRev = clip.rev
+            try store.put(clip)
+        }
+        state.clips[entry.clipId] = meta
+        result.applied.append(entry.seq)
+    }
+
+    private func applyRenameLocal(
+        from oldPath: String,
+        to newPath: String,
+        entry: JournalEntry,
+        deviceId: String,
+        result: inout ApplyResult
+    ) throws {
+        guard var clip = try store.get(clipId: entry.clipId) else {
+            result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "Clip \(entry.clipId) was not found in the catalogue."))
+            return
+        }
+
+        let targetLocationId = deviceLocations[deviceId] ?? deviceId
+        let index: Int? = clip.locations.firstIndex(where: {
+            $0.at == targetLocationId && !masterLocationIds.contains($0.at)
+        }) ?? clip.locations.firstIndex(where: {
+            !masterLocationIds.contains($0.at) && ($0.path ?? clip.record.source.relativePath) == oldPath
+        })
+
+        guard let idx = index else {
+            result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "No mirror location matched \(oldPath) for clip \(entry.clipId)."))
+            return
+        }
+
+        // Only the mirror location's path changes; master location and clip source path stay untouched.
+        if clip.locations[idx].path != newPath {
+            clip.locations[idx].path = newPath
+            clip.rev = try store.nextRev()
+            try store.put(clip)
+        }
+        result.applied.append(entry.seq)
+    }
+
+    private func applyEvictLocal(
+        locationId: String,
+        entry: JournalEntry,
+        result: inout ApplyResult
+    ) throws {
+        guard var clip = try store.get(clipId: entry.clipId) else {
+            result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "Clip \(entry.clipId) was not found in the catalogue."))
+            return
+        }
+        if masterLocationIds.contains(locationId) {
+            result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "Cannot evict from master location \(locationId)."))
+            return
+        }
+
+        let expectedHash = clip.locations.first(where: { $0.at == locationId && $0.role == .original })?.sha256 ?? clip.sha256
+        guard let expectedHash, !expectedHash.isEmpty else {
+            result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "Refused eviction from \(locationId): no SHA-256 hash on record to verify another copy."))
+            return
+        }
+
+        let hasVerifiedBackup = clip.locations.contains { loc in
+            loc.at != locationId && loc.isVerifiedOriginal && loc.sha256 == expectedHash
+        }
+        guard hasVerifiedBackup else {
+            result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "Refused eviction from \(locationId): no other location holds a verified original with matching SHA-256."))
+            return
+        }
+
+        let before = clip.locations.count
+        clip.locations.removeAll { $0.at == locationId }
+        clip.onlyCopy = false
+        if clip.locations.count != before {
+            clip.rev = try store.nextRev()
+            try store.put(clip)
+        }
+        result.applied.append(entry.seq)
+    }
+
+    private func applyAddClip(
+        _ location: ClipLocation,
+        entry: JournalEntry,
+        result: inout ApplyResult
+    ) throws {
+        let stampDate = Date(timeIntervalSince1970: Double(entry.stamp.ms) / 1000.0)
+        if var existing = try store.get(clipId: entry.clipId) {
+            upsertLocation(location, in: &existing.locations)
+            if existing.sha256 == nil { existing.sha256 = location.sha256 }
+            existing.onlyCopy = !existing.hasOtherVerifiedOriginal(excluding: location.at, matching: location.sha256)
+            existing.rev = try store.nextRev()
+            try store.put(existing)
+        } else {
+            let source = ClipRecord.Source(
+                root: location.at,
+                relativePath: location.path ?? entry.clipId,
+                byteSize: location.bytes ?? 0,
+                modified: location.verified ?? stampDate
+            )
+            let record = ClipRecord(id: entry.clipId, source: source)
+            let newClip = VaultClipRecord(
+                record: record,
+                rev: try store.nextRev(),
+                sha256: location.sha256,
+                locations: [location],
+                onlyCopy: true
+            )
+            try store.put(newClip)
+        }
+        result.applied.append(entry.seq)
+    }
+
+    // MARK: - Helpers
+
+    /// Captures the clip's current `review` and `rating` before another operation (like tagging) bumps `clip.rev`,
+    /// so a later entry from the same batch against the same `baseRev` doesn't mistake that rev bump for a master edit.
+    private func snapshotUnseenFields(from clip: VaultClipRecord, baseRev: Int?, into meta: inout ClipMergeMeta) {
+        if !meta.hasSeenReview {
+            if let baseRev, clip.rev > baseRev, clip.record.review != nil {
+                meta.reviewChangedAtRev = clip.rev
+            }
+            meta.hasSeenReview = true
+            meta.lastReviewDecision = clip.record.review?.decision
+        }
+        if !meta.hasSeenRating {
+            if let baseRev, clip.rev > baseRev, clip.record.rating != nil {
+                meta.ratingChangedAtRev = clip.rev
+            }
+            meta.hasSeenRating = true
+            meta.lastRating = clip.record.rating
+        }
+    }
+
+    private func setTags(_ tags: [String], on clip: inout VaultClipRecord) {
+        if clip.record.classification != nil {
+            clip.record.classification?.tags = tags
+        } else {
+            clip.extraTags = tags
+        }
+    }
+
+    private func upsertLocation(_ location: ClipLocation, in locations: inout [ClipLocation]) {
+        if let idx = locations.firstIndex(where: { $0.at == location.at && $0.role == location.role }) {
+            locations[idx] = location
+        } else {
+            locations.append(location)
+        }
+    }
+
+    private func maxStamp(_ a: VaultStamp?, _ b: VaultStamp) -> VaultStamp {
+        guard let a else { return b }
+        return a > b ? a : b
+    }
+
+    private func loadStateLocked() throws -> ApplierState {
+        guard FileManager.default.fileExists(atPath: stateURL.path) else { return ApplierState() }
+        let data = try Data(contentsOf: stateURL)
+        return try FileIO.decoder.decode(ApplierState.self, from: data)
+    }
+
+    private func saveStateLocked(_ state: ApplierState) throws {
+        let data = try FileIO.encoder.encode(state)
+        try FileIO.writeIfChanged(data, to: stateURL)
+    }
+
+    private func loadNeedsALookLocked() throws -> NeedsALookList {
+        guard FileManager.default.fileExists(atPath: needsALookURL.path) else { return NeedsALookList() }
+        let data = try Data(contentsOf: needsALookURL)
+        return try FileIO.decoder.decode(NeedsALookList.self, from: data)
+    }
+
+    private func saveNeedsALookLocked(_ list: NeedsALookList) throws {
+        let data = try FileIO.encoder.encode(list)
+        try FileIO.writeIfChanged(data, to: needsALookURL)
+    }
+
+    private func loadPendingDeletesLocked() throws -> PendingDeleteList {
+        guard FileManager.default.fileExists(atPath: pendingDeletesURL.path) else { return PendingDeleteList() }
+        let data = try Data(contentsOf: pendingDeletesURL)
+        return try FileIO.decoder.decode(PendingDeleteList.self, from: data)
+    }
+
+    private func savePendingDeletesLocked(_ list: PendingDeleteList) throws {
+        let data = try FileIO.encoder.encode(list)
+        try FileIO.writeIfChanged(data, to: pendingDeletesURL)
+    }
+}
