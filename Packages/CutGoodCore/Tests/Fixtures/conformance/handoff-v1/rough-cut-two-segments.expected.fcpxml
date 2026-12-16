@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE fcpxml>
+<fcpxml version="1.11">
+  <resources>
+    <format id="r1" name="FFVideoFormat1080p2997" frameDuration="1001/30000s" width="1920" height="1080"/>
+    <format id="r2" name="FFVideoFormat3840x2160p2398" frameDuration="1001/24000s" width="3840" height="2160"/>
+    <format id="r3" name="FFVideoFormat1080p2997" frameDuration="1001/30000s" width="1920" height="1080" colorSpace="1-1-1 (Rec. 709)"/>
+    <asset id="r4" name="A001C004.mov" start="1081080000/30000s" duration="599599/30000s" hasVideo="1" hasAudio="1" format="r1" audioSources="1" audioChannels="2" audioRate="48k">
+      <media-rep kind="original-media" src="file:///Volumes/SHOOT-1/Flight%202026-09/A-Cam/A001C004.mov"/>
+    </asset>
+    <asset id="r5" name="A001C005.mov" start="0s" duration="449449/30000s" hasVideo="1" hasAudio="1" format="r1" audioSources="1" audioChannels="1" audioRate="48k">
+      <media-rep kind="original-media" src="file:///Volumes/SHOOT-1/Flight%202026-09/A-Cam/A001C005.mov"/>
+    </asset>
+    <asset id="r6" name="C0042 wide &amp; tail.MP4" start="0s" duration="287287/24000s" hasVideo="1" hasAudio="0" format="r2">
+      <media-rep kind="original-media" src="file:///Volumes/SHOOT-1/Flight%202026-09/B-Cam/C0042%20wide%20%26%20tail.MP4"/>
+    </asset>
+  </resources>
+  <library>
+    <event name="Flight 2026-09 (CutGood)">
+      <asset-clip ref="r4" name="A001C004.mov" start="1081080000/30000s" duration="599599/30000s" format="r1" tcFormat="NDF" audioRole="dialogue.A-Cam">
+        <keyword start="1081080000/30000s" duration="599599/30000s" value="Talking to camera"/>
+        <keyword start="1081080000/30000s" duration="599599/30000s" value="A-Cam"/>
+        <keyword start="1081109029/30000s" duration="240240/30000s" value="Pre-boarding"/>
+        <keyword start="1081439359/30000s" duration="60060/30000s" value="Boarding"/>
+        <marker start="1081115035/30000s" duration="1001/30000s" value="Morning."/>
+        <marker start="1081262182/30000s" duration="1001/30000s" value="We're at the gate &amp; it's &quot;quiet&quot;."/>
+      </asset-clip>
+      <asset-clip ref="r5" name="A001C005.mov" start="0s" duration="449449/30000s" format="r1" tcFormat="NDF" audioRole="dialogue.A-Cam">
+        <keyword start="0s" duration="449449/30000s" value="Talking to camera"/>
+        <keyword start="0s" duration="449449/30000s" value="A-Cam"/>
+        <keyword start="59059/30000s" duration="120120/30000s" value="Boarding"/>
+        <marker start="74074/30000s" duration="1001/30000s" value="Boarding now!"/>
+      </asset-clip>
+      <asset-clip ref="r6" name="C0042 wide &amp; tail.MP4" start="0s" duration="287287/24000s" format="r2" tcFormat="NDF">
+        <keyword start="0s" duration="287287/24000s" value="B-roll"/>
+        <keyword start="0s" duration="287287/24000s" value="B-Cam"/>
+        <keyword start="0s" duration="119119/24000s" value="Pre-boarding"/>
+      </asset-clip>
+      <project name="Flight 2026-09 rough cut (CutGood)">
+        <sequence format="r3" tcStart="0s" tcFormat="NDF" audioLayout="stereo" audioRate="48k">
+          <spine>
+            <asset-clip ref="r4" name="A001C004.mov" offset="0s" start="1081109029/30000s" duration="90090/30000s" format="r1" tcFormat="NDF" audioRole="dialogue.A-Cam">
+              <keyword start="1081109029/30000s" duration="90090/30000s" value="Pre-boarding"/>
+              <marker start="1081109029/30000s" duration="1001/30000s" value="Segment: Pre-boarding"/>
+            </asset-clip>
+            <asset-clip ref="r4" name="A001C004.mov" offset="90090/30000s" start="1081259179/30000s" duration="90090/30000s" format="r1" tcFormat="NDF" audioRole="dialogue.A-Cam">
+              <keyword start="1081259179/30000s" duration="90090/30000s" value="Pre-boarding"/>
+            </asset-clip>
+            <asset-clip ref="r6" name="C0042 wide &amp; tail.MP4" offset="180180/30000s" start="0s" duration="148148/30000s" format="r2" tcFormat="NDF">
+              <keyword start="0s" duration="148148/30000s" value="Pre-boarding"/>
+            </asset-clip>
+            <asset-clip ref="r5" name="A001C005.mov" offset="328328/30000s" start="59059/30000s" duration="120120/30000s" format="r1" tcFormat="NDF" audioRole="dialogue.A-Cam">
+              <keyword start="59059/30000s" duration="120120/30000s" value="Boarding"/>
+              <marker start="59059/30000s" duration="1001/30000s" value="Segment: Boarding"/>
+            </asset-clip>
+            <asset-clip ref="r4" name="A001C004.mov" offset="448448/30000s" start="1081439359/30000s" duration="60060/30000s" format="r1" tcFormat="NDF" audioRole="dialogue.A-Cam">
+              <keyword start="1081439359/30000s" duration="60060/30000s" value="Boarding"/>
+            </asset-clip>
+          </spine>
+        </sequence>
+      </project>
+    </event>
+  </library>
+</fcpxml>

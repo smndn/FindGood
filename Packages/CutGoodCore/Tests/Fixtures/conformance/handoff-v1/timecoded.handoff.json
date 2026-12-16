@@ -1,0 +1,156 @@
+{
+  "schemaVersion": "cutgood.handoff.v1",
+  "shootName": "C919 reel",
+  "generatedAt": "2026-09-20T10:00:00Z",
+  "generator": "cutgood-mac/1.0.0",
+  "options": {
+    "roleStyle": "cameraSubrole",
+    "projectOnly": false,
+    "eventName": "C919 reel (CutGood)",
+    "projectName": "C919 reel rough cut (CutGood)"
+  },
+  "formats": [
+    {
+      "id": "r1",
+      "width": 3840,
+      "height": 2160,
+      "frameDuration": "1/30s",
+      "name": "FFVideoFormat3840x2160p30"
+    },
+    {
+      "id": "r2",
+      "width": 1920,
+      "height": 1080,
+      "frameDuration": "1001/30000s",
+      "name": "FFVideoFormat1080p2997"
+    }
+  ],
+  "assets": [
+    {
+      "id": "r3",
+      "name": "A017_08220803.mov",
+      "src": "file:///Volumes/SHOOT-1/CAM_A/A017_08220803.mov",
+      "formatId": "r1",
+      "start": "2390490/30s",
+      "duration": "10744/30s",
+      "hasVideo": true,
+      "hasAudio": true,
+      "audioSources": 1,
+      "audioChannels": 2,
+      "audioRate": "48k",
+      "tcFormat": "NDF",
+      "audioRole": "dialogue.CAM_A",
+      "clipId": "clip-a017",
+      "fingerprint": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "relativePath": "CAM_A/A017_08220803.mov",
+      "keywords": [
+        {
+          "start": "2390490/30s",
+          "duration": "10744/30s",
+          "value": "Talking to camera"
+        },
+        {
+          "start": "2390490/30s",
+          "duration": "10744/30s",
+          "value": "CAM_A"
+        },
+        {
+          "start": "2399566/30s",
+          "duration": "200/30s",
+          "value": "Cockpit"
+        }
+      ],
+      "markers": [
+        {
+          "start": "2399568/30s",
+          "duration": "1/30s",
+          "value": "Flaps one."
+        }
+      ]
+    },
+    {
+      "id": "r4",
+      "name": "B003.mov",
+      "src": "file:///Volumes/SHOOT-1/CAM_B/B003.mov",
+      "formatId": "r2",
+      "start": "1801800/30000s",
+      "duration": "299299/30000s",
+      "hasVideo": true,
+      "hasAudio": true,
+      "audioSources": 1,
+      "audioChannels": 2,
+      "audioRate": "96k",
+      "tcFormat": "DF",
+      "audioRole": "dialogue.CAM_B",
+      "clipId": "clip-b003",
+      "fingerprint": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "relativePath": "CAM_B/B003.mov",
+      "keywords": [
+        {
+          "start": "1801800/30000s",
+          "duration": "299299/30000s",
+          "value": "Talking off camera"
+        },
+        {
+          "start": "1801800/30000s",
+          "duration": "299299/30000s",
+          "value": "CAM_B"
+        },
+        {
+          "start": "1830829/30000s",
+          "duration": "90090/30000s",
+          "value": "Cockpit"
+        }
+      ],
+      "markers": []
+    }
+  ],
+  "sequence": {
+    "formatId": "r1",
+    "tcStart": "0s",
+    "tcFormat": "NDF",
+    "audioLayout": "stereo",
+    "audioRate": "48k",
+    "spine": [
+      {
+        "assetId": "r3",
+        "offset": "0s",
+        "start": "2399566/30s",
+        "duration": "200/30s",
+        "formatId": "r1",
+        "audioRole": "dialogue.CAM_A",
+        "keywords": [
+          {
+            "start": "2399566/30s",
+            "duration": "200/30s",
+            "value": "Cockpit"
+          }
+        ],
+        "markers": [
+          {
+            "start": "2399566/30s",
+            "duration": "1/30s",
+            "value": "Segment: Cockpit"
+          }
+        ]
+      },
+      {
+        "assetId": "r4",
+        "offset": "200/30s",
+        "start": "1830829/30000s",
+        "duration": "90/30s",
+        "formatId": "r2",
+        "audioRole": "dialogue.CAM_B",
+        "keywords": [
+          {
+            "start": "1830829/30000s",
+            "duration": "90/30s",
+            "value": "Cockpit"
+          }
+        ],
+        "markers": []
+      }
+    ]
+  },
+  "notes": []
+}

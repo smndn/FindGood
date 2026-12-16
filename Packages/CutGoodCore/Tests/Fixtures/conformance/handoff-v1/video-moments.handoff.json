@@ -1,0 +1,682 @@
+{
+  "assets" : [
+    {
+      "audioChannels" : 2,
+      "audioRate" : "48k",
+      "audioRole" : "dialogue.A-Cam",
+      "audioSources" : 1,
+      "clipId" : "c1",
+      "duration" : "600/30s",
+      "fingerprint" : "1111111111111111111111111111111111111111111111111111111111111111",
+      "formatId" : "r1",
+      "hasAudio" : true,
+      "hasVideo" : true,
+      "id" : "r3",
+      "keywords" : [
+        {
+          "duration" : "600/30s",
+          "start" : "0s",
+          "value" : "Talking to camera"
+        },
+        {
+          "duration" : "600/30s",
+          "start" : "0s",
+          "value" : "A-Cam"
+        },
+        {
+          "duration" : "90/30s",
+          "start" : "30/30s",
+          "value" : "01 Intro"
+        },
+        {
+          "duration" : "90/30s",
+          "start" : "300/30s",
+          "value" : "04 Boarding"
+        }
+      ],
+      "markers" : [
+
+      ],
+      "name" : "A001.mov",
+      "relativePath" : "A-Cam/A001.mov",
+      "src" : "file:///Volumes/SHOOT-3/Shoot/A-Cam/A001.mov",
+      "start" : "0s",
+      "tcFormat" : "NDF",
+      "volumeUUID" : "6F1B2C3D-0000-4000-8000-00000000A003"
+    },
+    {
+      "audioChannels" : 2,
+      "audioRate" : "48k",
+      "audioRole" : "dialogue.A-Cam",
+      "audioSources" : 1,
+      "clipId" : "c2",
+      "duration" : "450/30s",
+      "fingerprint" : "2222222222222222222222222222222222222222222222222222222222222222",
+      "formatId" : "r1",
+      "hasAudio" : true,
+      "hasVideo" : true,
+      "id" : "r4",
+      "keywords" : [
+        {
+          "duration" : "450/30s",
+          "start" : "0s",
+          "value" : "Talking to camera"
+        },
+        {
+          "duration" : "450/30s",
+          "start" : "0s",
+          "value" : "A-Cam"
+        },
+        {
+          "duration" : "90/30s",
+          "start" : "60/30s",
+          "value" : "03 Gate"
+        }
+      ],
+      "markers" : [
+
+      ],
+      "name" : "A002.mov",
+      "relativePath" : "A-Cam/A002.mov",
+      "src" : "file:///Volumes/SHOOT-3/Shoot/A-Cam/A002.mov",
+      "start" : "0s",
+      "tcFormat" : "NDF",
+      "volumeUUID" : "6F1B2C3D-0000-4000-8000-00000000A003"
+    },
+    {
+      "audioChannels" : 1,
+      "audioRate" : "48k",
+      "audioRole" : "dialogue.Voiceover",
+      "audioSources" : 1,
+      "clipId" : "voiceover:vo-3/rec-1",
+      "duration" : "459724/48000s",
+      "fingerprint" : "",
+      "hasAudio" : true,
+      "hasVideo" : false,
+      "id" : "r5",
+      "keywords" : [
+        {
+          "duration" : "459724/48000s",
+          "start" : "0s",
+          "value" : "02 Why this route"
+        }
+      ],
+      "markers" : [
+
+      ],
+      "name" : "VO 1",
+      "relativePath" : "CutGood Media/Voiceover/Recording 1 3fa2b9c1d0e4.wav",
+      "src" : "file:///Volumes/SHOOT-3/Shoot/CutGood%20Media/Voiceover/Recording%201%203fa2b9c1d0e4.wav",
+      "start" : "0s",
+      "tcFormat" : "NDF",
+      "volumeUUID" : "6F1B2C3D-0000-4000-8000-00000000A003"
+    },
+    {
+      "audioChannels" : 1,
+      "audioRate" : "48k",
+      "audioRole" : "dialogue.Voiceover",
+      "audioSources" : 1,
+      "clipId" : "voiceover:vo-3/rec-2",
+      "duration" : "326199/48000s",
+      "fingerprint" : "",
+      "hasAudio" : true,
+      "hasVideo" : false,
+      "id" : "r6",
+      "keywords" : [
+        {
+          "duration" : "326199/48000s",
+          "start" : "0s",
+          "value" : "02 Why this route"
+        }
+      ],
+      "markers" : [
+
+      ],
+      "name" : "VO 2",
+      "relativePath" : "CutGood Media/Voiceover/Recording 2 77aa11bb22cc.wav",
+      "src" : "file:///Volumes/SHOOT-3/Shoot/CutGood%20Media/Voiceover/Recording%202%2077aa11bb22cc.wav",
+      "start" : "0s",
+      "tcFormat" : "NDF",
+      "volumeUUID" : "6F1B2C3D-0000-4000-8000-00000000A003"
+    },
+    {
+      "audioChannels" : 2,
+      "audioRate" : "48k",
+      "audioRole" : "effects",
+      "audioSources" : 1,
+      "clipId" : "findgood:fg1-abc",
+      "duration" : "1835834/30000s",
+      "fingerprint" : "",
+      "formatId" : "r7",
+      "hasAudio" : true,
+      "hasVideo" : true,
+      "id" : "r8",
+      "keywords" : [
+        {
+          "duration" : "1835834/30000s",
+          "start" : "0s",
+          "value" : "02 Why this route"
+        }
+      ],
+      "markers" : [
+
+      ],
+      "name" : "Arch <closing>",
+      "relativePath" : "CutGood Media/Overlay/arch & sky 0a1b2c3d4e5f.mp4",
+      "src" : "file:///Volumes/SHOOT-3/Shoot/CutGood%20Media/Overlay/arch%20%26%20sky%200a1b2c3d4e5f.mp4",
+      "start" : "0s",
+      "tcFormat" : "NDF",
+      "volumeUUID" : "6F1B2C3D-0000-4000-8000-00000000A003"
+    },
+    {
+      "clipId" : "findgood:fg1-photo",
+      "duration" : "0s",
+      "fingerprint" : "",
+      "formatId" : "r9",
+      "hasAudio" : false,
+      "hasVideo" : true,
+      "id" : "r10",
+      "keywords" : [
+
+      ],
+      "markers" : [
+
+      ],
+      "name" : "photo 5f4e3d2c1b0a.jpg",
+      "relativePath" : "CutGood Media/Overlay/photo 5f4e3d2c1b0a.jpg",
+      "src" : "file:///Volumes/SHOOT-3/Shoot/CutGood%20Media/Overlay/photo%205f4e3d2c1b0a.jpg",
+      "start" : "0s",
+      "tcFormat" : "NDF",
+      "volumeUUID" : "6F1B2C3D-0000-4000-8000-00000000A003"
+    },
+    {
+      "clipId" : "animation:vo-3/B003",
+      "duration" : "75/30s",
+      "fingerprint" : "",
+      "formatId" : "r1",
+      "hasAudio" : false,
+      "hasVideo" : true,
+      "id" : "r11",
+      "keywords" : [
+        {
+          "duration" : "75/30s",
+          "start" : "0s",
+          "value" : "02 Why this route"
+        }
+      ],
+      "markers" : [
+
+      ],
+      "name" : "Passengers v2",
+      "relativePath" : "CutGood Media/Animations/Passengers v2 9e8d7c6b5a41.mov",
+      "src" : "file:///Volumes/SHOOT-3/Shoot/CutGood%20Media/Animations/Passengers%20v2%209e8d7c6b5a41.mov",
+      "start" : "0s",
+      "tcFormat" : "NDF",
+      "volumeUUID" : "6F1B2C3D-0000-4000-8000-00000000A003"
+    },
+    {
+      "audioChannels" : 2,
+      "audioRate" : "48k",
+      "audioRole" : "effects",
+      "audioSources" : 1,
+      "clipId" : "sound:vo-3/B001-sound/moment",
+      "duration" : "57600/48000s",
+      "fingerprint" : "",
+      "hasAudio" : true,
+      "hasVideo" : false,
+      "id" : "r13",
+      "keywords" : [
+        {
+          "duration" : "57600/48000s",
+          "start" : "0s",
+          "value" : "02 Why this route"
+        }
+      ],
+      "markers" : [
+
+      ],
+      "name" : "B001 hit Deep Hit 0a1b2c3d4e5f.wav",
+      "relativePath" : "CutGood Media/Sound Effects/B001 hit Deep Hit 0a1b2c3d4e5f.wav",
+      "src" : "file:///Volumes/SHOOT-3/Shoot/CutGood%20Media/Sound%20Effects/B001%20hit%20Deep%20Hit%200a1b2c3d4e5f.wav",
+      "start" : "0s",
+      "tcFormat" : "NDF",
+      "volumeUUID" : "6F1B2C3D-0000-4000-8000-00000000A003"
+    },
+    {
+      "audioChannels" : 2,
+      "audioRate" : "48k",
+      "audioRole" : "effects",
+      "audioSources" : 1,
+      "clipId" : "sound:vo-3/B004-sound/moment",
+      "duration" : "52800/48000s",
+      "fingerprint" : "",
+      "hasAudio" : true,
+      "hasVideo" : false,
+      "id" : "r14",
+      "keywords" : [
+        {
+          "duration" : "52800/48000s",
+          "start" : "0s",
+          "value" : "02 Why this route"
+        }
+      ],
+      "markers" : [
+
+      ],
+      "name" : "B004 whoosh Fast Whoosh 5f4e3d2c1b0a.wav",
+      "relativePath" : "CutGood Media/Sound Effects/B004 whoosh Fast Whoosh 5f4e3d2c1b0a.wav",
+      "src" : "file:///Volumes/SHOOT-3/Shoot/CutGood%20Media/Sound%20Effects/B004%20whoosh%20Fast%20Whoosh%205f4e3d2c1b0a.wav",
+      "start" : "0s",
+      "tcFormat" : "NDF",
+      "volumeUUID" : "6F1B2C3D-0000-4000-8000-00000000A003"
+    }
+  ],
+  "collections" : [
+    {
+      "keywords" : [
+        "01 Intro",
+        "02 Why this route",
+        "03 Gate",
+        "04 Boarding"
+      ],
+      "name" : "Segments"
+    },
+    {
+      "keywords" : [
+        "Talking to camera"
+      ],
+      "name" : "Kind"
+    },
+    {
+      "keywords" : [
+        "A-Cam"
+      ],
+      "name" : "Camera"
+    }
+  ],
+  "effects" : [
+    {
+      "id" : "r12",
+      "name" : "Basic Title",
+      "uid" : ".../Titles.localized/Bumper:Opener.localized/Basic Title.localized/Basic Title.moti"
+    }
+  ],
+  "formats" : [
+    {
+      "frameDuration" : "1/30s",
+      "height" : 1080,
+      "id" : "r1",
+      "name" : "FFVideoFormat1080p30",
+      "width" : 1920
+    },
+    {
+      "colorSpace" : "1-1-1 (Rec. 709)",
+      "frameDuration" : "1/30s",
+      "height" : 1080,
+      "id" : "r2",
+      "name" : "FFVideoFormat1080p30",
+      "width" : 1920
+    },
+    {
+      "frameDuration" : "1001/30000s",
+      "height" : 1080,
+      "id" : "r7",
+      "name" : "FFVideoFormat1080p2997",
+      "width" : 1920
+    },
+    {
+      "height" : 1200,
+      "id" : "r9",
+      "name" : "FFVideoFormatRateUndefined",
+      "width" : 1600
+    }
+  ],
+  "generatedAt" : "2026-09-21T14:13:20Z",
+  "generator" : "cutgood-mac/1.0.0",
+  "notes" : [
+    {
+      "clipId" : "c1",
+      "kind" : "no-timecode",
+      "text" : "A001.mov has no embedded timecode, so it starts at 0s."
+    },
+    {
+      "clipId" : "c2",
+      "kind" : "no-timecode",
+      "text" : "A002.mov has no embedded timecode, so it starts at 0s."
+    }
+  ],
+  "options" : {
+    "compoundSuffix" : " · 2026-09-21 14.13",
+    "cutPresentation" : "segments",
+    "eventName" : "Qantas A380 (CutGood)",
+    "fillSquareClips" : true,
+    "projectName" : "Qantas A380 2026-09-21 14.13",
+    "projectOnly" : false,
+    "roleStyle" : "cameraSubrole"
+  },
+  "projects" : [
+    {
+      "name" : "01 Intro · 2026-09-21 14.13",
+      "sequence" : {
+        "audioLayout" : "stereo",
+        "audioRate" : "48k",
+        "formatId" : "r2",
+        "spine" : [
+          {
+            "assetId" : "r3",
+            "audioRole" : "dialogue.A-Cam",
+            "duration" : "90/30s",
+            "formatId" : "r1",
+            "keywords" : [
+              {
+                "duration" : "90/30s",
+                "start" : "30/30s",
+                "value" : "01 Intro"
+              }
+            ],
+            "markers" : [
+              {
+                "duration" : "1/30s",
+                "start" : "30/30s",
+                "value" : "Segment: 01 Intro"
+              }
+            ],
+            "offset" : "0s",
+            "start" : "30/30s"
+          }
+        ],
+        "tcFormat" : "NDF",
+        "tcStart" : "0s"
+      }
+    },
+    {
+      "name" : "02 Why this route · 2026-09-21 14.13",
+      "sequence" : {
+        "audioLayout" : "stereo",
+        "audioRate" : "48k",
+        "formatId" : "r2",
+        "spine" : [
+          {
+            "assetId" : "",
+            "connected" : [
+              {
+                "audioRole" : "effects",
+                "duration" : "81/30s",
+                "formatId" : "r7",
+                "kind" : "clip",
+                "lane" : 1,
+                "markers" : [
+
+                ],
+                "name" : "B001 · Arch closing",
+                "offset" : "15/30s",
+                "ref" : "r8",
+                "scale" : "0.85",
+                "start" : "344344/30000s",
+                "tcFormat" : "NDF"
+              },
+              {
+                "duration" : "72/30s",
+                "kind" : "still",
+                "lane" : 1,
+                "markers" : [
+
+                ],
+                "name" : "B002 · Photo",
+                "offset" : "96/30s",
+                "ref" : "r10",
+                "start" : "0s",
+                "zoom" : {
+                  "from" : 0.82,
+                  "to" : 0.86
+                }
+              },
+              {
+                "duration" : "75/30s",
+                "formatId" : "r1",
+                "kind" : "clip",
+                "lane" : 2,
+                "markers" : [
+                  {
+                    "duration" : "1/30s",
+                    "note" : "The animation is 17 frames shorter than the beat: it ends 17 frames early and nothing holds after it.",
+                    "start" : "74/30s",
+                    "value" : "B003 · animation short"
+                  }
+                ],
+                "name" : "B003 · Passengers by year",
+                "offset" : "180/30s",
+                "ref" : "r11",
+                "scale" : "0.85",
+                "start" : "0s",
+                "tcFormat" : "NDF"
+              },
+              {
+                "duration" : "66/30s",
+                "kind" : "title",
+                "lane" : 2,
+                "markers" : [
+
+                ],
+                "name" : "Map: Route",
+                "offset" : "287/30s",
+                "ref" : "r12",
+                "scale" : "0.85",
+                "start" : "0s",
+                "text" : "Map: Route",
+                "textStyleId" : "ts1"
+              },
+              {
+                "audioRole" : "effects",
+                "duration" : "36/30s",
+                "kind" : "clip",
+                "lane" : -2,
+                "markers" : [
+
+                ],
+                "name" : "B001 · Hit · arch",
+                "offset" : "24/30s",
+                "ref" : "r13",
+                "start" : "0s",
+                "tcFormat" : "NDF",
+                "volume" : "-14dB"
+              },
+              {
+                "audioRole" : "effects",
+                "duration" : "33/30s",
+                "kind" : "clip",
+                "lane" : -2,
+                "markers" : [
+
+                ],
+                "name" : "B004 · Whoosh · route",
+                "offset" : "296/30s",
+                "ref" : "r14",
+                "start" : "0s",
+                "tcFormat" : "NDF",
+                "volume" : "-12dB"
+              }
+            ],
+            "duration" : "354/30s",
+            "gapName" : "02 Why this route",
+            "keywords" : [
+
+            ],
+            "kind" : "gap",
+            "markers" : [
+              {
+                "duration" : "1/30s",
+                "note" : "B001 · Arch closing",
+                "start" : "15/30s",
+                "value" : "B001"
+              },
+              {
+                "duration" : "1/30s",
+                "note" : "B002 · Photo",
+                "start" : "96/30s",
+                "value" : "B002"
+              },
+              {
+                "duration" : "1/30s",
+                "note" : "B003 · Passengers by year",
+                "start" : "180/30s",
+                "value" : "B003"
+              },
+              {
+                "duration" : "1/30s",
+                "note" : "Map: Route",
+                "start" : "287/30s",
+                "value" : "B004"
+              }
+            ],
+            "offset" : "0s",
+            "start" : "0s",
+            "storylines" : [
+              {
+                "lane" : -1,
+                "loose" : true,
+                "name" : "Voice",
+                "offset" : "0s",
+                "spine" : [
+                  {
+                    "assetId" : "r5",
+                    "audioRole" : "dialogue.Voiceover",
+                    "duration" : "153/30s",
+                    "fadeOut" : "1/200s",
+                    "keywords" : [
+
+                    ],
+                    "markers" : [
+
+                    ],
+                    "offset" : "0s",
+                    "start" : "2400/48000s"
+                  },
+                  {
+                    "assetId" : "r5",
+                    "audioRole" : "dialogue.Voiceover",
+                    "duration" : "62/30s",
+                    "fadeIn" : "1/200s",
+                    "fadeOut" : "1/200s",
+                    "keywords" : [
+
+                    ],
+                    "markers" : [
+
+                    ],
+                    "offset" : "153/30s",
+                    "start" : "357921/48000s"
+                  },
+                  {
+                    "assetId" : "r6",
+                    "audioRole" : "dialogue.Voiceover",
+                    "duration" : "52/30s",
+                    "fadeIn" : "1/200s",
+                    "fadeOut" : "1/200s",
+                    "keywords" : [
+
+                    ],
+                    "markers" : [
+
+                    ],
+                    "offset" : "215/30s",
+                    "start" : "14400/48000s"
+                  },
+                  {
+                    "assetId" : "r6",
+                    "audioRole" : "dialogue.Voiceover",
+                    "duration" : "87/30s",
+                    "fadeIn" : "1/200s",
+                    "keywords" : [
+
+                    ],
+                    "markers" : [
+
+                    ],
+                    "offset" : "267/30s",
+                    "start" : "186999/48000s"
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "tcFormat" : "NDF",
+        "tcStart" : "0s"
+      }
+    },
+    {
+      "name" : "03 Gate · 2026-09-21 14.13",
+      "sequence" : {
+        "audioLayout" : "stereo",
+        "audioRate" : "48k",
+        "formatId" : "r2",
+        "spine" : [
+          {
+            "assetId" : "r4",
+            "audioRole" : "dialogue.A-Cam",
+            "duration" : "90/30s",
+            "formatId" : "r1",
+            "keywords" : [
+              {
+                "duration" : "90/30s",
+                "start" : "60/30s",
+                "value" : "02 Gate"
+              }
+            ],
+            "markers" : [
+              {
+                "duration" : "1/30s",
+                "start" : "60/30s",
+                "value" : "Segment: 02 Gate"
+              }
+            ],
+            "offset" : "0s",
+            "start" : "60/30s"
+          }
+        ],
+        "tcFormat" : "NDF",
+        "tcStart" : "0s"
+      }
+    },
+    {
+      "name" : "04 Boarding · 2026-09-21 14.13",
+      "sequence" : {
+        "audioLayout" : "stereo",
+        "audioRate" : "48k",
+        "formatId" : "r2",
+        "spine" : [
+          {
+            "assetId" : "r3",
+            "audioRole" : "dialogue.A-Cam",
+            "duration" : "90/30s",
+            "formatId" : "r1",
+            "keywords" : [
+              {
+                "duration" : "90/30s",
+                "start" : "300/30s",
+                "value" : "04 Boarding"
+              }
+            ],
+            "markers" : [
+              {
+                "duration" : "1/30s",
+                "start" : "300/30s",
+                "value" : "Segment: 04 Boarding"
+              }
+            ],
+            "offset" : "0s",
+            "start" : "300/30s"
+          }
+        ],
+        "tcFormat" : "NDF",
+        "tcStart" : "0s"
+      }
+    }
+  ],
+  "schemaVersion" : "cutgood.handoff.v1",
+  "shootName" : "Qantas A380",
+  "takes" : [
+
+  ]
+}

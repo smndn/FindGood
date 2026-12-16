@@ -1,0 +1,109 @@
+{
+  "schemaVersion": "cutgood.handoff.v1",
+  "shootName": "Flight 2026-09",
+  "generatedAt": "2026-09-20T10:00:00Z",
+  "generator": "cutgood-mac/1.0.0",
+  "options": {
+    "roleStyle": "cameraSubrole",
+    "projectOnly": false,
+    "eventName": "Flight 2026-09 (CutGood)",
+    "projectName": "Flight 2026-09 rough cut (CutGood)"
+  },
+  "formats": [
+    {
+      "id": "r1",
+      "width": 1920,
+      "height": 1080,
+      "frameDuration": "1001/30000s",
+      "name": "FFVideoFormat1080p2997"
+    }
+  ],
+  "assets": [
+    {
+      "id": "r2",
+      "name": "A001C004.mov",
+      "src": "file:///Volumes/SHOOT-1/A-Cam/A001C004.mov",
+      "formatId": "r1",
+      "start": "0s",
+      "duration": "374374/30000s",
+      "hasVideo": true,
+      "hasAudio": true,
+      "audioSources": 1,
+      "audioChannels": 2,
+      "audioRate": "48k",
+      "tcFormat": "NDF",
+      "audioRole": "dialogue.A-Cam",
+      "clipId": "clip-a001c004",
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "relativePath": "A-Cam/A001C004.mov",
+      "volumeUUID": "6F1B2C3D-0000-4000-8000-00000000A001",
+      "keywords": [
+        {
+          "start": "0s",
+          "duration": "374374/30000s",
+          "value": "Talking to camera"
+        },
+        {
+          "start": "0s",
+          "duration": "374374/30000s",
+          "value": "A-Cam"
+        },
+        {
+          "start": "29029/30000s",
+          "duration": "150150/30000s",
+          "value": "Pre-boarding to camera"
+        }
+      ],
+      "markers": [
+        {
+          "start": "11011/30000s",
+          "duration": "1001/30000s",
+          "value": "We're about to board the A350 & it's early."
+        },
+        {
+          "start": "125125/30000s",
+          "duration": "1001/30000s",
+          "value": "Gate 12 is quiet."
+        }
+      ]
+    }
+  ],
+  "sequence": {
+    "formatId": "r1",
+    "tcStart": "0s",
+    "tcFormat": "NDF",
+    "audioLayout": "stereo",
+    "audioRate": "48k",
+    "spine": [
+      {
+        "assetId": "r2",
+        "offset": "0s",
+        "start": "29029/30000s",
+        "duration": "150150/30000s",
+        "formatId": "r1",
+        "audioRole": "dialogue.A-Cam",
+        "keywords": [
+          {
+            "start": "29029/30000s",
+            "duration": "150150/30000s",
+            "value": "Pre-boarding to camera"
+          }
+        ],
+        "markers": [
+          {
+            "start": "29029/30000s",
+            "duration": "1001/30000s",
+            "value": "Segment: Pre-boarding to camera"
+          }
+        ]
+      }
+    ]
+  },
+  "notes": [
+    {
+      "kind": "no-timecode",
+      "clipId": "clip-a001c004",
+      "text": "A001C004.mov has no embedded timecode, so it starts at 0s."
+    }
+  ]
+}

@@ -1,0 +1,307 @@
+{
+  "assets" : [
+    {
+      "audioChannels" : 2,
+      "audioRate" : "48k",
+      "audioRole" : "dialogue.A-Cam",
+      "audioSources" : 1,
+      "clipId" : "a1",
+      "duration" : "599599/30000s",
+      "fingerprint" : "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "formatId" : "r1",
+      "hasAudio" : true,
+      "hasVideo" : true,
+      "id" : "r4",
+      "keywords" : [
+        {
+          "duration" : "599599/30000s",
+          "start" : "1081080000/30000s",
+          "value" : "Talking to camera"
+        },
+        {
+          "duration" : "599599/30000s",
+          "start" : "1081080000/30000s",
+          "value" : "A-Cam"
+        },
+        {
+          "duration" : "240240/30000s",
+          "start" : "1081109029/30000s",
+          "value" : "Pre-boarding"
+        },
+        {
+          "duration" : "60060/30000s",
+          "start" : "1081439359/30000s",
+          "value" : "Boarding"
+        }
+      ],
+      "markers" : [
+        {
+          "duration" : "1001/30000s",
+          "start" : "1081115035/30000s",
+          "value" : "Morning."
+        },
+        {
+          "duration" : "1001/30000s",
+          "start" : "1081262182/30000s",
+          "value" : "We're at the gate & it's \"quiet\"."
+        }
+      ],
+      "name" : "A001C004.mov",
+      "relativePath" : "A-Cam/A001C004.mov",
+      "src" : "file:///Volumes/SHOOT-1/Flight%202026-09/A-Cam/A001C004.mov",
+      "start" : "1081080000/30000s",
+      "tcFormat" : "NDF",
+      "volumeUUID" : "6F1B2C3D-0000-4000-8000-00000000A001"
+    },
+    {
+      "audioChannels" : 1,
+      "audioRate" : "48k",
+      "audioRole" : "dialogue.A-Cam",
+      "audioSources" : 1,
+      "clipId" : "a2",
+      "duration" : "449449/30000s",
+      "fingerprint" : "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "formatId" : "r1",
+      "hasAudio" : true,
+      "hasVideo" : true,
+      "id" : "r5",
+      "keywords" : [
+        {
+          "duration" : "449449/30000s",
+          "start" : "0s",
+          "value" : "Talking to camera"
+        },
+        {
+          "duration" : "449449/30000s",
+          "start" : "0s",
+          "value" : "A-Cam"
+        },
+        {
+          "duration" : "120120/30000s",
+          "start" : "59059/30000s",
+          "value" : "Boarding"
+        }
+      ],
+      "markers" : [
+        {
+          "duration" : "1001/30000s",
+          "start" : "74074/30000s",
+          "value" : "Boarding now!"
+        }
+      ],
+      "name" : "A001C005.mov",
+      "relativePath" : "A-Cam/A001C005.mov",
+      "src" : "file:///Volumes/SHOOT-1/Flight%202026-09/A-Cam/A001C005.mov",
+      "start" : "0s",
+      "tcFormat" : "NDF",
+      "volumeUUID" : "6F1B2C3D-0000-4000-8000-00000000A001"
+    },
+    {
+      "clipId" : "b1",
+      "duration" : "287287/24000s",
+      "fingerprint" : "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "formatId" : "r2",
+      "hasAudio" : false,
+      "hasVideo" : true,
+      "id" : "r6",
+      "keywords" : [
+        {
+          "duration" : "287287/24000s",
+          "start" : "0s",
+          "value" : "B-roll"
+        },
+        {
+          "duration" : "287287/24000s",
+          "start" : "0s",
+          "value" : "B-Cam"
+        },
+        {
+          "duration" : "119119/24000s",
+          "start" : "0s",
+          "value" : "Pre-boarding"
+        }
+      ],
+      "markers" : [
+
+      ],
+      "name" : "C0042 wide & tail.MP4",
+      "relativePath" : "B-Cam/C0042 wide & tail.MP4",
+      "src" : "file:///Volumes/SHOOT-1/Flight%202026-09/B-Cam/C0042%20wide%20%26%20tail.MP4",
+      "start" : "0s",
+      "tcFormat" : "NDF",
+      "volumeUUID" : "6F1B2C3D-0000-4000-8000-00000000A001"
+    }
+  ],
+  "formats" : [
+    {
+      "frameDuration" : "1001/30000s",
+      "height" : 1080,
+      "id" : "r1",
+      "name" : "FFVideoFormat1080p2997",
+      "width" : 1920
+    },
+    {
+      "frameDuration" : "1001/24000s",
+      "height" : 2160,
+      "id" : "r2",
+      "name" : "FFVideoFormat3840x2160p2398",
+      "width" : 3840
+    },
+    {
+      "colorSpace" : "1-1-1 (Rec. 709)",
+      "frameDuration" : "1001/30000s",
+      "height" : 1080,
+      "id" : "r3",
+      "name" : "FFVideoFormat1080p2997",
+      "width" : 1920
+    }
+  ],
+  "generatedAt" : "2026-09-21T14:13:20Z",
+  "generator" : "cutgood-mac/1.0.0",
+  "notes" : [
+    {
+      "clipId" : "a2",
+      "kind" : "no-timecode",
+      "text" : "A001C005.mov has no embedded timecode, so it starts at 0s."
+    },
+    {
+      "clipId" : "a3",
+      "kind" : "changed",
+      "text" : "A001C006.mov has changed since it was catalogued. It is not the same file; CutGood will not use it in its place. It is left out of the handoff."
+    },
+    {
+      "clipId" : "b1",
+      "kind" : "vfr",
+      "text" : "C0042 wide & tail.MP4 has a variable frame rate; its times were placed on the 23.976 fps grid. Check it in Final Cut."
+    },
+    {
+      "clipId" : "b1",
+      "kind" : "no-timecode",
+      "text" : "C0042 wide & tail.MP4 has no embedded timecode, so it starts at 0s."
+    },
+    {
+      "clipId" : "b2",
+      "kind" : "offline",
+      "text" : "C0043.MP4 cannot be found on the drive. It is left out of the handoff."
+    },
+    {
+      "clipId" : "b3",
+      "kind" : "unprobed",
+      "text" : "C0044.MP4 has not been probed yet. It is left out of the handoff."
+    }
+  ],
+  "options" : {
+    "eventName" : "Flight 2026-09 (CutGood)",
+    "projectName" : "Flight 2026-09 rough cut (CutGood)",
+    "projectOnly" : false,
+    "roleStyle" : "cameraSubrole"
+  },
+  "schemaVersion" : "cutgood.handoff.v1",
+  "sequence" : {
+    "audioLayout" : "stereo",
+    "audioRate" : "48k",
+    "formatId" : "r3",
+    "spine" : [
+      {
+        "assetId" : "r4",
+        "audioRole" : "dialogue.A-Cam",
+        "duration" : "90090/30000s",
+        "formatId" : "r1",
+        "keywords" : [
+          {
+            "duration" : "90090/30000s",
+            "start" : "1081109029/30000s",
+            "value" : "Pre-boarding"
+          }
+        ],
+        "markers" : [
+          {
+            "duration" : "1001/30000s",
+            "start" : "1081109029/30000s",
+            "value" : "Segment: Pre-boarding"
+          }
+        ],
+        "offset" : "0s",
+        "start" : "1081109029/30000s"
+      },
+      {
+        "assetId" : "r4",
+        "audioRole" : "dialogue.A-Cam",
+        "duration" : "90090/30000s",
+        "formatId" : "r1",
+        "keywords" : [
+          {
+            "duration" : "90090/30000s",
+            "start" : "1081259179/30000s",
+            "value" : "Pre-boarding"
+          }
+        ],
+        "markers" : [
+
+        ],
+        "offset" : "90090/30000s",
+        "start" : "1081259179/30000s"
+      },
+      {
+        "assetId" : "r6",
+        "duration" : "148148/30000s",
+        "formatId" : "r2",
+        "keywords" : [
+          {
+            "duration" : "148148/30000s",
+            "start" : "0s",
+            "value" : "Pre-boarding"
+          }
+        ],
+        "markers" : [
+
+        ],
+        "offset" : "180180/30000s",
+        "start" : "0s"
+      },
+      {
+        "assetId" : "r5",
+        "audioRole" : "dialogue.A-Cam",
+        "duration" : "120120/30000s",
+        "formatId" : "r1",
+        "keywords" : [
+          {
+            "duration" : "120120/30000s",
+            "start" : "59059/30000s",
+            "value" : "Boarding"
+          }
+        ],
+        "markers" : [
+          {
+            "duration" : "1001/30000s",
+            "start" : "59059/30000s",
+            "value" : "Segment: Boarding"
+          }
+        ],
+        "offset" : "328328/30000s",
+        "start" : "59059/30000s"
+      },
+      {
+        "assetId" : "r4",
+        "audioRole" : "dialogue.A-Cam",
+        "duration" : "60060/30000s",
+        "formatId" : "r1",
+        "keywords" : [
+          {
+            "duration" : "60060/30000s",
+            "start" : "1081439359/30000s",
+            "value" : "Boarding"
+          }
+        ],
+        "markers" : [
+
+        ],
+        "offset" : "448448/30000s",
+        "start" : "1081439359/30000s"
+      }
+    ],
+    "tcFormat" : "NDF",
+    "tcStart" : "0s"
+  },
+  "shootName" : "Flight 2026-09"
+}

@@ -1,0 +1,214 @@
+{
+  "format": "cutgood.animation-job.v1",
+  "jobId": "job-japan-r1",
+  "animationId": "anim-japan-passengers",
+  "round": 1,
+  "createdAt": "2026-09-29T20:59:00+10:00",
+  "subject": {
+    "videoId": "video-japan-rail",
+    "productionId": "prod-japan",
+    "segmentId": "seg-3",
+    "beatId": "B014",
+    "beatFingerprint": "89b9e58b20ea0383b6e2f9565d2b5516771e1f1dca60b39f193285631acbe03e",
+    "want": "animation"
+  },
+  "brief": {
+    "narration": "In 1960 Japan’s airlines flew about a million people around the country. By 1990 it was more than sixty million.",
+    "see": "Bar chart of domestic air passengers in Japan, 1960 to 1990, growing to the payoff: 58 times as many passengers in 1990 as in 1960.",
+    "brief": "A bar chart that makes the growth obvious. The payoff is the multiple, said honestly (\"as many … as\")."
+  },
+  "data": {
+    "tables": [
+      {
+        "name": "Japan, domestic air passengers per year",
+        "columns": [
+          "Year",
+          "Passengers"
+        ],
+        "rows": [
+          [
+            1960,
+            1120.215
+          ],
+          [
+            1965,
+            5177.802
+          ],
+          [
+            1970,
+            14675.143
+          ],
+          [
+            1975,
+            25027.369
+          ],
+          [
+            1980,
+            40907.195
+          ],
+          [
+            1985,
+            44395
+          ],
+          [
+            1990,
+            64466
+          ]
+        ],
+        "unit": "thousands of passengers",
+        "source": {
+          "title": "MLIT Policy Bureau, Air Transport Statistics Annual Report, as tabulated in Statistics Bureau of Japan, Historical Statistics of Japan, table 12-22 \"Airline Traffic (1951-2004)\"",
+          "url": "http://web.archive.org/web/20180406123932id_/http://www.stat.go.jp:80/data/chouki/zuhyou/12-22.xls",
+          "note": "Domestic scheduled services, passengers carried, calendar years, thousands as printed. Until 1980 the figures include non-scheduled flights on authorised routes. Mainland-Okinawa flights count as international until 14 May 1972, so 1970 excludes them. Retrieved 2026-09-29 (the live stat.go.jp page returns 404; archived copy)."
+        }
+      }
+    ],
+    "places": [],
+    "facts": [
+      {
+        "text": "1990 / 1960 = 57.55, shown as 58× (\"58× as many passengers in 1990 as in 1960\").",
+        "source": {
+          "title": "MLIT Policy Bureau, Air Transport Statistics Annual Report, as tabulated in Statistics Bureau of Japan, Historical Statistics of Japan, table 12-22 \"Airline Traffic (1951-2004)\"",
+          "url": "http://web.archive.org/web/20180406123932id_/http://www.stat.go.jp:80/data/chouki/zuhyou/12-22.xls",
+          "note": "Domestic scheduled services, passengers carried, calendar years, thousands as printed. Until 1980 the figures include non-scheduled flights on authorised routes. Mainland-Okinawa flights count as international until 14 May 1972, so 1970 excludes them. Retrieved 2026-09-29 (the live stat.go.jp page returns 404; archived copy)."
+        }
+      }
+    ]
+  },
+  "canvas": {
+    "width": 7680,
+    "height": 4320,
+    "fps": 30,
+    "targetFrames": 330,
+    "background": "kit"
+  },
+  "timing": {
+    "mode": "free"
+  },
+  "brand": {
+    "version": null,
+    "kit": {
+      "format": "cutgood.animation-brand.v1",
+      "name": "Flight Formula",
+      "colors": [
+        {
+          "role": "background",
+          "hex": "#09090b",
+          "name": "Ink",
+          "use": "The black background every animation sits on (the channel's ink, zinc 950)."
+        },
+        {
+          "role": "text",
+          "hex": "#fafafa",
+          "name": "White",
+          "use": "Labels and numbers that are not the point."
+        },
+        {
+          "role": "muted",
+          "hex": "#a1a1aa",
+          "name": "Zinc 400",
+          "use": "Secondary labels, the source line, people or things that are only context."
+        },
+        {
+          "role": "bars",
+          "hex": "#5b21b6",
+          "name": "Violet 800",
+          "use": "Bars and marks that set the scene, before the one that matters."
+        },
+        {
+          "role": "emphasis",
+          "hex": "#a78bfa",
+          "name": "Violet 400",
+          "use": "The one bar, number or group the story is about. Use it once or twice per animation."
+        },
+        {
+          "role": "accent",
+          "hex": "#7c3aed",
+          "name": "Violet 600",
+          "use": "The channel's brand violet, for small marks and brackets."
+        },
+        {
+          "role": "emphasis-soft",
+          "hex": "#c4b5fd",
+          "name": "Violet 300",
+          "use": "A lighter touch of emphasis, e.g. a highlight behind a label."
+        },
+        {
+          "role": "axis",
+          "hex": "#3f3f46",
+          "name": "Zinc 700",
+          "use": "Baselines and axes."
+        },
+        {
+          "role": "grid",
+          "hex": "#27272a",
+          "name": "Zinc 800",
+          "use": "Gridlines, if any are needed at all."
+        },
+        {
+          "role": "panel",
+          "hex": "#18181b",
+          "name": "Zinc 900",
+          "use": "A panel or card behind a group, rarely."
+        }
+      ],
+      "fonts": [
+        {
+          "role": "value",
+          "family": "Avenir Next Condensed",
+          "weight": 700,
+          "source": "system",
+          "minSize": 48
+        },
+        {
+          "role": "label",
+          "family": "Avenir Next",
+          "weight": 500,
+          "source": "system",
+          "minSize": 34
+        },
+        {
+          "role": "note",
+          "family": "Avenir Next",
+          "weight": 500,
+          "source": "system",
+          "minSize": 30
+        },
+        {
+          "role": "source",
+          "family": "Avenir Next",
+          "weight": 400,
+          "source": "system",
+          "minSize": 24
+        }
+      ],
+      "background": "#09090b",
+      "sourceLine": {
+        "show": true,
+        "align": "center"
+      },
+      "style": "Minimal and calm. A black background, white and grey for context, one violet for the point. Wide margins and plenty of air. Only the core of the graphic: the voiceover already says what it is about. Big numbers in Avenir Next Condensed Bold; everything else in Avenir Next. Motion starts from rest and settles; nothing rushes.",
+      "rules": [
+        "No titles and no kicker lines: the voiceover is already saying it.",
+        "Few numbers: only the ones that carry the point.",
+        "Avenir Next for everything; Avenir Next Condensed Bold for big numbers.",
+        "When the source line shows, begin it with what the numbers are if nothing else on screen says so.",
+        "Say ratios as \"58× as many … as\", never \"58× more than\".",
+        "Draw only the numbers you are given; never invent or round beyond what the data says.",
+        "One emphasis colour, used for the thing the story is about."
+      ]
+    }
+  },
+  "assets": [],
+  "attachments": [],
+  "conversation": [],
+  "notes": "",
+  "previous": null,
+  "engine": {
+    "cli": "claude"
+  },
+  "limits": {
+    "maxMinutes": 20
+  },
+  "output": "auto"
+}

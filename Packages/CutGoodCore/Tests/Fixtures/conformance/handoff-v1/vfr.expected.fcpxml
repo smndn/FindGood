@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE fcpxml>
+<fcpxml version="1.11">
+  <resources>
+    <format id="r1" name="FFVideoFormat1080p30" frameDuration="1/30s" width="1920" height="1080"/>
+    <asset id="r2" name="IMG_0042.MOV" start="0s" duration="255/30s" hasVideo="1" hasAudio="1" format="r1" audioSources="1" audioChannels="1" audioRate="44.1k">
+      <media-rep kind="original-media" src="file:///Volumes/SHOOT-1/iPhone/IMG_0042.MOV"/>
+    </asset>
+  </resources>
+  <library>
+    <event name="iPhone walk (CutGood)">
+      <asset-clip ref="r2" name="IMG_0042.MOV" start="0s" duration="255/30s" format="r1" tcFormat="NDF" audioRole="dialogue.iPhone">
+        <keyword start="0s" duration="255/30s" value="Talking to camera"/>
+        <keyword start="0s" duration="255/30s" value="iPhone"/>
+        <marker start="12/30s" duration="1/30s" value="Here's the walk down to the gate."/>
+      </asset-clip>
+    </event>
+  </library>
+</fcpxml>

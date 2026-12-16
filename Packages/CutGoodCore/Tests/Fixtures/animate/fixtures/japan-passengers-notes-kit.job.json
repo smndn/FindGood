@@ -1,0 +1,231 @@
+{
+  "format": "cutgood.animation-job.v1",
+  "jobId": "job-japan-r2-kit",
+  "animationId": "anim-japan-passengers",
+  "round": 2,
+  "createdAt": "2026-09-29T23:40:00+10:00",
+  "subject": {
+    "videoId": "video-japan-rail",
+    "productionId": "prod-japan",
+    "segmentId": "seg-3",
+    "beatId": "B014",
+    "beatFingerprint": "89b9e58b20ea0383b6e2f9565d2b5516771e1f1dca60b39f193285631acbe03e",
+    "want": "animation"
+  },
+  "brief": {
+    "narration": "In 1960 Japan’s airlines flew about a million people around the country. By 1990 it was more than sixty million.",
+    "see": "Bar chart of domestic air passengers in Japan, 1960 to 1990, growing to the payoff: 58 times as many passengers in 1990 as in 1960.",
+    "brief": "A bar chart that makes the growth obvious. The payoff is the multiple, said honestly (\"as many … as\")."
+  },
+  "data": {
+    "tables": [
+      {
+        "name": "Japan, domestic air passengers per year",
+        "columns": [
+          "Year",
+          "Passengers"
+        ],
+        "rows": [
+          [
+            1960,
+            1120.215
+          ],
+          [
+            1965,
+            5177.802
+          ],
+          [
+            1970,
+            14675.143
+          ],
+          [
+            1975,
+            25027.369
+          ],
+          [
+            1980,
+            40907.195
+          ],
+          [
+            1985,
+            44395
+          ],
+          [
+            1990,
+            64466
+          ]
+        ],
+        "unit": "thousands of passengers",
+        "source": {
+          "title": "MLIT Policy Bureau, Air Transport Statistics Annual Report, as tabulated in Statistics Bureau of Japan, Historical Statistics of Japan, table 12-22 \"Airline Traffic (1951-2004)\"",
+          "url": "http://web.archive.org/web/20180406123932id_/http://www.stat.go.jp:80/data/chouki/zuhyou/12-22.xls",
+          "note": "Domestic scheduled services, passengers carried, calendar years, thousands as printed. Until 1980 the figures include non-scheduled flights on authorised routes. Mainland-Okinawa flights count as international until 14 May 1972, so 1970 excludes them. Retrieved 2026-09-29 (the live stat.go.jp page returns 404; archived copy)."
+        }
+      }
+    ],
+    "places": [],
+    "facts": [
+      {
+        "text": "1990 / 1960 = 57.55, shown as 58× (\"58× as many passengers in 1990 as in 1960\").",
+        "source": {
+          "title": "MLIT Policy Bureau, Air Transport Statistics Annual Report, as tabulated in Statistics Bureau of Japan, Historical Statistics of Japan, table 12-22 \"Airline Traffic (1951-2004)\"",
+          "url": "http://web.archive.org/web/20180406123932id_/http://www.stat.go.jp:80/data/chouki/zuhyou/12-22.xls",
+          "note": "Domestic scheduled services, passengers carried, calendar years, thousands as printed. Until 1980 the figures include non-scheduled flights on authorised routes. Mainland-Okinawa flights count as international until 14 May 1972, so 1970 excludes them. Retrieved 2026-09-29 (the live stat.go.jp page returns 404; archived copy)."
+        }
+      }
+    ]
+  },
+  "canvas": {
+    "width": 1920,
+    "height": 1080,
+    "fps": 30,
+    "targetFrames": 330,
+    "background": "kit"
+  },
+  "timing": {
+    "mode": "free"
+  },
+  "brand": {
+    "version": null,
+    "kit": {
+      "format": "cutgood.animation-brand.v1",
+      "name": "Flight Formula",
+      "colors": [
+        {
+          "role": "background",
+          "hex": "#09090b",
+          "name": "Ink",
+          "use": "The black background every animation sits on (the channel's ink, zinc 950)."
+        },
+        {
+          "role": "text",
+          "hex": "#fafafa",
+          "name": "White",
+          "use": "Labels and numbers that are not the point."
+        },
+        {
+          "role": "muted",
+          "hex": "#a1a1aa",
+          "name": "Zinc 400",
+          "use": "Secondary labels, the source line, people or things that are only context."
+        },
+        {
+          "role": "bars",
+          "hex": "#5b21b6",
+          "name": "Violet 800",
+          "use": "Bars and marks that set the scene, before the one that matters."
+        },
+        {
+          "role": "emphasis",
+          "hex": "#a78bfa",
+          "name": "Violet 400",
+          "use": "The one bar, number or group the story is about. Use it once or twice per animation."
+        },
+        {
+          "role": "accent",
+          "hex": "#7c3aed",
+          "name": "Violet 600",
+          "use": "The channel's brand violet, for small marks and brackets."
+        },
+        {
+          "role": "emphasis-soft",
+          "hex": "#c4b5fd",
+          "name": "Violet 300",
+          "use": "A lighter touch of emphasis, e.g. a highlight behind a label."
+        },
+        {
+          "role": "axis",
+          "hex": "#3f3f46",
+          "name": "Zinc 700",
+          "use": "Baselines and axes."
+        },
+        {
+          "role": "grid",
+          "hex": "#27272a",
+          "name": "Zinc 800",
+          "use": "Gridlines, if any are needed at all."
+        },
+        {
+          "role": "panel",
+          "hex": "#18181b",
+          "name": "Zinc 900",
+          "use": "A panel or card behind a group, rarely."
+        }
+      ],
+      "fonts": [
+        {
+          "role": "value",
+          "family": "Avenir Next Condensed",
+          "weight": 700,
+          "source": "system",
+          "minSize": 48
+        },
+        {
+          "role": "label",
+          "family": "Avenir Next",
+          "weight": 500,
+          "source": "system",
+          "minSize": 34
+        },
+        {
+          "role": "note",
+          "family": "Avenir Next",
+          "weight": 500,
+          "source": "system",
+          "minSize": 30
+        },
+        {
+          "role": "source",
+          "family": "Avenir Next",
+          "weight": 400,
+          "source": "system",
+          "minSize": 24
+        }
+      ],
+      "background": "#09090b",
+      "sourceLine": {
+        "show": true,
+        "align": "center"
+      },
+      "style": "Minimal and calm. A black background, white and grey for context, one violet for the point. Wide margins and plenty of air. Only the core of the graphic: the voiceover already says what it is about. Big numbers in Avenir Next Condensed Bold; everything else in Avenir Next. Motion starts from rest and settles; nothing rushes.",
+      "rules": [
+        "No titles and no kicker lines: the voiceover is already saying it.",
+        "Few numbers: only the ones that carry the point.",
+        "Avenir Next for everything; Avenir Next Condensed Bold for big numbers.",
+        "When the source line shows, begin it with what the numbers are if nothing else on screen says so.",
+        "Say ratios as \"58× as many … as\", never \"58× more than\".",
+        "Draw only the numbers you are given; never invent or round beyond what the data says.",
+        "One emphasis colour, used for the thing the story is about."
+      ]
+    }
+  },
+  "assets": [],
+  "attachments": [],
+  "conversation": [
+    {
+      "from": "agent",
+      "round": 1,
+      "text": "Bar chart of Japan's domestic air passengers, 1960–1990 in 5-year steps, on the kit's Bars and Ratio (the approved chart's layout). The bars grow in a stagger from rest. 1990 is the one violet emphasis bar, labelled 64.5M, and 1960 is labelled 1.1M. Once the last bar lands, \"58× as many passengers in 1990 as in 1960\" settles in at upper left. The source line begins with what the numbers are."
+    },
+    {
+      "from": "simon",
+      "round": 2,
+      "text": "Make the chart a bit smaller with more breathing room, slow the growth down so it doesn't rush, and make the 64.5M on the last bar bigger so the payoff lands harder."
+    }
+  ],
+  "notes": "Make the chart a bit smaller with more breathing room, slow the growth down so it doesn't rush, and make the 64.5M on the last bar bigger so the payoff lands harder.",
+  "previous": {
+    "round": 1,
+    "files": {
+      "src/Animation.tsx": "import React from 'react';\nimport { Bars, Ratio, Source, Stage, useBarTiming, useStage } from '@kit';\n\n// Japan, domestic air passengers per year (thousands, as printed) from the job's data.\nconst DATA = [\n  { year: 1960, value: 1120.215 },\n  { year: 1965, value: 5177.802 },\n  { year: 1970, value: 14675.143 },\n  { year: 1975, value: 25027.369 },\n  { year: 1980, value: 40907.195 },\n  { year: 1985, value: 44395 },\n  { year: 1990, value: 64466 },\n];\nconst ROWS = DATA.map((d) => ({ label: String(d.year), value: d.value * 1000 }));\n\nexport const Animation: React.FC = () => {\n  const stage = useStage();\n  const bars = useBarTiming(ROWS.length);\n  const plot = stage.cell(2, 10, 2, 10);\n  const payoff = stage.cell(2, 5, 2, 5);\n  return (\n    <Stage>\n      <Bars data={ROWS} at={plot} labels={2} knockout={[payoff]} />\n      <Ratio a={{ value: ROWS[6]!.value, label: 'in 1990' }} b={{ value: ROWS[0]!.value, label: 'in 1960' }} of=\"passengers\" at={payoff} start={bars.done + 4} />\n      <Source>Japan, domestic air passengers per year. Source: MLIT Air Transport Statistics Annual Report, via Statistics Bureau of Japan</Source>\n    </Stage>\n  );\n};\n"
+    },
+    "log": "Round 1 of notes, built by the animation agent (claude-opus-5-5), 1 agent round(s), delivered round 1.\nSummary: Bar chart of Japan's domestic air passengers, 1960–1990 in 5-year steps, on the kit's Bars and Ratio (the approved chart's layout). The bars grow in a stagger from rest. 1990 is the one violet emphasis bar, labelled 64.5M, and 1960 is labelled 1.1M. Once the last bar lands, \"58× as many passengers in 1990 as in 1960\" settles in at upper left. The source line begins with what the numbers are.\nSeen: Frames 0–329: the check found no issues on any frame and the worker's full render passed. Measured motion: every bar and the ratio start from rest and settle. The last motion ends around frame 253, which leaves about 2.5 s of still hold. There are no titles, only the two end values plus 58× are shown, decade labels only, and the wording is \"as many … as\".\nChanged: First version on the kit's Bars and Ratio, following the approved chart. One version, built as the kit's approved chart with the job's data. No fixes were needed after the first render. Note: the bar values use the kit's compact format, so 1,120,215 shows as 1.1M and 64,466,000 as 64.5M."
+  },
+  "engine": {
+    "cli": "claude"
+  },
+  "limits": {
+    "maxMinutes": 20
+  },
+  "output": "auto"
+}

@@ -1,0 +1,258 @@
+{
+  "format": "cutgood.animation-job.v1",
+  "jobId": "job-777-r1",
+  "animationId": "anim-777-seats",
+  "round": 1,
+  "createdAt": "2026-09-29T21:02:50+10:00",
+  "subject": {
+    "productionId": "prod-japan",
+    "segmentId": "seg-4",
+    "beatId": "B021",
+    "beatFingerprint": "ec6765718f1891d8ea2e062d7e69eef23376a363249433ad7306250697c94a00",
+    "want": "animation"
+  },
+  "brief": {
+    "narration": "A 777 flying long haul carries around three hundred people. ANA packs more than five hundred into its domestic ones.",
+    "see": "Two rows of people filling up: 301 on a typical international 777, 514 on ANA’s domestic 777. The extra 213 stand out.",
+    "brief": "Pictograms of people, not a bar chart. Make the extra people the point."
+  },
+  "data": {
+    "tables": [
+      {
+        "name": "Seats per flight",
+        "columns": [
+          "Aircraft",
+          "Seats"
+        ],
+        "rows": [
+          [
+            "Typical international 777 (777-200ER, three-class)",
+            301
+          ],
+          [
+            "ANA domestic 777 (777-300)",
+            514
+          ]
+        ],
+        "unit": "seats",
+        "source": {
+          "title": "ANA seat map (777-300 domestic, 514); Boeing (777-200ER typical three-class, 301)",
+          "note": "Two different 777 models: do not say \"the same jet\"."
+        }
+      }
+    ],
+    "places": [
+      {
+        "name": "Tokyo Haneda",
+        "lat": 35.5494,
+        "lon": 139.7798,
+        "iata": "HND"
+      },
+      {
+        "name": "Sapporo New Chitose",
+        "lat": 42.7752,
+        "lon": 141.6923,
+        "iata": "CTS"
+      }
+    ],
+    "facts": [
+      {
+        "text": "ANA’s domestic Boeing 777-300 has 514 seats.",
+        "source": {
+          "title": "ANA seat map, Boeing 777-300 (domestic)",
+          "url": "https://www.ana.co.jp/en/jp/guide/prepare/seatmap/domestic/773/",
+          "note": "514 seats: 21 Premium Class + 493 Economy Class. Fetched 2026-09-29."
+        }
+      },
+      {
+        "text": "Boeing’s typical three-class figure for the 777-200ER is 301 seats.",
+        "source": {
+          "title": "Boeing, 777 performance summary (2009), 777-200ER typical three-class",
+          "url": "https://web.archive.org/web/20140802021208/http://www.boeing.com/assets/pdf/commercial/startup/pdf/777_perf.pdf",
+          "note": "301 seats, read from Wikipedia’s citation of this document (https://en.wikipedia.org/wiki/Boeing_777); the PDF itself was not opened. A different model from ANA’s 777-300."
+        }
+      }
+    ]
+  },
+  "canvas": {
+    "width": 1920,
+    "height": 1080,
+    "fps": 30,
+    "targetFrames": 300,
+    "background": "kit",
+    "futureCanvasField": "ignored by v1 readers"
+  },
+  "timing": {
+    "mode": "cued",
+    "cues": [
+      {
+        "name": "payoff",
+        "word": "five",
+        "frame": 300
+      }
+    ]
+  },
+  "brand": {
+    "version": null,
+    "kit": {
+      "format": "cutgood.animation-brand.v1",
+      "name": "Flight Formula",
+      "colors": [
+        {
+          "role": "background",
+          "hex": "#09090b",
+          "name": "Ink",
+          "use": "The black background every animation sits on (the channel's ink, zinc 950)."
+        },
+        {
+          "role": "text",
+          "hex": "#fafafa",
+          "name": "White",
+          "use": "Labels and numbers that are not the point."
+        },
+        {
+          "role": "muted",
+          "hex": "#a1a1aa",
+          "name": "Zinc 400",
+          "use": "Secondary labels, the source line, people or things that are only context."
+        },
+        {
+          "role": "bars",
+          "hex": "#5b21b6",
+          "name": "Violet 800",
+          "use": "Bars and marks that set the scene, before the one that matters."
+        },
+        {
+          "role": "emphasis",
+          "hex": "#a78bfa",
+          "name": "Violet 400",
+          "use": "The one bar, number or group the story is about. Use it once or twice per animation."
+        },
+        {
+          "role": "accent",
+          "hex": "#7c3aed",
+          "name": "Violet 600",
+          "use": "The channel's brand violet, for small marks and brackets."
+        },
+        {
+          "role": "emphasis-soft",
+          "hex": "#c4b5fd",
+          "name": "Violet 300",
+          "use": "A lighter touch of emphasis, e.g. a highlight behind a label."
+        },
+        {
+          "role": "axis",
+          "hex": "#3f3f46",
+          "name": "Zinc 700",
+          "use": "Baselines and axes."
+        },
+        {
+          "role": "grid",
+          "hex": "#27272a",
+          "name": "Zinc 800",
+          "use": "Gridlines, if any are needed at all."
+        },
+        {
+          "role": "panel",
+          "hex": "#18181b",
+          "name": "Zinc 900",
+          "use": "A panel or card behind a group, rarely."
+        }
+      ],
+      "fonts": [
+        {
+          "role": "value",
+          "family": "Avenir Next Condensed",
+          "weight": 700,
+          "source": "system",
+          "minSize": 48
+        },
+        {
+          "role": "label",
+          "family": "Avenir Next",
+          "weight": 500,
+          "source": "system",
+          "minSize": 34
+        },
+        {
+          "role": "note",
+          "family": "Avenir Next",
+          "weight": 500,
+          "source": "system",
+          "minSize": 30
+        },
+        {
+          "role": "source",
+          "family": "Avenir Next",
+          "weight": 400,
+          "source": "system",
+          "minSize": 24
+        }
+      ],
+      "background": "#09090b",
+      "sourceLine": {
+        "show": true,
+        "align": "center"
+      },
+      "style": "Minimal and calm. A black background, white and grey for context, one violet for the point. Wide margins and plenty of air. Only the core of the graphic: the voiceover already says what it is about. Big numbers in Avenir Next Condensed Bold; everything else in Avenir Next. Motion starts from rest and settles; nothing rushes.",
+      "rules": [
+        "No titles and no kicker lines: the voiceover is already saying it.",
+        "Few numbers: only the ones that carry the point.",
+        "Avenir Next for everything; Avenir Next Condensed Bold for big numbers.",
+        "When the source line shows, begin it with what the numbers are if nothing else on screen says so.",
+        "Say ratios as \"58× as many … as\", never \"58× more than\".",
+        "Draw only the numbers you are given; never invent or round beyond what the data says.",
+        "One emphasis colour, used for the thing the story is about."
+      ]
+    }
+  },
+  "assets": [
+    {
+      "name": "Seat map",
+      "kind": "artwork",
+      "file": {
+        "sha256": "7c6f2f5dbfce7ae3a56646dab2610ca09d95b6ac1143e37cf7c718b19c1d4ff6",
+        "path": "inputs/7c6f2f5dbfce7ae3a56646dab2610ca09d95b6ac1143e37cf7c718b19c1d4ff6.png",
+        "mediaType": "image/png",
+        "bytes": 184233
+      },
+      "description": "ANA’s seat map, for reference only; not to be shown.",
+      "tags": [
+        "777",
+        "ANA",
+        "cabin"
+      ],
+      "transparent": false,
+      "origin": "https://www.ana.co.jp/en/jp/guide/prepare/seatmap/domestic/773/",
+      "licence": "Reference only"
+    }
+  ],
+  "attachments": [
+    {
+      "name": "Cabin look",
+      "file": {
+        "sha256": "cb303272e746e29575519beab1c1f853dbc13878b649e656c27afe118287ac8f",
+        "path": "inputs/cb303272e746e29575519beab1c1f853dbc13878b649e656c27afe118287ac8f.jpg",
+        "mediaType": "image/jpeg",
+        "bytes": 90211
+      },
+      "note": "How dense it feels."
+    }
+  ],
+  "conversation": [],
+  "notes": "",
+  "previous": null,
+  "engine": {
+    "cli": "codex",
+    "model": "gpt-5-codex",
+    "effort": "high"
+  },
+  "limits": {
+    "maxMinutes": 30,
+    "maxRenderCalls": 10
+  },
+  "output": "h264",
+  "futureTopLevelField": {
+    "anything": true
+  }
+}

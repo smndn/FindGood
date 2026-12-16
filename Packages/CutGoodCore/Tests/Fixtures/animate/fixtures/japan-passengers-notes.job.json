@@ -1,0 +1,232 @@
+{
+  "format": "cutgood.animation-job.v1",
+  "jobId": "job-japan-r2",
+  "animationId": "anim-japan-passengers",
+  "round": 2,
+  "createdAt": "2026-09-29T21:16:02+10:00",
+  "subject": {
+    "videoId": "video-japan-rail",
+    "productionId": "prod-japan",
+    "segmentId": "seg-3",
+    "beatId": "B014",
+    "beatFingerprint": "89b9e58b20ea0383b6e2f9565d2b5516771e1f1dca60b39f193285631acbe03e",
+    "want": "animation"
+  },
+  "brief": {
+    "narration": "In 1960 Japan’s airlines flew about a million people around the country. By 1990 it was more than sixty million.",
+    "see": "Bar chart of domestic air passengers in Japan, 1960 to 1990, growing to the payoff: 58 times as many passengers in 1990 as in 1960.",
+    "brief": "A bar chart that makes the growth obvious. The payoff is the multiple, said honestly (\"as many … as\")."
+  },
+  "data": {
+    "tables": [
+      {
+        "name": "Japan, domestic air passengers per year",
+        "columns": [
+          "Year",
+          "Passengers"
+        ],
+        "rows": [
+          [
+            1960,
+            1120.215
+          ],
+          [
+            1965,
+            5177.802
+          ],
+          [
+            1970,
+            14675.143
+          ],
+          [
+            1975,
+            25027.369
+          ],
+          [
+            1980,
+            40907.195
+          ],
+          [
+            1985,
+            44395
+          ],
+          [
+            1990,
+            64466
+          ]
+        ],
+        "unit": "thousands of passengers",
+        "source": {
+          "title": "MLIT Policy Bureau, Air Transport Statistics Annual Report, as tabulated in Statistics Bureau of Japan, Historical Statistics of Japan, table 12-22 \"Airline Traffic (1951-2004)\"",
+          "url": "http://web.archive.org/web/20180406123932id_/http://www.stat.go.jp:80/data/chouki/zuhyou/12-22.xls",
+          "note": "Domestic scheduled services, passengers carried, calendar years, thousands as printed. Until 1980 the figures include non-scheduled flights on authorised routes. Mainland-Okinawa flights count as international until 14 May 1972, so 1970 excludes them. Retrieved 2026-09-29 (the live stat.go.jp page returns 404; archived copy)."
+        }
+      }
+    ],
+    "places": [],
+    "facts": [
+      {
+        "text": "1990 / 1960 = 57.55, shown as 58× (\"58× as many passengers in 1990 as in 1960\").",
+        "source": {
+          "title": "MLIT Policy Bureau, Air Transport Statistics Annual Report, as tabulated in Statistics Bureau of Japan, Historical Statistics of Japan, table 12-22 \"Airline Traffic (1951-2004)\"",
+          "url": "http://web.archive.org/web/20180406123932id_/http://www.stat.go.jp:80/data/chouki/zuhyou/12-22.xls",
+          "note": "Domestic scheduled services, passengers carried, calendar years, thousands as printed. Until 1980 the figures include non-scheduled flights on authorised routes. Mainland-Okinawa flights count as international until 14 May 1972, so 1970 excludes them. Retrieved 2026-09-29 (the live stat.go.jp page returns 404; archived copy)."
+        }
+      }
+    ]
+  },
+  "canvas": {
+    "width": 1920,
+    "height": 1080,
+    "fps": 30,
+    "targetFrames": 330,
+    "background": "kit"
+  },
+  "timing": {
+    "mode": "free"
+  },
+  "brand": {
+    "version": null,
+    "kit": {
+      "format": "cutgood.animation-brand.v1",
+      "name": "Flight Formula",
+      "colors": [
+        {
+          "role": "background",
+          "hex": "#09090b",
+          "name": "Ink",
+          "use": "The black background every animation sits on (the channel's ink, zinc 950)."
+        },
+        {
+          "role": "text",
+          "hex": "#fafafa",
+          "name": "White",
+          "use": "Labels and numbers that are not the point."
+        },
+        {
+          "role": "muted",
+          "hex": "#a1a1aa",
+          "name": "Zinc 400",
+          "use": "Secondary labels, the source line, people or things that are only context."
+        },
+        {
+          "role": "bars",
+          "hex": "#5b21b6",
+          "name": "Violet 800",
+          "use": "Bars and marks that set the scene, before the one that matters."
+        },
+        {
+          "role": "emphasis",
+          "hex": "#a78bfa",
+          "name": "Violet 400",
+          "use": "The one bar, number or group the story is about. Use it once or twice per animation."
+        },
+        {
+          "role": "accent",
+          "hex": "#7c3aed",
+          "name": "Violet 600",
+          "use": "The channel's brand violet, for small marks and brackets."
+        },
+        {
+          "role": "emphasis-soft",
+          "hex": "#c4b5fd",
+          "name": "Violet 300",
+          "use": "A lighter touch of emphasis, e.g. a highlight behind a label."
+        },
+        {
+          "role": "axis",
+          "hex": "#3f3f46",
+          "name": "Zinc 700",
+          "use": "Baselines and axes."
+        },
+        {
+          "role": "grid",
+          "hex": "#27272a",
+          "name": "Zinc 800",
+          "use": "Gridlines, if any are needed at all."
+        },
+        {
+          "role": "panel",
+          "hex": "#18181b",
+          "name": "Zinc 900",
+          "use": "A panel or card behind a group, rarely."
+        }
+      ],
+      "fonts": [
+        {
+          "role": "value",
+          "family": "Avenir Next Condensed",
+          "weight": 700,
+          "source": "system",
+          "minSize": 48
+        },
+        {
+          "role": "label",
+          "family": "Avenir Next",
+          "weight": 500,
+          "source": "system",
+          "minSize": 34
+        },
+        {
+          "role": "note",
+          "family": "Avenir Next",
+          "weight": 500,
+          "source": "system",
+          "minSize": 30
+        },
+        {
+          "role": "source",
+          "family": "Avenir Next",
+          "weight": 400,
+          "source": "system",
+          "minSize": 24
+        }
+      ],
+      "background": "#09090b",
+      "sourceLine": {
+        "show": true,
+        "align": "center"
+      },
+      "style": "Minimal and calm. A black background, white and grey for context, one violet for the point. Wide margins and plenty of air. Only the core of the graphic: the voiceover already says what it is about. Big numbers in Avenir Next Condensed Bold; everything else in Avenir Next. Motion starts from rest and settles; nothing rushes.",
+      "rules": [
+        "No titles and no kicker lines: the voiceover is already saying it.",
+        "Few numbers: only the ones that carry the point.",
+        "Avenir Next for everything; Avenir Next Condensed Bold for big numbers.",
+        "When the source line shows, begin it with what the numbers are if nothing else on screen says so.",
+        "Say ratios as \"58× as many … as\", never \"58× more than\".",
+        "Draw only the numbers you are given; never invent or round beyond what the data says.",
+        "One emphasis colour, used for the thing the story is about."
+      ]
+    }
+  },
+  "assets": [],
+  "attachments": [],
+  "conversation": [
+    {
+      "from": "agent",
+      "round": 1,
+      "text": "A bar chart of domestic passengers, 1960 to 1990, with the payoff \"58× as many passengers in 1990 as in 1960\"."
+    },
+    {
+      "from": "simon",
+      "round": 2,
+      "text": "No title. Fewer numbers: only the ones that matter. Avenir Next."
+    }
+  ],
+  "notes": "No title. Fewer numbers: only the ones that matter. Avenir Next.",
+  "previous": {
+    "round": 1,
+    "files": {
+      "src/ChartA2.tsx": "import React from 'react';\nimport { AbsoluteFill, useCurrentFrame } from 'remotion';\nimport { FF, FONTS, loadKitFonts, prog, easeOutCubic } from './kit.ts';\nimport { JAPAN_DOMESTIC_PAX_THOUSANDS as DATA } from './data.ts';\n\nconst W = 1920;\nconst H = 1080;\n\n// Chart frame\nconst CX0 = 380; // left of plot (v2: narrower plot, more air, centred under the header)\nconst CX1 = 1630; // right of plot\nconst CY0 = 400; // top of plot\nconst CY1 = 850; // baseline\nconst YMAX = 70000; // thousands\nconst GRID = [0, 20000, 40000, 60000];\n\nconst y = (v: number) => CY1 - (v / YMAX) * (CY1 - CY0);\n\nexport const ChartA2: React.FC = () => {\n  loadKitFonts();\n  const f = useCurrentFrame();\n\n  const titleIn = prog(f, 0, 22);\n  const gridIn = prog(f, 12, 30);\n  const n = DATA.length;\n  const slot = (CX1 - CX0) / n;\n  const barW = slot * 0.5;\n  const BAR_START = 30;\n  const STAGGER = 26; // v2: slower\n  const GROW = 46;\n  const lastDone = BAR_START + (n - 1) * STAGGER + GROW;\n  const callIn = prog(f, lastDone + 6, 26, easeOutCubic);\n\n  const first = DATA[0]!;\n  const last = DATA[n - 1]!;\n  const ratio = Math.round(last.value / first.value); // 57.55 -> 58\n\n  return (\n    <AbsoluteFill style={{ backgroundColor: FF.bg, fontFamily: FONTS.body, color: FF.text }}>\n      {/* Title block */}\n      <div style={{ position: 'absolute', left: 160, top: 96, opacity: titleIn, transform: `translateY(${(1 - titleIn) * 16}px)` }}>\n        <div style={{ fontFamily: FONTS.body, fontWeight: 600, fontSize: 26, letterSpacing: '0.16em', color: FF.accentLight, textTransform: 'uppercase' }}>\n          Japan · Domestic air travel\n        </div>\n        <div style={{ fontFamily: FONTS.display, fontWeight: 600, fontSize: 76, lineHeight: 1.05, marginTop: 10, textTransform: 'uppercase' }}>\n          Passengers flown per year\n        </div>\n      </div>\n\n      <svg width={W} height={H} style={{ position: 'absolute', inset: 0 }}>\n        {/* gridlines */}\n        {GRID.map((g, i) => {\n          const gy = y(g);\n          const len = (CX1 - CX0) * prog(f, 12 + i * 4, 30);\n          return (\n            <g key={g} opacity={gridIn}>\n              <line x1={CX0} x2={CX0 + len} y1={gy} y2={gy} stroke={g === 0 ? FF.muted : FF.line} strokeWidth={g === 0 ? 3 : 2} />\n              <text x={CX0 - 24} y={gy + 10} textAnchor=\"end\" fill={FF.muted} style={{ fontFamily: FONTS.body, fontSize: 30, fontWeight: 500 }}>\n                {g === 0 ? '0' : `${g / 1000}M`}\n              </text>\n            </g>\n          );\n        })}\n\n        {/* bars: the last one is emphasised, every bar carries its value */}\n        {DATA.map((d, i) => {\n          const p = prog(f, BAR_START + i * STAGGER, GROW, easeOutCubic);\n          const cx = CX0 + slot * (i + 0.5);\n          const top = y(d.value * p);\n          const labelIn = prog(f, BAR_START + i * STAGGER, 14);\n          const isLast = i === n - 1;\n          const valueIn = prog(f, BAR_START + i * STAGGER + 8, 16);\n          return (\n            <g key={d.year}>\n              <rect x={cx - barW / 2} y={top} width={barW} height={Math.max(0, CY1 - top)} fill={isLast ? FF.accentLight : '#5b21b6'} />\n              <text x={cx} y={top - (isLast ? 22 : 16)} textAnchor=\"middle\" fill={isLast ? FF.accentLight : FF.text} opacity={valueIn}\n                style={{ fontFamily: FONTS.display, fontSize: isLast ? 56 : 38, fontWeight: isLast ? 600 : 500 }}>\n                {((d.value * p) / 1000).toFixed(1)}M\n              </text>\n              <text x={cx} y={CY1 + 54} textAnchor=\"middle\" fill={isLast ? FF.accentLight : FF.text} opacity={labelIn}\n                style={{ fontFamily: FONTS.body, fontSize: 34, fontWeight: isLast ? 700 : 600 }}>\n                {d.year}\n              </text>\n            </g>\n          );\n        })}\n      </svg>\n\n      {/* multiplier callout: top right, caption left of the number, baseline-aligned with the title row */}\n      <div style={{ position: 'absolute', right: 160, top: 96, display: 'flex', alignItems: 'flex-end', gap: 24,\n        opacity: callIn, transform: `translateY(${(1 - callIn) * 20}px)` }}>\n        <div style={{ fontSize: 28, fontWeight: 500, color: FF.text, lineHeight: 1.3, textAlign: 'right', paddingBottom: 12 }}>\n          as many passengers<br />in 1990 as in 1960\n        </div>\n        <div style={{ fontFamily: FONTS.display, fontWeight: 600, fontSize: 140, lineHeight: 0.9, color: FF.accentLight }}>\n          {ratio}×\n        </div>\n      </div>\n\n      {/* source */}\n      <div style={{ position: 'absolute', left: 160, bottom: 52, fontSize: 24, color: FF.muted, opacity: gridIn }}>\n        Source: MLIT Air Transport Statistics Annual Report, via Statistics Bureau of Japan (domestic scheduled services, calendar years)\n      </div>\n    </AbsoluteFill>\n  );\n};\n",
+      "src/kit.ts": "import { loadFont } from '@remotion/fonts';\nimport { Easing, interpolate } from 'remotion';\nimport oswald500 from '@fontsource/oswald/files/oswald-latin-500-normal.woff2';\nimport oswald600 from '@fontsource/oswald/files/oswald-latin-600-normal.woff2';\nimport inter400 from '@fontsource/inter/files/inter-latin-400-normal.woff2';\nimport inter500 from '@fontsource/inter/files/inter-latin-500-normal.woff2';\nimport inter600 from '@fontsource/inter/files/inter-latin-600-normal.woff2';\nimport inter700 from '@fontsource/inter/files/inter-latin-700-normal.woff2';\n\n/**\n * Flight Formula trial kit.\n *\n * Colours come from the channel's website (FlightFormula/frontend/src/index.css):\n * ink #09090b, zinc greys, violet accent #7c3aed. The site's faces are Bebas Neue\n * (display) and Archivo (body); neither is installed in apps/graphics, so the\n * nearest installed faces stand in: Oswald (condensed display) and Inter (grotesque body).\n */\nexport const FF = {\n  bg: '#09090b',\n  panel: '#18181b',\n  line: '#27272a',\n  lineSoft: '#3f3f46',\n  muted: '#a1a1aa',\n  text: '#fafafa',\n  accent: '#7c3aed',\n  accentLight: '#a78bfa',\n  accentSoft: '#c4b5fd',\n} as const;\n\nexport const FONTS = {\n  display: \"'Oswald', Impact, sans-serif\",\n  body: \"'Inter', Helvetica, sans-serif\",\n};\n\nlet loaded = false;\nexport function loadKitFonts() {\n  if (loaded || typeof document === 'undefined') return;\n  loaded = true;\n  const faces: [string, string, string][] = [\n    ['Oswald', '500', oswald500], ['Oswald', '600', oswald600],\n    ['Inter', '400', inter400], ['Inter', '500', inter500], ['Inter', '600', inter600], ['Inter', '700', inter700],\n  ];\n  for (const [family, weight, url] of faces) loadFont({ family, weight, url, format: 'woff2' });\n}\n\n/** 0..1 progress through [start, start+len] with an ease, clamped. */\nexport function prog(frame: number, start: number, len: number, ease: (t: number) => number = Easing.bezier(0.33, 0, 0.2, 1)) {\n  return interpolate(frame, [start, start + Math.max(1, len)], [0, 1], {\n    extrapolateLeft: 'clamp', extrapolateRight: 'clamp', easing: ease,\n  });\n}\n\nexport const easeOutCubic = Easing.out(Easing.cubic);\nexport const easeInOut = Easing.bezier(0.45, 0, 0.2, 1);\n\n/**\n * Round-2 house style (owner's notes): Avenir Next everywhere. It is a macOS system font,\n * so headless Chrome on this Mac resolves it by family name with no loading. On a machine\n * without it, these stacks fall back to Helvetica / sans-serif.\n */\nexport const AVENIR = {\n  text: \"'Avenir Next', 'Helvetica Neue', Helvetica, sans-serif\",\n  condensed: \"'Avenir Next Condensed', 'Avenir Next', 'Helvetica Neue', sans-serif\",\n};\n"
+    },
+    "log": "Round 1 (notes round 1 of the owner): built a vertical bar chart, 1960 to 1990 in 5-year steps, with a title, gridlines, a 58× callout and a source line.\nPasses: 4. Seen: the callout sat inside the plot and gridlines crossed it; \"58× more … than\" wording; header crowding; small source text. Changed: moved the callout top right, honest wording, source 24 px, year labels 34 px.\nNotes applied (Make the chart smaller with more breathing room, slow the growth, emphasise the last bar, add value labels): plot 1250x450, stagger 26, grow 46, last bar light violet, every bar labelled. Re-centred.\nFinal: src/ChartA2.tsx, composition A-japan-passengers-v2, 330 frames at 30 fps."
+  },
+  "engine": {
+    "cli": "claude"
+  },
+  "limits": {
+    "maxMinutes": 20
+  },
+  "output": "auto"
+}

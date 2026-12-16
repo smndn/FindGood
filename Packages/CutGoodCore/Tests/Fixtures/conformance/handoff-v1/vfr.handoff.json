@@ -1,0 +1,72 @@
+{
+  "schemaVersion": "cutgood.handoff.v1",
+  "shootName": "iPhone walk",
+  "generatedAt": "2026-09-20T10:00:00Z",
+  "generator": "cutgood-mac/1.0.0",
+  "options": {
+    "roleStyle": "cameraSubrole",
+    "projectOnly": false,
+    "eventName": "iPhone walk (CutGood)",
+    "projectName": "iPhone walk rough cut (CutGood)"
+  },
+  "formats": [
+    {
+      "id": "r1",
+      "width": 1920,
+      "height": 1080,
+      "frameDuration": "1/30s",
+      "name": "FFVideoFormat1080p30"
+    }
+  ],
+  "assets": [
+    {
+      "id": "r2",
+      "name": "IMG_0042.MOV",
+      "src": "file:///Volumes/SHOOT-1/iPhone/IMG_0042.MOV",
+      "formatId": "r1",
+      "start": "0s",
+      "duration": "255/30s",
+      "hasVideo": true,
+      "hasAudio": true,
+      "audioSources": 1,
+      "audioChannels": 1,
+      "audioRate": "44.1k",
+      "tcFormat": "NDF",
+      "audioRole": "dialogue.iPhone",
+      "clipId": "clip-img-0042",
+      "fingerprint": "0000000000000000000000000000000000000000000000000000000000000000",
+      "relativePath": "iPhone/IMG_0042.MOV",
+      "keywords": [
+        {
+          "start": "0s",
+          "duration": "255/30s",
+          "value": "Talking to camera"
+        },
+        {
+          "start": "0s",
+          "duration": "255/30s",
+          "value": "iPhone"
+        }
+      ],
+      "markers": [
+        {
+          "start": "12/30s",
+          "duration": "1/30s",
+          "value": "Here's the walk down to the gate."
+        }
+      ]
+    }
+  ],
+  "notes": [
+    {
+      "kind": "vfr",
+      "clipId": "clip-img-0042",
+      "text": "IMG_0042.MOV has a variable frame rate; its times were placed on the 30 fps grid. Check it in Final Cut."
+    },
+    {
+      "kind": "no-timecode",
+      "clipId": "clip-img-0042",
+      "text": "IMG_0042.MOV has no embedded timecode, so it starts at 0s."
+    }
+  ]
+}

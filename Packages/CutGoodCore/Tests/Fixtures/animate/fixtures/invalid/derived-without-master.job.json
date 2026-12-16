@@ -1,0 +1,221 @@
+{
+  "format": "cutgood.animation-job.v1",
+  "jobId": "job-reel-syd-per-0-r1",
+  "animationId": "anim-reel-syd-per-0",
+  "round": 1,
+  "createdAt": "2026-10-02T14:00:00+10:00",
+  "subject": {
+    "videoId": "video-qantas",
+    "segmentId": "reel-1",
+    "beatId": "R1-B0",
+    "beatFingerprint": "af67aa293b31d14a4402445d7eb31e5d04078dcd88665c916c9016f9665a795c",
+    "want": "map"
+  },
+  "brief": {
+    "narration": "Sydney to Perth.",
+    "see": "The same map: Sydney and Perth pinned, nothing else yet.",
+    "brief": "The opening beat: the map draws itself and the two pins land. No route and no card yet."
+  },
+  "data": {
+    "tables": [],
+    "places": [
+      {
+        "name": "Sydney",
+        "lat": -33.9461,
+        "lon": 151.1772,
+        "iata": "SYD"
+      },
+      {
+        "name": "Perth",
+        "lat": -31.9403,
+        "lon": 115.9669,
+        "iata": "PER"
+      }
+    ],
+    "facts": [
+      {
+        "text": "Sydney to Perth is about 4 hours by air.",
+        "source": {
+          "title": "Trial figure for the vertical test",
+          "note": "Not checked against a timetable."
+        }
+      }
+    ]
+  },
+  "canvas": {
+    "width": 1080,
+    "height": 1920,
+    "fps": 30,
+    "targetFrames": 90,
+    "background": "kit"
+  },
+  "timing": {
+    "mode": "free"
+  },
+  "brand": {
+    "version": null,
+    "kit": {
+      "format": "cutgood.animation-brand.v1",
+      "name": "Flight Formula",
+      "colors": [
+        {
+          "role": "background",
+          "hex": "#09090b",
+          "name": "Ink",
+          "use": "The black background every animation sits on (the channel's ink, zinc 950)."
+        },
+        {
+          "role": "text",
+          "hex": "#fafafa",
+          "name": "White",
+          "use": "Labels and numbers that are not the point."
+        },
+        {
+          "role": "muted",
+          "hex": "#a1a1aa",
+          "name": "Zinc 400",
+          "use": "Secondary labels, the source line, people or things that are only context."
+        },
+        {
+          "role": "bars",
+          "hex": "#5b21b6",
+          "name": "Violet 800",
+          "use": "Bars and marks that set the scene, before the one that matters."
+        },
+        {
+          "role": "emphasis",
+          "hex": "#a78bfa",
+          "name": "Violet 400",
+          "use": "The one bar, number or group the story is about. Use it once or twice per animation."
+        },
+        {
+          "role": "accent",
+          "hex": "#7c3aed",
+          "name": "Violet 600",
+          "use": "The channel's brand violet, for small marks and brackets."
+        },
+        {
+          "role": "emphasis-soft",
+          "hex": "#c4b5fd",
+          "name": "Violet 300",
+          "use": "A lighter touch of emphasis, e.g. a highlight behind a label."
+        },
+        {
+          "role": "axis",
+          "hex": "#3f3f46",
+          "name": "Zinc 700",
+          "use": "Baselines and axes."
+        },
+        {
+          "role": "grid",
+          "hex": "#27272a",
+          "name": "Zinc 800",
+          "use": "Gridlines, if any are needed at all."
+        },
+        {
+          "role": "panel",
+          "hex": "#18181b",
+          "name": "Zinc 900",
+          "use": "A panel or card behind a group, rarely."
+        }
+      ],
+      "fonts": [
+        {
+          "role": "value",
+          "family": "Avenir Next Condensed",
+          "weight": 700,
+          "source": "system",
+          "minSize": 48
+        },
+        {
+          "role": "label",
+          "family": "Avenir Next",
+          "weight": 500,
+          "source": "system",
+          "minSize": 34
+        },
+        {
+          "role": "note",
+          "family": "Avenir Next",
+          "weight": 500,
+          "source": "system",
+          "minSize": 30
+        },
+        {
+          "role": "source",
+          "family": "Avenir Next",
+          "weight": 400,
+          "source": "system",
+          "minSize": 24
+        },
+        {
+          "role": "graphic",
+          "family": "Avenir Next",
+          "weight": 700,
+          "style": "italic",
+          "source": "system",
+          "minSize": 34
+        }
+      ],
+      "background": "#09090b",
+      "sourceLine": {
+        "show": true,
+        "align": "center"
+      },
+      "style": "Minimal and calm. A black background, white and grey for context, one violet for the point. Wide margins and plenty of air. Only the core of the graphic: the voiceover already says what it is about. Big numbers in Avenir Next Condensed Bold; everything else in Avenir Next. Motion starts from rest and settles; nothing rushes.",
+      "rules": [
+        "No titles and no kicker lines: the voiceover is already saying it.",
+        "Few numbers: only the ones that carry the point.",
+        "Avenir Next for everything; Avenir Next Condensed Bold for big numbers.",
+        "When the source line shows, begin it with what the numbers are if nothing else on screen says so.",
+        "Say ratios as \"58× as many … as\", never \"58× more than\".",
+        "Draw only the numbers you are given; never invent or round beyond what the data says.",
+        "One emphasis colour, used for the thing the story is about."
+      ],
+      "shortStyle": {
+        "default": "ballpoint",
+        "presets": [
+          {
+            "id": "ballpoint",
+            "name": "Ballpoint on paper",
+            "look": "Blue ballpoint pen on a plain white sheet of paper: lo-fi and minimal, a quick confident sketch. The paper is plain white (#fdfdfb) filling the whole frame, edges included, with at most the faintest grain: never cream, never a grid, a vignette or a texture. Everything is drawn with ONE blue ballpoint pen, ink #24305e, at one line weight of about 4 px, slightly wobbly and boiling at about 8 fps (a seeded jitter of 1 to 1.5 px per step). No other colour, no highlighter, no coloured pencil, no filled shapes, no thick strokes, no gradients, shadows, glow or 3D. Few lines: each thing in the fewest strokes that make it instantly recognisable, simple shapes, lots of clean white around them. Hatching is sparse, only where it helps one thing read. Emphasis is calm and comes from the pen itself: underlining, circling, an arrow, one pass of hatching, bigger handwriting; nothing is ever scribbled over or crossed out. A light decorative touch that suits the scene is welcome (a couple of doodled clouds in a sky), never clutter. All text is handwritten in the same ink in Caveat: a number that is the point 140 to 180 px (700), names 96 to 120 px (700), facts and labels 64 to 80 px, nothing under 56 px; one big number or name rather than many small labels; a label keeps at least 24 px of clear paper round it and never touches a line of the drawing; written on letter by letter.",
+            "map": "Land from SCENE_DATA['countries-50m'] with d3-geo, d3.geoMercator. Frame the story, not the region: fit the projection to the places the beat joins, padded by about 15%, with fitExtent([[100, 330], [870, 1110]], box) on 1080x1920 (the cities and route inside the platforms' safe box), so the route spans most of the width; let the land run off the frame's edges. Coasts are one ballpoint line. The land stays white (a light patch of hatching only on the country the story is about); neighbours get the same thin line or are left out; the sea is white paper, with at most a few short waterlines. Cities are small inked circles at the exact coordinates the job gives. A flight is one pen stroke drawn on from origin to destination as a gentle arc, gone over a second time because it is the point, a small doodled airliner riding its tip. Beats that keep the map keep its box, so it never moves between cuts. Distances and times go on a card, never along the line.",
+            "cards": "A card is a hand-drawn note beside the thing it names (a city's card beside its pin): a wobbly ink rectangle at least 340 px wide with only handwriting in it: the name in Caveat 700 at 96 to 110 px and one fact; a number (\"4 h\") is the biggest text on screen, 140 to 180 px tall, else 64 to 80 px, and may be underlined or circled. Two cards on screen at most, never over a route, a pin or another card, inside the platforms' safe box and above the captions band. A quantity is an outlined box filled with one pass of hatching up to its mark (a bar chart is outlined bars hatched in, big, filling the frame's width), never a coloured fill; its label is big and clear of the hatching.",
+            "motion": "Everything draws itself on the way a pen draws it (a stroke reveal), then keeps breathing with the boil; nothing pops, slides or fades in. The first frame is never empty paper: beat 1 opens with its subject already recognisable and the pen moving; a later beat opens on exactly what the one before ended on. Something new every 1 to 3 seconds. One big idea per beat with one focal point. The story may move on: when the words turn to a new subject, the one that is done can leave and the new one draws on using the whole frame, rather than crowding every subject into one picture. Leaving is clean: a plane flies off along its heading, the page turns, a card is erased or simply stays; nothing slides sideways or is scribbled out, and hatching for emphasis never goes over text. A page turn leaves nothing behind: no edge or line of the turning page lingers on the new page. Each beat ends on its complete picture held for the last half-second. The camera is still unless the brief asks for a move.",
+            "notes": "Plain but BOLD: few lines, a BIG subject, everything in the one pen. Draw it large: the drawing itself may run past the safe box toward the frame's edges (a plane spans nearly the full width, a map runs off the frame), using the height from the top band down to the captions band; only text, cards, key numbers and the parts of the drawing that carry the meaning must sit inside the box. Below the captions band only a quiet continuation (a ground line, the map, hatching), nothing that matters. No small drawing floating in empty paper. Draw familiar things as a viewer knows them, simply: a jet airliner in side view is a long slim fuselage (5 to 6 times as long as tall) with a rounded nose and cockpit window, a row of windows, a tapered tail with its fin and a hint of tailplane, one swept wing from the lower middle reaching back and slightly down, and the engine hanging from the wing on a short pylon, never a loose box under the belly; its hold is the lower mid-body; a house is walls, a roof, a door and a window. When unsure, draw less; never invent structure. Use only the facts in the job; never invent numbers, dates or names. Text only where the brief asks for it: titles and hooks are the editor's."
+          },
+          {
+            "id": "pencil-map",
+            "name": "Pencil map on paper",
+            "look": "A map drawn in graphite pencil on off-white drawing paper (SceneKit.paper: warm grey-cream, a visible tooth, a soft vignette) that fills the whole frame, edges included. Lines are dark graphite #2b2b2b to #474747: coasts 4 to 5 px with varied pressure, details 2.5 to 3 px, a little grain and the odd doubled construction line, boiling gently at about 6 fps. Shading is cross-hatching and smudged graphite laid down in visible strokes; never a flat fill or a gradient. Colour is sparing, as coloured pencil: terracotta #B5432C for the route or the point, a muted sea blue #7FA7C9 laid lightly on water only where it helps, ochre #D9A441 for the land the story is about. Lettering is a neat draughtsman's hand in dark graphite, Patrick Hand: a number that is the point 140 to 180 px, names 96 to 120 px, countries in spaced capitals 64 to 80 px, facts and labels 64 to 80 px, nothing under 56 px; a label keeps clear paper round it and never touches a line. Faint guide lines and the odd erasure mark are welcome; ink, shadows and glow are not.",
+            "map": "Land and countries from SCENE_DATA['countries-50m'] with d3-geo: d3.geoMercator() (d3.geoConicEqualArea for a whole continent). Frame the story, not the region: fitExtent([[100, 330], [870, 1110]], box) on 1080x1920 (the cities and route inside the platforms' safe box), box a lon/lat Polygon around the places the reel joins padded by about 15%, so the route spans most of the width and the land fills the space above the captions band, running off the frame's edges; no band of empty paper over 200 px tall. Lay it out for the tall frame: the route or the subject sits around the middle of the space above the captions band (the middle of the safe box), the cards in the space between it and the band, so the safe box is full down to the captions band. The sea's waterlines or hatching, neighbouring coasts and the graticule run on to every edge of the frame, under the captions band too: no part of the frame is bare paper. The master beat fixes the box; every other beat copies it. Coasts in firm dark graphite with soft hatching on the land side; borders as fine dashed pencil; a faint graticule every 10 degrees. Cities are drawn circles about 28 px across, lettered beside them, at the exact coordinates the job gives. A route is a terracotta pencil line 8 to 10 px wide in two passes (a light construction pass, then a firm one) with a hand-drawn arrowhead about 50 px, sketched on from origin to destination.",
+            "cards": "A card is a slip of paper taped onto the map with masking tape, at least 340 px wide: the name in Patrick Hand at 90 to 100 px and one fact under it; a number is the biggest text on screen, 140 to 180 px tall, else 64 to 80 px, the key number underlined in terracotta 6 px thick. Two on screen at most. A card never covers the route or another card, stays inside the platforms' safe box and above the captions band, and keeps its place in every beat once it has appeared.",
+            "motion": "Lines sketch on at a pencil's speed: a light construction pass, then a firm pass for the lines that matter. Colour and shading arrive by hatching, stroke after stroke, or by fading up through the paper's grain: never a wipe, a clip rectangle or any reveal with a hard straight edge. The first frame is never empty paper: beat 1 opens with the coast already lightly sketched and the pencil working; a later beat opens on exactly what the one before ended on. Something new every 1 to 3 seconds (a coast firms up, a route extends, a city is lettered, a card is taped down). One big idea per beat with one focal point. The story may move on: when the words turn to a new subject, the one that is done can leave and the new one draws on using the whole frame, rather than crowding every subject into one picture. Leaving is clean: a plane flies off along its heading, the page turns, a card is erased or simply stays; nothing slides sideways or is scribbled out, and hatching for emphasis never goes over text. A page turn leaves nothing behind: no edge or line of the turning page lingers on the new page. Emphasis is calm: an underline, a circle, one pass of hatching. Each beat ends on its complete picture held for the last half-second. The camera is still unless the brief asks for a move; then a slow push, one transform on the whole page.",
+            "notes": "Bold, for a phone at arm's length: the route and the labels as dark and as big as ink would be; if anything would be hard to read at a third of this size, make it bigger. The drawing is large and may run past the safe box toward the edges; only text, cards, key numbers and the parts that carry the meaning must sit inside it. Draw familiar things as a viewer knows them, simply: a jet airliner in side view is a long slim fuselage (5 to 6 times as long as tall) with a rounded nose and cockpit window, a row of windows, a tapered tail with its fin and a hint of tailplane, one swept wing from the lower middle reaching back and slightly down, and the engine hanging from the wing on a short pylon, never a loose box under the belly; its hold is the lower mid-body; a house is walls, a roof, a door and a window. When unsure, draw less; never invent structure. Use only the facts in the job; never invent numbers, dates or names. Text only where the brief asks for it: titles and hooks are the editor's."
+          }
+        ]
+      }
+    }
+  },
+  "style": {
+    "name": "Ballpoint on paper",
+    "text": "Look: Blue ballpoint pen on a plain white sheet of paper: lo-fi and minimal, a quick confident sketch. The paper is plain white (#fdfdfb) filling the whole frame, edges included, with at most the faintest grain: never cream, never a grid, a vignette or a texture. Everything is drawn with ONE blue ballpoint pen, ink #24305e, at one line weight of about 4 px, slightly wobbly and boiling at about 8 fps (a seeded jitter of 1 to 1.5 px per step). No other colour, no highlighter, no coloured pencil, no filled shapes, no thick strokes, no gradients, shadows, glow or 3D. Few lines: each thing in the fewest strokes that make it instantly recognisable, simple shapes, lots of clean white around them. Hatching is sparse, only where it helps one thing read. Emphasis is calm and comes from the pen itself: underlining, circling, an arrow, one pass of hatching, bigger handwriting; nothing is ever scribbled over or crossed out. A light decorative touch that suits the scene is welcome (a couple of doodled clouds in a sky), never clutter. All text is handwritten in the same ink in Caveat: a number that is the point 140 to 180 px (700), names 96 to 120 px (700), facts and labels 64 to 80 px, nothing under 56 px; one big number or name rather than many small labels; a label keeps at least 24 px of clear paper round it and never touches a line of the drawing; written on letter by letter.\n\nMaps: Land from SCENE_DATA['countries-50m'] with d3-geo, d3.geoMercator. Frame the story, not the region: fit the projection to the places the beat joins, padded by about 15%, with fitExtent([[100, 330], [870, 1110]], box) on 1080x1920 (the cities and route inside the platforms' safe box), so the route spans most of the width; let the land run off the frame's edges. Coasts are one ballpoint line. The land stays white (a light patch of hatching only on the country the story is about); neighbours get the same thin line or are left out; the sea is white paper, with at most a few short waterlines. Cities are small inked circles at the exact coordinates the job gives. A flight is one pen stroke drawn on from origin to destination as a gentle arc, gone over a second time because it is the point, a small doodled airliner riding its tip. Beats that keep the map keep its box, so it never moves between cuts. Distances and times go on a card, never along the line.\n\nCards: A card is a hand-drawn note beside the thing it names (a city's card beside its pin): a wobbly ink rectangle at least 340 px wide with only handwriting in it: the name in Caveat 700 at 96 to 110 px and one fact; a number (\"4 h\") is the biggest text on screen, 140 to 180 px tall, else 64 to 80 px, and may be underlined or circled. Two cards on screen at most, never over a route, a pin or another card, inside the platforms' safe box and above the captions band. A quantity is an outlined box filled with one pass of hatching up to its mark (a bar chart is outlined bars hatched in, big, filling the frame's width), never a coloured fill; its label is big and clear of the hatching.\n\nMotion: Everything draws itself on the way a pen draws it (a stroke reveal), then keeps breathing with the boil; nothing pops, slides or fades in. The first frame is never empty paper: beat 1 opens with its subject already recognisable and the pen moving; a later beat opens on exactly what the one before ended on. Something new every 1 to 3 seconds. One big idea per beat with one focal point. The story may move on: when the words turn to a new subject, the one that is done can leave and the new one draws on using the whole frame, rather than crowding every subject into one picture. Leaving is clean: a plane flies off along its heading, the page turns, a card is erased or simply stays; nothing slides sideways or is scribbled out, and hatching for emphasis never goes over text. A page turn leaves nothing behind: no edge or line of the turning page lingers on the new page. Each beat ends on its complete picture held for the last half-second. The camera is still unless the brief asks for a move.\n\nNotes: Plain but BOLD: few lines, a BIG subject, everything in the one pen. Draw it large: the drawing itself may run past the safe box toward the frame's edges (a plane spans nearly the full width, a map runs off the frame), using the height from the top band down to the captions band; only text, cards, key numbers and the parts of the drawing that carry the meaning must sit inside the box. Below the captions band only a quiet continuation (a ground line, the map, hatching), nothing that matters. No small drawing floating in empty paper. Draw familiar things as a viewer knows them, simply: a jet airliner in side view is a long slim fuselage (5 to 6 times as long as tall) with a rounded nose and cockpit window, a row of windows, a tapered tail with its fin and a hint of tailplane, one swept wing from the lower middle reaching back and slightly down, and the engine hanging from the wing on a short pylon, never a loose box under the belly; its hold is the lower mid-body; a house is walls, a roof, a door and a window. When unsure, draw less; never invent structure. Use only the facts in the job; never invent numbers, dates or names. Text only where the brief asks for it: titles and hooks are the editor's."
+  },
+  "series": {
+    "id": "reel-syd-per",
+    "role": "derived",
+    "beat": {
+      "n": 1,
+      "of": 2
+    }
+  },
+  "engine": {
+    "library": "dream-machine",
+    "cli": "claude",
+    "effort": "medium"
+  },
+  "limits": {
+    "maxMinutes": 20
+  },
+  "output": "auto"
+}

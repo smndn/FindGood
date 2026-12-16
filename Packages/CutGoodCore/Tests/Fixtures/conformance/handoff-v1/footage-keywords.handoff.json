@@ -1,0 +1,258 @@
+{
+  "assets" : [
+    {
+      "audioChannels" : 2,
+      "audioRate" : "48k",
+      "audioRole" : "dialogue.A-Cam",
+      "audioSources" : 1,
+      "clipId" : "talk",
+      "duration" : "359359/30000s",
+      "fingerprint" : "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "formatId" : "r1",
+      "hasAudio" : true,
+      "hasVideo" : true,
+      "id" : "r3",
+      "keywords" : [
+        {
+          "duration" : "359359/30000s",
+          "start" : "0s",
+          "value" : "01 Pre-boarding"
+        },
+        {
+          "duration" : "359359/30000s",
+          "start" : "0s",
+          "value" : "Talking to camera"
+        },
+        {
+          "duration" : "359359/30000s",
+          "start" : "0s",
+          "value" : "A-Cam"
+        }
+      ],
+      "markers" : [
+        {
+          "duration" : "1001/30000s",
+          "start" : "29029/30000s",
+          "value" : "so we are here at the so we are here at the gate."
+        },
+        {
+          "duration" : "1001/30000s",
+          "start" : "194194/30000s",
+          "value" : "boarding starts soon."
+        }
+      ],
+      "name" : "A001C010.mov",
+      "note" : "Simon at gate B32 with the A350 behind him. · boarding soon · departure board, airline staff",
+      "relativePath" : "A-Cam/A001C010.mov",
+      "src" : "file:///Volumes/SHOOT-2/Scoot%20SIN/A-Cam/A001C010.mov",
+      "start" : "0s",
+      "tcFormat" : "NDF",
+      "volumeUUID" : "6F1B2C3D-0000-4000-8000-00000000A002"
+    },
+    {
+      "audioChannels" : 2,
+      "audioRate" : "48k",
+      "audioRole" : "dialogue.A-Cam",
+      "audioSources" : 1,
+      "clipId" : "old",
+      "duration" : "179179/30000s",
+      "fingerprint" : "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "formatId" : "r1",
+      "hasAudio" : true,
+      "hasVideo" : true,
+      "id" : "r4",
+      "keywords" : [
+        {
+          "duration" : "179179/30000s",
+          "start" : "0s",
+          "value" : "01 Pre-boarding"
+        },
+        {
+          "duration" : "179179/30000s",
+          "start" : "0s",
+          "value" : "Talking off camera"
+        },
+        {
+          "duration" : "179179/30000s",
+          "start" : "0s",
+          "value" : "A-Cam"
+        }
+      ],
+      "markers" : [
+
+      ],
+      "name" : "A001C011.mov",
+      "relativePath" : "A-Cam/A001C011.mov",
+      "src" : "file:///Volumes/SHOOT-2/Scoot%20SIN/A-Cam/A001C011.mov",
+      "start" : "0s",
+      "tcFormat" : "NDF",
+      "volumeUUID" : "6F1B2C3D-0000-4000-8000-00000000A002"
+    },
+    {
+      "clipId" : "wing",
+      "duration" : "239239/30000s",
+      "fingerprint" : "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "formatId" : "r1",
+      "hasAudio" : false,
+      "hasVideo" : true,
+      "id" : "r5",
+      "keywords" : [
+        {
+          "duration" : "239239/30000s",
+          "start" : "0s",
+          "value" : "03 Early flight"
+        },
+        {
+          "duration" : "239239/30000s",
+          "start" : "0s",
+          "value" : "B-roll"
+        },
+        {
+          "duration" : "239239/30000s",
+          "start" : "0s",
+          "value" : "Out the window"
+        },
+        {
+          "duration" : "239239/30000s",
+          "start" : "0s",
+          "value" : "B-Cam"
+        }
+      ],
+      "markers" : [
+
+      ],
+      "name" : "C0100.MP4",
+      "note" : "Wing over clouds & sunset <golden>. · wing view, window",
+      "relativePath" : "B-Cam/C0100.MP4",
+      "src" : "file:///Volumes/SHOOT-2/Scoot%20SIN/B-Cam/C0100.MP4",
+      "start" : "0s",
+      "tcFormat" : "NDF",
+      "volumeUUID" : "6F1B2C3D-0000-4000-8000-00000000A002"
+    },
+    {
+      "clipId" : "clouds",
+      "duration" : "149149/30000s",
+      "fingerprint" : "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "formatId" : "r1",
+      "hasAudio" : false,
+      "hasVideo" : true,
+      "id" : "r6",
+      "keywords" : [
+        {
+          "duration" : "149149/30000s",
+          "start" : "0s",
+          "value" : "04 Late flight"
+        },
+        {
+          "duration" : "149149/30000s",
+          "start" : "0s",
+          "value" : "Time-lapse"
+        },
+        {
+          "duration" : "149149/30000s",
+          "start" : "0s",
+          "value" : "Sky & weather"
+        },
+        {
+          "duration" : "149149/30000s",
+          "start" : "0s",
+          "value" : "B-Cam"
+        }
+      ],
+      "markers" : [
+
+      ],
+      "name" : "C0101.MP4",
+      "note" : "Clouds race past on descent. · clouds, time-lapse",
+      "relativePath" : "B-Cam/C0101.MP4",
+      "src" : "file:///Volumes/SHOOT-2/Scoot%20SIN/B-Cam/C0101.MP4",
+      "start" : "0s",
+      "tcFormat" : "NDF",
+      "volumeUUID" : "6F1B2C3D-0000-4000-8000-00000000A002"
+    }
+  ],
+  "formats" : [
+    {
+      "frameDuration" : "1001/30000s",
+      "height" : 1080,
+      "id" : "r1",
+      "name" : "FFVideoFormat1080p2997",
+      "width" : 1920
+    },
+    {
+      "colorSpace" : "1-1-1 (Rec. 709)",
+      "frameDuration" : "1001/30000s",
+      "height" : 1080,
+      "id" : "r2",
+      "name" : "FFVideoFormat1080p2997",
+      "width" : 1920
+    }
+  ],
+  "generatedAt" : "2026-09-21T14:13:20Z",
+  "generator" : "cutgood-mac/1.0.0",
+  "notes" : [
+
+  ],
+  "options" : {
+    "cutPresentation" : "combinedProject",
+    "eventName" : "Scoot SIN (CutGood)",
+    "fillSquareClips" : true,
+    "projectName" : "Scoot SIN rough cut (CutGood)",
+    "projectOnly" : false,
+    "roleStyle" : "cameraSubrole"
+  },
+  "schemaVersion" : "cutgood.handoff.v1",
+  "sequence" : {
+    "audioLayout" : "stereo",
+    "audioRate" : "48k",
+    "formatId" : "r2",
+    "spine" : [
+      {
+        "assetId" : "r3",
+        "audioRole" : "dialogue.A-Cam",
+        "duration" : "74074/30000s",
+        "formatId" : "r1",
+        "keywords" : [
+          {
+            "duration" : "74074/30000s",
+            "start" : "92092/30000s",
+            "value" : "Pre-boarding"
+          }
+        ],
+        "markers" : [
+          {
+            "duration" : "1001/30000s",
+            "start" : "92092/30000s",
+            "value" : "Segment: Pre-boarding"
+          }
+        ],
+        "offset" : "0s",
+        "start" : "92092/30000s"
+      },
+      {
+        "assetId" : "r3",
+        "audioRole" : "dialogue.A-Cam",
+        "duration" : "42042/30000s",
+        "formatId" : "r1",
+        "keywords" : [
+          {
+            "duration" : "42042/30000s",
+            "start" : "190190/30000s",
+            "value" : "Pre-boarding"
+          }
+        ],
+        "markers" : [
+
+        ],
+        "offset" : "74074/30000s",
+        "start" : "190190/30000s"
+      }
+    ],
+    "tcFormat" : "NDF",
+    "tcStart" : "0s"
+  },
+  "shootName" : "Scoot SIN",
+  "takes" : [
+
+  ]
+}

@@ -1,0 +1,198 @@
+{
+  "format": "cutgood.animation-job.v1",
+  "jobId": "graphic-seg-7-qr-card-0123456789abcdef",
+  "animationId": "graphic-seg-7-qr-card",
+  "round": 1,
+  "createdAt": "2026-09-29T20:59:00+10:00",
+  "subject": {
+    "videoId": "video-japan-rail",
+    "segmentId": "seg-7",
+    "beatFingerprint": "a2719517be09cd421762fb2360993738f7469137714eca3fdd6fa5f92f091fe8",
+    "want": "graphic"
+  },
+  "brief": {
+    "narration": "",
+    "see": "",
+    "brief": "Motion graphic: QR card. The read's QR card; it grows and moves where he says “scan the code”."
+  },
+  "data": {
+    "tables": [],
+    "places": [],
+    "facts": []
+  },
+  "canvas": {
+    "width": 1920,
+    "height": 1080,
+    "fps": 30,
+    "targetFrames": 318,
+    "background": "transparent"
+  },
+  "timing": {
+    "mode": "free"
+  },
+  "brand": {
+    "version": null,
+    "kit": {
+      "format": "cutgood.animation-brand.v1",
+      "name": "Flight Formula",
+      "colors": [
+        {
+          "role": "background",
+          "hex": "#09090b",
+          "name": "Ink",
+          "use": "The black background every animation sits on (the channel's ink, zinc 950)."
+        },
+        {
+          "role": "text",
+          "hex": "#fafafa",
+          "name": "White",
+          "use": "Labels and numbers that are not the point."
+        },
+        {
+          "role": "muted",
+          "hex": "#a1a1aa",
+          "name": "Zinc 400",
+          "use": "Secondary labels, the source line, people or things that are only context."
+        },
+        {
+          "role": "bars",
+          "hex": "#5b21b6",
+          "name": "Violet 800",
+          "use": "Bars and marks that set the scene, before the one that matters."
+        },
+        {
+          "role": "emphasis",
+          "hex": "#a78bfa",
+          "name": "Violet 400",
+          "use": "The one bar, number or group the story is about. Use it once or twice per animation."
+        },
+        {
+          "role": "accent",
+          "hex": "#7c3aed",
+          "name": "Violet 600",
+          "use": "The channel's brand violet, for small marks and brackets."
+        },
+        {
+          "role": "emphasis-soft",
+          "hex": "#c4b5fd",
+          "name": "Violet 300",
+          "use": "A lighter touch of emphasis, e.g. a highlight behind a label."
+        },
+        {
+          "role": "axis",
+          "hex": "#3f3f46",
+          "name": "Zinc 700",
+          "use": "Baselines and axes."
+        },
+        {
+          "role": "grid",
+          "hex": "#27272a",
+          "name": "Zinc 800",
+          "use": "Gridlines, if any are needed at all."
+        },
+        {
+          "role": "panel",
+          "hex": "#18181b",
+          "name": "Zinc 900",
+          "use": "A panel or card behind a group, rarely."
+        }
+      ],
+      "fonts": [
+        {
+          "role": "value",
+          "family": "Avenir Next Condensed",
+          "weight": 700,
+          "source": "system",
+          "minSize": 48
+        },
+        {
+          "role": "label",
+          "family": "Avenir Next",
+          "weight": 500,
+          "source": "system",
+          "minSize": 34
+        },
+        {
+          "role": "note",
+          "family": "Avenir Next",
+          "weight": 500,
+          "source": "system",
+          "minSize": 30
+        },
+        {
+          "role": "source",
+          "family": "Avenir Next",
+          "weight": 400,
+          "source": "system",
+          "minSize": 24
+        }
+      ],
+      "background": "#09090b",
+      "sourceLine": {
+        "show": true,
+        "align": "center"
+      },
+      "style": "Minimal and calm. A black background, white and grey for context, one violet for the point. Wide margins and plenty of air. Only the core of the graphic: the voiceover already says what it is about. Big numbers in Avenir Next Condensed Bold; everything else in Avenir Next. Motion starts from rest and settles; nothing rushes.",
+      "rules": [
+        "No titles and no kicker lines: the voiceover is already saying it.",
+        "Few numbers: only the ones that carry the point.",
+        "Avenir Next for everything; Avenir Next Condensed Bold for big numbers.",
+        "When the source line shows, begin it with what the numbers are if nothing else on screen says so.",
+        "Say ratios as \"58× as many … as\", never \"58× more than\".",
+        "Draw only the numbers you are given; never invent or round beyond what the data says.",
+        "One emphasis colour, used for the thing the story is about."
+      ]
+    }
+  },
+  "assets": [
+    {
+      "name": "Sponsor QR",
+      "kind": "logo",
+      "file": {
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "path": "inputs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png",
+        "mediaType": "image/png",
+        "bytes": 2048
+      },
+      "transparent": true
+    }
+  ],
+  "attachments": [],
+  "conversation": [],
+  "notes": "",
+  "previous": null,
+  "engine": {
+    "cli": "claude"
+  },
+  "limits": {
+    "maxMinutes": 5
+  },
+  "output": "auto",
+  "graphic": {
+    "format": "cutgood.graphic.v1",
+    "template": "qr-card",
+    "text": "3 months free",
+    "subtext": "FLIGHT20",
+    "asset": "Sponsor QR",
+    "position": {},
+    "in": 0,
+    "out": 300,
+    "enter": {
+      "kind": "slide",
+      "side": "right"
+    },
+    "exit": {
+      "kind": "slide",
+      "side": "right"
+    },
+    "change": {
+      "at": 150,
+      "kind": "grow-and-move",
+      "scale": 1.6,
+      "to": {
+        "x": 0.3,
+        "y": 0.45
+      }
+    }
+  }
+}

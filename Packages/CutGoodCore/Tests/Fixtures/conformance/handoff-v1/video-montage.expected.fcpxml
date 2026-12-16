@@ -1,0 +1,210 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE fcpxml>
+<fcpxml version="1.11">
+  <resources>
+    <format id="r1" name="FFVideoFormat1080p30" frameDuration="1/30s" width="1920" height="1080"/>
+    <format id="r2" name="FFVideoFormat1080p30" frameDuration="1/30s" width="1920" height="1080" colorSpace="1-1-1 (Rec. 709)"/>
+    <format id="r8" name="FFVideoFormat1080p2398" frameDuration="1001/24000s" width="1920" height="1080"/>
+    <format id="r10" name="FFVideoFormat1080p2997" frameDuration="1001/30000s" width="1920" height="1080"/>
+    <format id="r12" name="FFVideoFormatRateUndefined" width="1600" height="1200"/>
+    <effect id="r15" name="Basic Title" uid=".../Titles.localized/Bumper:Opener.localized/Basic Title.localized/Basic Title.moti"/>
+    <asset id="r3" name="A001.mov" start="0s" duration="600/30s" hasVideo="1" hasAudio="1" format="r1" audioSources="1" audioChannels="2" audioRate="48k">
+      <media-rep kind="original-media" src="file:///Volumes/SHOOT-3/Shoot/A-Cam/A001.mov"/>
+    </asset>
+    <asset id="r4" name="A002.mov" start="0s" duration="450/30s" hasVideo="1" hasAudio="1" format="r1" audioSources="1" audioChannels="2" audioRate="48k">
+      <media-rep kind="original-media" src="file:///Volumes/SHOOT-3/Shoot/A-Cam/A002.mov"/>
+    </asset>
+    <asset id="r5" name="VO 1" start="0s" duration="459724/48000s" hasVideo="0" hasAudio="1" audioSources="1" audioChannels="1" audioRate="48k">
+      <media-rep kind="original-media" src="file:///Volumes/SHOOT-3/Shoot/CutGood%20Media/Voiceover/Recording%201%203fa2b9c1d0e4.wav"/>
+    </asset>
+    <asset id="r6" name="VO 2" start="0s" duration="326199/48000s" hasVideo="0" hasAudio="1" audioSources="1" audioChannels="1" audioRate="48k">
+      <media-rep kind="original-media" src="file:///Volumes/SHOOT-3/Shoot/CutGood%20Media/Voiceover/Recording%202%2077aa11bb22cc.wav"/>
+    </asset>
+    <asset id="r7" name="Song.m4a" start="0s" duration="882000/44100s" hasVideo="0" hasAudio="1" audioSources="1" audioChannels="2" audioRate="44.1k">
+      <media-rep kind="original-media" src="file:///Volumes/SHOOT-3/Shoot/CutGood%20Media/Music/Song%20abababababab.m4a"/>
+    </asset>
+    <asset id="r9" name="Wing" start="0s" duration="240240/24000s" hasVideo="1" hasAudio="1" format="r8" audioSources="1" audioChannels="2" audioRate="48k">
+      <media-rep kind="original-media" src="file:///Volumes/SHOOT-3/Shoot/CutGood%20Media/B-roll/Wing%200a1b2c3d4e5f.mov"/>
+    </asset>
+    <asset id="r11" name="Arch &lt;closing&gt;" start="0s" duration="1835834/30000s" hasVideo="1" hasAudio="1" format="r10" audioSources="1" audioChannels="2" audioRate="48k">
+      <media-rep kind="original-media" src="file:///Volumes/SHOOT-3/Shoot/CutGood%20Media/Overlay/arch%20%26%20sky%200a1b2c3d4e5f.mp4"/>
+    </asset>
+    <asset id="r13" name="photo 5f4e3d2c1b0a.jpg" start="0s" duration="0s" hasVideo="1" hasAudio="0" format="r12">
+      <media-rep kind="original-media" src="file:///Volumes/SHOOT-3/Shoot/CutGood%20Media/Overlay/photo%205f4e3d2c1b0a.jpg"/>
+    </asset>
+    <asset id="r14" name="Passengers v2" start="0s" duration="75/30s" hasVideo="1" hasAudio="0" format="r1">
+      <media-rep kind="original-media" src="file:///Volumes/SHOOT-3/Shoot/CutGood%20Media/Animations/Passengers%20v2%209e8d7c6b5a41.mov"/>
+    </asset>
+  </resources>
+  <library>
+    <event name="Qantas A380 (CutGood)">
+      <asset-clip ref="r3" name="A001.mov" start="0s" duration="600/30s" format="r1" tcFormat="NDF" audioRole="dialogue.A-Cam">
+        <keyword start="0s" duration="600/30s" value="Talking to camera"/>
+        <keyword start="0s" duration="600/30s" value="A-Cam"/>
+        <keyword start="30/30s" duration="90/30s" value="01 Intro"/>
+        <keyword start="300/30s" duration="90/30s" value="05 Boarding"/>
+      </asset-clip>
+      <asset-clip ref="r4" name="A002.mov" start="0s" duration="450/30s" format="r1" tcFormat="NDF" audioRole="dialogue.A-Cam">
+        <keyword start="0s" duration="450/30s" value="Talking to camera"/>
+        <keyword start="0s" duration="450/30s" value="A-Cam"/>
+        <keyword start="60/30s" duration="90/30s" value="03 Gate"/>
+      </asset-clip>
+      <asset-clip ref="r5" name="VO 1" start="0s" duration="459724/48000s" tcFormat="NDF" audioRole="dialogue.Voiceover">
+        <keyword start="0s" duration="459724/48000s" value="02 Why this route"/>
+      </asset-clip>
+      <asset-clip ref="r6" name="VO 2" start="0s" duration="326199/48000s" tcFormat="NDF" audioRole="dialogue.Voiceover">
+        <keyword start="0s" duration="326199/48000s" value="02 Why this route"/>
+      </asset-clip>
+      <asset-clip ref="r7" name="Song.m4a" start="0s" duration="882000/44100s" tcFormat="NDF" audioRole="music">
+        <keyword start="0s" duration="882000/44100s" value="04 Take-off"/>
+      </asset-clip>
+      <asset-clip ref="r9" name="Wing" start="0s" duration="240240/24000s" format="r8" tcFormat="NDF" audioRole="effects">
+        <keyword start="0s" duration="240240/24000s" value="04 Take-off"/>
+      </asset-clip>
+      <asset-clip ref="r11" name="Arch &lt;closing&gt;" start="0s" duration="1835834/30000s" format="r10" tcFormat="NDF" audioRole="effects">
+        <keyword start="0s" duration="1835834/30000s" value="02 Why this route"/>
+      </asset-clip>
+      <asset-clip ref="r14" name="Passengers v2" start="0s" duration="75/30s" format="r1" tcFormat="NDF">
+        <keyword start="0s" duration="75/30s" value="02 Why this route"/>
+      </asset-clip>
+      <collection-folder name="Segments">
+        <keyword-collection name="01 Intro"/>
+        <keyword-collection name="02 Why this route"/>
+        <keyword-collection name="03 Gate"/>
+        <keyword-collection name="04 Take-off"/>
+        <keyword-collection name="05 Boarding"/>
+      </collection-folder>
+      <collection-folder name="Kind">
+        <keyword-collection name="Talking to camera"/>
+      </collection-folder>
+      <collection-folder name="Camera">
+        <keyword-collection name="A-Cam"/>
+      </collection-folder>
+      <project name="01 Intro · 2026-09-21 14.13">
+        <sequence format="r2" tcStart="0s" tcFormat="NDF" audioLayout="stereo" audioRate="48k">
+          <spine>
+            <asset-clip ref="r3" name="A001.mov" offset="0s" start="30/30s" duration="90/30s" format="r1" tcFormat="NDF" audioRole="dialogue.A-Cam">
+              <keyword start="30/30s" duration="90/30s" value="01 Intro"/>
+              <marker start="30/30s" duration="1/30s" value="Segment: 01 Intro"/>
+            </asset-clip>
+          </spine>
+        </sequence>
+      </project>
+      <project name="02 Why this route · 2026-09-21 14.13">
+        <sequence format="r2" tcStart="0s" tcFormat="NDF" audioLayout="stereo" audioRate="48k">
+          <spine>
+            <gap name="02 Why this route" offset="0s" start="0s" duration="354/30s">
+              <asset-clip ref="r11" lane="1" offset="15/30s" name="B001 · Arch closing" start="344344/30000s" duration="81/30s" format="r10" tcFormat="NDF" audioRole="effects">
+                <adjust-transform scale="0.85 0.85"/>
+              </asset-clip>
+              <video ref="r13" lane="1" offset="96/30s" name="B002 · Photo" start="0s" duration="72/30s">
+                <adjust-transform scale="0.82 0.82">
+                  <param name="scale">
+                    <keyframeAnimation>
+                      <keyframe time="0s" value="0.82 0.82" curve="linear"/>
+                      <keyframe time="72/30s" value="0.86 0.86" curve="linear"/>
+                    </keyframeAnimation>
+                  </param>
+                </adjust-transform>
+              </video>
+              <asset-clip ref="r14" lane="2" offset="180/30s" name="B003 · Passengers by year" start="0s" duration="75/30s" format="r1" tcFormat="NDF">
+                <adjust-transform scale="0.85 0.85"/>
+                <marker start="74/30s" duration="1/30s" value="B003 · animation short" note="The animation is 17 frames shorter than the beat: it ends 17 frames early and nothing holds after it."/>
+              </asset-clip>
+              <title ref="r15" lane="2" offset="287/30s" name="Map: Route" start="0s" duration="66/30s">
+                <text><text-style ref="ts1">Map: Route</text-style></text>
+                <text-style-def id="ts1">
+                  <text-style font="Helvetica Neue" fontSize="60" fontColor="1 1 1 1" alignment="center"/>
+                </text-style-def>
+                <adjust-transform scale="0.85 0.85"/>
+              </title>
+              <asset-clip ref="r5" lane="-1" offset="0s" name="VO 1" start="2400/48000s" duration="153/30s" tcFormat="NDF" audioRole="dialogue.Voiceover">
+                <adjust-volume>
+                  <param name="amount">
+                    <fadeOut duration="1/200s"/>
+                  </param>
+                </adjust-volume>
+              </asset-clip>
+              <asset-clip ref="r5" lane="-1" offset="153/30s" name="VO 1" start="357921/48000s" duration="62/30s" tcFormat="NDF" audioRole="dialogue.Voiceover">
+                <adjust-volume>
+                  <param name="amount">
+                    <fadeIn duration="1/200s"/>
+                    <fadeOut duration="1/200s"/>
+                  </param>
+                </adjust-volume>
+              </asset-clip>
+              <asset-clip ref="r6" lane="-1" offset="215/30s" name="VO 2" start="14400/48000s" duration="52/30s" tcFormat="NDF" audioRole="dialogue.Voiceover">
+                <adjust-volume>
+                  <param name="amount">
+                    <fadeIn duration="1/200s"/>
+                    <fadeOut duration="1/200s"/>
+                  </param>
+                </adjust-volume>
+              </asset-clip>
+              <asset-clip ref="r6" lane="-1" offset="267/30s" name="VO 2" start="186999/48000s" duration="87/30s" tcFormat="NDF" audioRole="dialogue.Voiceover">
+                <adjust-volume>
+                  <param name="amount">
+                    <fadeIn duration="1/200s"/>
+                  </param>
+                </adjust-volume>
+              </asset-clip>
+              <marker start="15/30s" duration="1/30s" value="B001" note="B001 · Arch closing"/>
+              <marker start="96/30s" duration="1/30s" value="B002" note="B002 · Photo"/>
+              <marker start="180/30s" duration="1/30s" value="B003" note="B003 · Passengers by year"/>
+              <marker start="287/30s" duration="1/30s" value="B004" note="Map: Route"/>
+            </gap>
+          </spine>
+        </sequence>
+      </project>
+      <project name="03 Gate · 2026-09-21 14.13">
+        <sequence format="r2" tcStart="0s" tcFormat="NDF" audioLayout="stereo" audioRate="48k">
+          <spine>
+            <asset-clip ref="r4" name="A002.mov" offset="0s" start="60/30s" duration="90/30s" format="r1" tcFormat="NDF" audioRole="dialogue.A-Cam">
+              <keyword start="60/30s" duration="90/30s" value="02 Gate"/>
+              <marker start="60/30s" duration="1/30s" value="Segment: 02 Gate"/>
+            </asset-clip>
+          </spine>
+        </sequence>
+      </project>
+      <project name="04 Take-off · 2026-09-21 14.13">
+        <sequence format="r2" tcStart="0s" tcFormat="NDF" audioLayout="stereo" audioRate="48k">
+          <spine>
+            <gap name="04 Take-off" offset="0s" start="0s" duration="150/30s">
+              <asset-clip ref="r7" lane="-1" offset="0s" name="Song.m4a" start="11025/44100s" duration="150/30s" tcFormat="NDF" audioRole="music">
+                <adjust-volume>
+                  <param name="amount">
+                    <fadeOut type="linear" duration="30/30s"/>
+                  </param>
+                </adjust-volume>
+              </asset-clip>
+              <spine lane="1" offset="0s" name="Pictures">
+                <asset-clip ref="r3" name="A001.mov" offset="0s" start="150/30s" duration="40/30s" format="r1" tcFormat="NDF" audioRole="effects">
+                  <adjust-volume amount="-96dB"/>
+                </asset-clip>
+                <asset-clip ref="r9" name="Wing" offset="40/30s" start="204204/24000s" duration="45/30s" format="r8" tcFormat="NDF" audioRole="effects">
+                  <adjust-volume amount="-96dB"/>
+                </asset-clip>
+                <gap name="Missing clip" offset="85/30s" start="0s" duration="30/30s">
+                  <marker start="0s" duration="1/30s" value="Missing: P003" note="Its clip is not in the video folder or CutGood Media: bring its drive and send again."/>
+                </gap>
+                <asset-clip ref="r4" name="A002.mov" offset="115/30s" start="415/30s" duration="35/30s" format="r1" tcFormat="NDF" audioRole="effects">
+                  <adjust-volume amount="-96dB"/>
+                </asset-clip>
+              </spine>
+            </gap>
+          </spine>
+        </sequence>
+      </project>
+      <project name="05 Boarding · 2026-09-21 14.13">
+        <sequence format="r2" tcStart="0s" tcFormat="NDF" audioLayout="stereo" audioRate="48k">
+          <spine>
+            <asset-clip ref="r3" name="A001.mov" offset="0s" start="300/30s" duration="90/30s" format="r1" tcFormat="NDF" audioRole="dialogue.A-Cam">
+              <keyword start="300/30s" duration="90/30s" value="04 Boarding"/>
+              <marker start="300/30s" duration="1/30s" value="Segment: 04 Boarding"/>
+            </asset-clip>
+          </spine>
+        </sequence>
+      </project>
+    </event>
+  </library>
+</fcpxml>

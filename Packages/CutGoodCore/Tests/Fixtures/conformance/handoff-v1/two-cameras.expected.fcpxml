@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE fcpxml>
+<fcpxml version="1.11">
+  <resources>
+    <format id="r1" name="FFVideoFormat3840x2160p2997" frameDuration="1001/30000s" width="3840" height="2160"/>
+    <format id="r2" name="FFVideoFormat1080p2398" frameDuration="1001/24000s" width="1920" height="1080"/>
+    <asset id="r3" name="A002C010.mov" start="0s" duration="1799798/30000s" hasVideo="1" hasAudio="1" format="r1" audioSources="1" audioChannels="1" audioRate="48k">
+      <media-rep kind="original-media" src="file:///Volumes/Flight%20SSD/A-Cam/A002C010.mov"/>
+    </asset>
+    <asset id="r4" name="C0042 wide &amp; tail.MP4" start="0s" duration="479479/24000s" hasVideo="1" hasAudio="0" format="r2">
+      <media-rep kind="original-media" src="file:///Volumes/Flight%20SSD/B-Cam/C0042%20wide%20%26%20tail.MP4"/>
+    </asset>
+  </resources>
+  <library>
+    <event name="Airport day (CutGood)">
+      <asset-clip ref="r3" name="A002C010.mov" start="0s" duration="1799798/30000s" format="r1" tcFormat="NDF" audioRole="dialogue">
+        <keyword start="0s" duration="1799798/30000s" value="Talking to camera"/>
+        <keyword start="0s" duration="1799798/30000s" value="A-Cam"/>
+        <keyword start="59059/30000s" duration="150150/30000s" value="Arrival"/>
+        <keyword start="899899/30000s" duration="104104/30000s" value="Security"/>
+        <marker start="62062/30000s" duration="1001/30000s" value="Right, we've just landed in Doha."/>
+        <marker start="929929/30000s" duration="1001/30000s" value="The sign says &quot;Gate &lt;C12&gt;&quot;."/>
+      </asset-clip>
+      <asset-clip ref="r4" name="C0042 wide &amp; tail.MP4" start="0s" duration="479479/24000s" format="r2" tcFormat="NDF">
+        <keyword start="0s" duration="479479/24000s" value="B-roll"/>
+        <keyword start="0s" duration="479479/24000s" value="B-Cam"/>
+        <keyword start="0s" duration="119119/24000s" value="Arrival"/>
+      </asset-clip>
+      <project name="Airport day rough cut (CutGood)">
+        <sequence format="r1" tcStart="0s" tcFormat="NDF" audioLayout="stereo" audioRate="48k">
+          <spine>
+            <asset-clip ref="r3" name="A002C010.mov" offset="0s" start="59059/30000s" duration="150150/30000s" format="r1" tcFormat="NDF" audioRole="dialogue">
+              <keyword start="59059/30000s" duration="150150/30000s" value="Arrival"/>
+              <marker start="59059/30000s" duration="1001/30000s" value="Segment: Arrival"/>
+            </asset-clip>
+            <asset-clip ref="r4" name="C0042 wide &amp; tail.MP4" offset="150150/30000s" start="0s" duration="148148/30000s" format="r2" tcFormat="NDF">
+              <keyword start="0s" duration="148148/30000s" value="Arrival"/>
+            </asset-clip>
+            <asset-clip ref="r3" name="A002C010.mov" offset="298298/30000s" start="899899/30000s" duration="104104/30000s" format="r1" tcFormat="NDF" audioRole="dialogue">
+              <keyword start="899899/30000s" duration="104104/30000s" value="Security"/>
+              <marker start="899899/30000s" duration="1001/30000s" value="Segment: Security"/>
+            </asset-clip>
+          </spine>
+        </sequence>
+      </project>
+    </event>
+  </library>
+</fcpxml>

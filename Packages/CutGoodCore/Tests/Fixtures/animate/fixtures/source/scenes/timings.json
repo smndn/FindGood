@@ -1,0 +1,5 @@
+{
+  "format": "cutgood.animation-timings.v1",
+  "scenes": [{ "id": "move", "label": "the box travels", "start": 30, "length": 61 }],
+  "sounds": [{ "id": "arrive", "scene": "move", "at": 60, "kind": "pop", "what": "the box arrives", "search": "soft pop" }]
+}

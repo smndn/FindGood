@@ -1,0 +1,134 @@
+{
+  "format": "cutgood.animation.v1",
+  "animationId": "anim-japan-passengers",
+  "jobId": "job-japan-r3",
+  "round": 3,
+  "createdAt": "2026-09-29T21:20:00+10:00",
+  "ended": "timeLimit",
+  "deliveredRound": 2,
+  "madeBy": {
+    "cli": "claude",
+    "model": "claude-opus-5-5",
+    "effort": "high",
+    "kit": "kit-1",
+    "brandVersion": null
+  },
+  "video": {
+    "file": "video.mp4",
+    "format": "h264",
+    "width": 1920,
+    "height": 1080,
+    "fps": 30,
+    "frames": 330,
+    "alpha": false,
+    "bytes": 279311,
+    "sha256": "96b050b919f3fca2fc8b6923537136a197ad13c583beb1438d1a12ccbc999c42"
+  },
+  "poster": {
+    "file": "poster.png",
+    "frame": 329
+  },
+  "strip": {
+    "file": "strip.png",
+    "frames": [
+      0,
+      30,
+      60,
+      90,
+      120,
+      150,
+      180,
+      210,
+      240,
+      270,
+      300,
+      329
+    ]
+  },
+  "source": {
+    "entry": "src/Animation.tsx",
+    "compositionId": "animation",
+    "files": [
+      {
+        "path": "src/Animation.tsx",
+        "sha256": "7cffe54ded9ea329159e2eba6cc96e9947c2bc94453a9e30420dc22614204368",
+        "bytes": 3012
+      },
+      {
+        "path": "props.json",
+        "sha256": "b264807709578e5c5fee1de72a80ab0dab5692bfcee892db3a58e0e9b0d63c72",
+        "bytes": 412
+      }
+    ]
+  },
+  "summary": "Time ran out while re-spacing the labels; round 2 is delivered.",
+  "rounds": [
+    {
+      "n": 1,
+      "good": true,
+      "frames": [
+        0,
+        30,
+        90,
+        150,
+        210,
+        260,
+        329
+      ],
+      "stills": [
+        "stills/r1/f0.png",
+        "stills/r1/f150.png",
+        "stills/r1/f329.png"
+      ],
+      "seen": [
+        "Clean and calm, but 58× in Condensed Heavy looked clumsy."
+      ],
+      "changed": [
+        "58× in Condensed Bold, × at 0.62 em."
+      ]
+    },
+    {
+      "n": 2,
+      "good": true,
+      "frames": [
+        329
+      ],
+      "stills": [
+        "stills/r2/f329.png"
+      ],
+      "seen": [
+        "The × sat on the baseline like a subscript."
+      ],
+      "changed": [
+        "Raised the × by 0.3 em."
+      ]
+    },
+    {
+      "n": 3,
+      "good": false,
+      "frames": [
+        200
+      ],
+      "stills": [
+        "stills/r3/f200.png"
+      ],
+      "seen": [
+        "The 1990 label overlaps the 58× caption."
+      ],
+      "changed": []
+    }
+  ],
+  "checks": {
+    "frames": [
+      0,
+      165,
+      329
+    ],
+    "issues": []
+  },
+  "proposedAssets": [],
+  "usage": {
+    "minutes": 20,
+    "renders": 9
+  }
+}

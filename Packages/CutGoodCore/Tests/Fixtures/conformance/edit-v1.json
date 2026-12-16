@@ -1,0 +1,182 @@
+{
+  "formatVersion": "cutgood.metadata.v1",
+  "source": {
+    "id": "take-a",
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "durationUs": 10000000
+  },
+  "cases": [
+    {
+      "name": "uncut includes unclassified transcript gap",
+      "ranges": [
+        [
+          0,
+          10000000
+        ]
+      ],
+      "durationUs": 10000000,
+      "editStartsUs": [
+        0
+      ]
+    },
+    {
+      "name": "explicit cut removes middle",
+      "ranges": [
+        [
+          0,
+          2000000
+        ],
+        [
+          4000000,
+          10000000
+        ]
+      ],
+      "durationUs": 8000000,
+      "editStartsUs": [
+        0,
+        2000000
+      ]
+    },
+    {
+      "name": "repeated reordered and overlapping source clips",
+      "ranges": [
+        [
+          7000000,
+          9000000
+        ],
+        [
+          0,
+          3000000
+        ],
+        [
+          7000000,
+          9000000
+        ],
+        [
+          1000000,
+          2000000
+        ]
+      ],
+      "durationUs": 8000000,
+      "editStartsUs": [
+        0,
+        2000000,
+        5000000,
+        7000000
+      ]
+    },
+    {
+      "name": "one microsecond precision",
+      "ranges": [
+        [
+          9999999,
+          10000000
+        ]
+      ],
+      "durationUs": 1,
+      "editStartsUs": [
+        0
+      ]
+    },
+    {
+      "name": "empty edit is intentional",
+      "ranges": [],
+      "durationUs": 0,
+      "editStartsUs": []
+    }
+  ],
+  "invalidIntervals": [
+    [
+      -1,
+      2
+    ],
+    [
+      0,
+      0
+    ],
+    [
+      2,
+      1
+    ],
+    [
+      0,
+      10000001
+    ],
+    [
+      0.5,
+      1
+    ],
+    [
+      0,
+      9007199254740992
+    ]
+  ],
+  "cut": {
+    "sourceRange": [
+      0,
+      10000000
+    ],
+    "remove": [
+      [
+        2000000,
+        4000000
+      ]
+    ],
+    "expected": [
+      [
+        0,
+        2000000
+      ],
+      [
+        4000000,
+        10000000
+      ]
+    ]
+  },
+  "gap": {
+    "machineWords": [
+      [
+        0,
+        1000000
+      ],
+      [
+        3000000,
+        4000000
+      ]
+    ],
+    "unclassifiedInterval": [
+      1000000,
+      3000000
+    ],
+    "automaticCuts": []
+  },
+  "chunkOffset": {
+    "supported": false,
+    "reason": "v1 uses source-audio-start; nonzero extraction offsets require a future version and must not be guessed"
+  },
+  "multiSource": {
+    "ranges": [
+      {
+        "id": "pickup",
+        "assetId": "take-b",
+        "sourceSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "sourceDurationUs": 5000000,
+        "startUs": 1000000,
+        "endUs": 3000000
+      },
+      {
+        "id": "original",
+        "assetId": "take-a",
+        "sourceSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "sourceDurationUs": 10000000,
+        "startUs": 0,
+        "endUs": 4000000
+      }
+    ],
+    "durationUs": 6000000,
+    "editStartsUs": [
+      0,
+      2000000
+    ]
+  }
+}

@@ -1,0 +1,10 @@
+# Build output never lives in the repo: build through /tmp/xcode-dd/xcode-lane.sh (see README.md).
+.build/
+build/
+.swiftpm/
+*.xcodeproj/
+xcuserdata/
+DerivedData/
+# Sparkle.xcframework, fetched by scripts/fetch-sparkle.sh.
+Vendor/
+.DS_Store

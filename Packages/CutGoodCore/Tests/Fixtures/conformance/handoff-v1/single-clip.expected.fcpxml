@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE fcpxml>
+<fcpxml version="1.11">
+  <resources>
+    <format id="r1" name="FFVideoFormat1080p2997" frameDuration="1001/30000s" width="1920" height="1080"/>
+    <asset id="r2" name="A001C004.mov" start="0s" duration="374374/30000s" hasVideo="1" hasAudio="1" format="r1" audioSources="1" audioChannels="2" audioRate="48k">
+      <media-rep kind="original-media" src="file:///Volumes/SHOOT-1/A-Cam/A001C004.mov"/>
+    </asset>
+  </resources>
+  <library>
+    <event name="Flight 2026-09 (CutGood)">
+      <asset-clip ref="r2" name="A001C004.mov" start="0s" duration="374374/30000s" format="r1" tcFormat="NDF" audioRole="dialogue.A-Cam">
+        <keyword start="0s" duration="374374/30000s" value="Talking to camera"/>
+        <keyword start="0s" duration="374374/30000s" value="A-Cam"/>
+        <keyword start="29029/30000s" duration="150150/30000s" value="Pre-boarding to camera"/>
+        <marker start="11011/30000s" duration="1001/30000s" value="We're about to board the A350 &amp; it's early."/>
+        <marker start="125125/30000s" duration="1001/30000s" value="Gate 12 is quiet."/>
+      </asset-clip>
+      <project name="Flight 2026-09 rough cut (CutGood)">
+        <sequence format="r1" tcStart="0s" tcFormat="NDF" audioLayout="stereo" audioRate="48k">
+          <spine>
+            <asset-clip ref="r2" name="A001C004.mov" offset="0s" start="29029/30000s" duration="150150/30000s" format="r1" tcFormat="NDF" audioRole="dialogue.A-Cam">
+              <keyword start="29029/30000s" duration="150150/30000s" value="Pre-boarding to camera"/>
+              <marker start="29029/30000s" duration="1001/30000s" value="Segment: Pre-boarding to camera"/>
+            </asset-clip>
+          </spine>
+        </sequence>
+      </project>
+    </event>
+  </library>
+</fcpxml>

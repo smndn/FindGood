@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE fcpxml>
+<fcpxml version="1.11">
+  <resources>
+    <format id="r1" name="FFVideoFormat3840x2160p30" frameDuration="1/30s" width="3840" height="2160"/>
+    <format id="r2" name="FFVideoFormat1080p2997" frameDuration="1001/30000s" width="1920" height="1080"/>
+    <asset id="r3" name="A017_08220803.mov" start="2390490/30s" duration="10744/30s" hasVideo="1" hasAudio="1" format="r1" audioSources="1" audioChannels="2" audioRate="48k">
+      <media-rep kind="original-media" src="file:///Volumes/SHOOT-1/CAM_A/A017_08220803.mov"/>
+    </asset>
+    <asset id="r4" name="B003.mov" start="1801800/30000s" duration="299299/30000s" hasVideo="1" hasAudio="1" format="r2" audioSources="1" audioChannels="2" audioRate="96k">
+      <media-rep kind="original-media" src="file:///Volumes/SHOOT-1/CAM_B/B003.mov"/>
+    </asset>
+  </resources>
+  <library>
+    <event name="C919 reel (CutGood)">
+      <asset-clip ref="r3" name="A017_08220803.mov" start="2390490/30s" duration="10744/30s" format="r1" tcFormat="NDF" audioRole="dialogue.CAM_A">
+        <keyword start="2390490/30s" duration="10744/30s" value="Talking to camera"/>
+        <keyword start="2390490/30s" duration="10744/30s" value="CAM_A"/>
+        <keyword start="2399566/30s" duration="200/30s" value="Cockpit"/>
+        <marker start="2399568/30s" duration="1/30s" value="Flaps one."/>
+      </asset-clip>
+      <asset-clip ref="r4" name="B003.mov" start="1801800/30000s" duration="299299/30000s" format="r2" tcFormat="DF" audioRole="dialogue.CAM_B">
+        <keyword start="1801800/30000s" duration="299299/30000s" value="Talking off camera"/>
+        <keyword start="1801800/30000s" duration="299299/30000s" value="CAM_B"/>
+        <keyword start="1830829/30000s" duration="90090/30000s" value="Cockpit"/>
+      </asset-clip>
+      <project name="C919 reel rough cut (CutGood)">
+        <sequence format="r1" tcStart="0s" tcFormat="NDF" audioLayout="stereo" audioRate="48k">
+          <spine>
+            <asset-clip ref="r3" name="A017_08220803.mov" offset="0s" start="2399566/30s" duration="200/30s" format="r1" tcFormat="NDF" audioRole="dialogue.CAM_A">
+              <keyword start="2399566/30s" duration="200/30s" value="Cockpit"/>
+              <marker start="2399566/30s" duration="1/30s" value="Segment: Cockpit"/>
+            </asset-clip>
+            <asset-clip ref="r4" name="B003.mov" offset="200/30s" start="1830829/30000s" duration="90/30s" format="r2" tcFormat="DF" audioRole="dialogue.CAM_B">
+              <keyword start="1830829/30000s" duration="90/30s" value="Cockpit"/>
+            </asset-clip>
+          </spine>
+        </sequence>
+      </project>
+    </event>
+  </library>
+</fcpxml>
