@@ -61,11 +61,15 @@ Find (in the Overlay library):
   findgood prune   --library <overlay> [--months 6] [--productions 5] [--apply]
       Found clips that could go: rejected, or not used or found for a recent production. Kept and
       4–5 star clips always stay. Lists them; --apply moves them to the Trash.
+
+The home base: findgood serve, findgood mcp, findgood tokens, findgood pair-code (findgood tokens help, docs/API.md).
 """
 
 var arguments = Array(CommandLine.arguments.dropFirst())
 guard let command = arguments.first else { print(usage); exit(1) }
 arguments.removeFirst()
+// The home base's commands take their own arguments (several --library).
+if VaultCommands.names.contains(command) { exit(await VaultCommands.run(command, arguments)) }
 
 func option(_ name: String) -> String? {
     guard let at = arguments.firstIndex(of: name), at + 1 < arguments.count else { return nil }

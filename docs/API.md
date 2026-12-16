@@ -1,0 +1,248 @@
+# The home base API (`findgood.vault.v1`)
+
+The home base (`findgood serve`, or the app's home base mode) answers CutGood, PilotGood, PackGood, mirrors and agents
+over HTTP and MCP. What it's for and how the parts fit: [VAULT.md](VAULT.md). The code: `Sources/FindGoodKit/Vault/Server/`
+(`VaultServer`, `VaultService`, `VaultClient`, `VaultMCP`).
+
+```
+findgood serve [--library <folder>]... [--port 7788] [--listen local|lan|all] [--name "Studio"] [--state <folder>]
+```
+
+- Without `--library`, it serves the B-roll and Overlay libraries chosen in FindGood.
+- `--listen local` (the default) answers only on 127.0.0.1. `lan` listens on every interface but lets in only this Mac,
+  the local network (10/8, 172.16/12, 192.168/16, link-local) and Tailscale (100.64/10, `fd7a:…`). `all` lets anyone
+  who can reach it try (every call still needs a token).
+- Its own state (jobs and their files, the change feed, known hashes, upload scratch) lives in
+  `~/Library/Application Support/FindGood/HomeBase/` (`--state` to move it). It never writes into a library except as
+  below: a use (`usage`), an intake (`Found/intake/` in the Overlay library), and suggestion lines.
+
+## Tokens and scopes
+
+Every call except `GET /v1/health` (short answer) and `POST /v1/pair` needs `Authorization: Bearer <token>`.
+
+| Scope | Allows |
+|---|---|
+| `read` | Search, facets, clips, sheets, transcripts, resolve, jobs, changes, libraries, backup status, `POST /mcp` |
+| `preview` | `GET /v1/clips/{id}/preview` |
+| `original` | `GET /v1/clips/{id}/original`, exports and their files |
+| `intake` | `POST /v1/intake`, trip uploads, a mirror's journal |
+| `suggest` | Suggestions and recording a use |
+| `admin` | Everything |
+
+Tokens live in `~/Library/Application Support/FindGood/vault-tokens.json`, which keeps only each token's SHA-256: the
+token itself is shown once, when it's made.
+
+```
+findgood tokens add --name "CutGood on the Air" --scopes read,preview,original
+findgood tokens list
+findgood tokens revoke <id or name>
+findgood pair-code --scopes read,preview --name "iPad"     # 6 digits, 10 minutes, one use
+```
+
+A device without a token pairs with a code shown on the base: `POST /v1/pair {"code": "123456", "deviceName": "iPad"}`
+→ `201 {token, tokenId, name, scopes, base}`. A code works once. Ten wrong codes in a row cancel every waiting code.
+
+Errors are JSON, `{"error": "<code>", "message": "<plain words>"}`: `401 unauthorized` (no token, or one that doesn't
+work), `403 forbidden` (the token lacks the scope, or a path leads outside its library), `404 not_found`,
+`409 conflict` (the bytes aren't the ones asked for; a job isn't done), `413 too_large`, `416 range_not_satisfiable`,
+`422 unprocessable` (a damaged chunk, something that isn't media), `501 not_available` ("This base can't do that yet.":
+a part this base doesn't have), `503 unavailable` (a drive isn't attached).
+
+Dates are ISO-8601. HTTP/1.1 with keep-alive. Bodies need a `Content-Length` (no chunked encoding).
+
+## Endpoints
+
+In the examples, `B=http://127.0.0.1:7788` and `T=<token>`.
+
+### `GET /v1/health` (no token; more with `read`)
+
+Name, version, time; with a token: libraries, locations online, queues (`jobs`, backup files waiting), the token's
+scopes, and which optional parts this base has (`features`: `uploads`, `journal`, `backup`, `previews`).
+
+```
+curl -s $B/v1/health -H "Authorization: Bearer $T"
+```
+
+### `GET /v1/libraries` (`read`)
+
+`[{id, kind, name, org, clips, bytes, online, locations, formerNames}]`. `clips` and `bytes` count what's on the
+drive (kept or found clips).
+
+```
+curl -s $B/v1/libraries -H "Authorization: Bearer $T"
+```
+
+### `POST /v1/search` (`read`)
+
+```json
+{"text": "qantas a380 dusk", "mode": "hybrid", "filters": {"airlines": ["Qantas"]}, "libraries": ["broll"],
+ "limit": 20, "cursor": null, "minimumQuality": 3, "heroOnly": false, "from": "2026-05-01", "to": "2026-05-31"}
+```
+
+The same search as FindGood's Search window (every word must match somewhere; filters from the library's brief).
+`mode`: `hybrid` (default: what's seen, then what was said), `visual`, `spoken` (transcripts), `facets` (no hits; each
+filter's values with counts). `libraries` takes ids, names or kinds; all footage libraries when left out.
+
+→ `{hits: [{clipId, libraryId, shotId, startSec, endSec, score, why, description, path, thumbUrl, sheetUrl, previewUrl}], total, nextCursor, facets}`.
+`shotId` is the shot index's (`s7`, `s7w2`) when the clip has one, else the classifier's shot by number (`c3`).
+`score` only orders hits within one answer.
+
+```
+curl -s $B/v1/search -H "Authorization: Bearer $T" -d '{"text":"wing sunrise","limit":5}'
+```
+
+### `GET /v1/facets?library=<id|name|kind>` (`read`)
+
+`{libraryId, facets: [{id, title, values: [{value, count}]}]}`.
+
+```
+curl -s "$B/v1/facets?library=broll" -H "Authorization: Bearer $T"
+```
+
+### `GET /v1/clips/{id}` (`read`)
+
+The clip, light: `{id, libraryId, rev, sha256, path, bytes, durationSec, width, height, fps, codec, recorded,
+description, tags, tier, review, rating, camera, places, origin, usage, shots, sheetPages, hasTranscript, locations}`.
+`?detail=1` adds the whole record. `sha256` is there once the base has worked it out.
+
+```
+curl -s $B/v1/clips/fg1-0123456789abcdef01234567 -H "Authorization: Bearer $T"
+```
+
+### `GET /v1/clips/{id}/sheet/{page}.jpg` (`read`)
+
+The contact sheet, page 1 and on. Range supported.
+
+### `GET /v1/clips/{id}/transcript` (`read`)
+
+`{clipId, engine, locale, segments: [{start, end, text}]}`; 404 when there's none.
+
+### `GET /v1/clips/{id}/original` (`original`) and `GET /v1/clips/{id}/preview?start=&end=` (`preview`)
+
+The file, sent from disk a megabyte at a time, with `Range` (`206` and `Content-Range`; suffix ranges such as
+`bytes=-1000`; `416` outside the file; several ranges at once get the whole file). Read from the library copy, else the
+source; only a regular media file whose real path (every symlink followed) is inside its folder. A path that leads
+outside is refused with 403. The preview is the original for now (a browse-copy maker plugs in as `PreviewMaking`).
+
+```
+curl -s $B/v1/clips/fg1-…/original -H "Authorization: Bearer $T" -H "Range: bytes=0-1048575" -o first-mb.mov
+```
+
+### `POST /v1/resolve` (`read`)
+
+`{clipId, sha256?, rendition: original|preview, startSec?, endSec?}` → a `RouteChoice`: `{clipId, routes: [{kind,
+locationId, address, canSendSection, bytes, estimatedSeconds}], unavailable}`, fastest first (the file on the base's own
+drive, then the base's API). With `sha256`, the base checks the bytes it has: when the id matches but the bytes don't,
+**409** and nothing is offered.
+
+```
+curl -s $B/v1/resolve -H "Authorization: Bearer $T" -d '{"clipId":"fg1-…","sha256":"<64 hex>","startSec":10,"endSec":14}'
+```
+
+### `POST /v1/clips/{id}/export` (`original`)
+
+`{start?, end?, handles?, codec: passthrough|h264|prores422hq}` → `202` with a job. `passthrough` keeps the original's
+streams (fastest), `h264` is 1080p, `prores422hq` uses the ProRes 422 preset. Handles are added inside the clip.
+
+```
+curl -s $B/v1/clips/fg1-…/export -H "Authorization: Bearer $T" -d '{"start":12,"end":18,"handles":1,"codec":"passthrough"}'
+```
+
+### `GET /v1/jobs/{id}` (`read`) and `GET /v1/jobs/{id}/result` (`original`)
+
+`{id, kind, clipId, state: queued|running|done|failed, created, finished, request, problem, result: {fileName, bytes,
+sha256, contentType, durationSec, url}}`. The result downloads with Range. A job running when the base stopped reads as
+failed.
+
+### `POST /v1/clips/{id}/usage` (`suggest`)
+
+`{project, at?, videoId?, segmentId?, segmentTitle?, how?}` → `{clipId, uses, rev}`. Appends to the record's `usage`.
+
+### `POST /v1/clips/{id}/suggest` (`suggest`)
+
+`{addTags?, removeTags?, review?: keep|reject, rating?: 1–5, note?, by?}` → `202 {id, clipId, queued}`. One line in the
+library's `.findgood/suggestions.jsonl` (`findgood.suggestion.v1`, with the token's name) for FindGood's review list.
+**It never changes the clip's review, rating or tags.**
+
+### `GET /v1/changes?since=<rev>&limit=1000` (`read`)
+
+`{since, rev, changes: [{rev, at, libraryId, clipId, what: added|changed|usage}], more}`. Ask again with `since` set to
+the answer's `rev`. Changes the base makes are logged as they happen; changes the rest of FindGood makes are found from
+the catalog's dates (at most every few seconds).
+
+### `POST /v1/intake` (`intake`)
+
+Files found footage into the Overlay library under `Found/intake/`, never over anything (a taken name gets " 2"), read
+back and checked by SHA-256, with a minimal record (source, library copy, origin) that FindGood's own pipeline reads
+later. The same bytes (same `fg1` id and SHA-256) give back the clip already there with `existed: true`, and nothing is
+written. Videos and pictures only. Two ways to send it:
+
+- The file as the body, its provenance in `X-FindGood-Provenance` (JSON, or base64 of the JSON):
+  ```
+  curl -s $B/v1/intake -H "Authorization: Bearer $T" -H "Content-Type: application/octet-stream" \
+       -H "X-FindGood-Provenance: $(printf '{"fileName":"Qantas - Farewell 747.mp4","url":"https://…","publisher":"Qantas"}' | base64)" \
+       --data-binary @farewell.mp4
+  ```
+- `multipart/form-data` with a `provenance` part (JSON) and a `file` part:
+  ```
+  curl -s $B/v1/intake -H "Authorization: Bearer $T" -F 'provenance={"fileName":"farewell.mp4","publisher":"Qantas"};type=application/json' -F file=@farewell.mp4
+  ```
+
+Provenance: `{fileName, url?, publisher?, channel?, title?, published?, credit?, notes?, project?, library?}` →
+`201 {clipId, sha256, bytes, libraryId, path, existed}`. Fetching an address for you isn't there yet (501).
+
+### Trip uploads (`intake`; the ingest part provides them)
+
+| Call | Body → answer |
+|---|---|
+| `POST /v1/uploads` | `VaultUploadStart {batchId, bundleId, libraryId, destinationPath, sentPath, bytes, sha256, chunkSize, fromDevice}` → `VaultUploadStatus` |
+| `PUT /v1/uploads/{id}/chunks/{n}` | The chunk's bytes, with `X-Chunk-SHA256: <64 hex>`; a chunk whose bytes don't match is refused (422) before the receiver sees it |
+| `POST /v1/uploads/{id}/finish` | → `VaultUploadStatus` with the `ArrivalReceipt` once filed and checked |
+| `GET /v1/uploads/{id}` | → `VaultUploadStatus {id, state, bytes, chunkSize, chunksDone, problem, receipt}` |
+
+### `POST /v1/journal` (`intake`; the mirror part provides it)
+
+`{deviceId, entries: [JournalEntry]}` → `{appliedThrough, needsALook, rev}`.
+
+### `GET /v1/backup` (`read`; the backup part provides it)
+
+`[BackupStatus]`.
+
+### `POST /mcp` (`read`, and each tool's own scope)
+
+MCP over streamable HTTP, answered as plain JSON (one JSON-RPC message or a batch per request). The token's scopes
+decide which tools work. Over HTTP, `findgood_intake` never reads a file by path on the base: send files to
+`POST /v1/intake`.
+
+## MCP
+
+```
+claude mcp add findgood -- findgood mcp
+```
+
+`findgood mcp` speaks MCP over stdio. With `FINDGOOD_URL` and `FINDGOOD_TOKEN` set it talks to a base
+(`claude mcp add findgood -e FINDGOOD_URL=http://studio:7788 -e FINDGOOD_TOKEN=fgt_… -- findgood mcp`); otherwise it
+reads the libraries on this Mac (`--library <folder>`, or FindGood's own).
+
+| Tool | Does | Scope |
+|---|---|---|
+| `findgood_search` | Shots by words, filters, mode; short lines `clipId shotId start–end · description (why)` | `read` |
+| `findgood_clip` | One clip: file, length, description, shots, review, uses | `read` |
+| `findgood_sheet` | The contact sheet as a picture (at most 1568 px on its long edge) | `read` |
+| `findgood_transcript` | What was said, with times, optionally in a stretch | `read` |
+| `findgood_resolve` | Where the bytes can be got from; refuses a different file | `read` |
+| `findgood_export` | A stretch as a file (passthrough, h264, prores422hq) → job | `original` |
+| `findgood_job` | An export's state and, when done, its file and SHA-256 | `read` |
+| `findgood_intake` | File a found video or picture (by path, on the agent's Mac) | `intake` |
+| `findgood_record_use` | Note that a clip was used | `suggest` |
+| `findgood_suggest` | Suggest tags, keep/reject, a rating: Simon decides | `suggest` |
+| `findgood_libraries` | The libraries | `read` |
+
+Answers are short (ids, times, one line each); `detail: true` on `findgood_search` and `findgood_clip` gives the full JSON.
+
+## The client
+
+`VaultClient(base:token:)` has a typed call for every endpoint, `download(clip:rendition:to:range:resume:expectedSHA256:progress:)`
+(Range downloads into a file that pick up where they stopped, with bytes per second reported as they go, for route
+speeds), `downloadJobResult`, `intake(file:provenance:)` (streamed from disk), `sendChunk` (with its SHA-256) and
+`VaultClient.pair(base:code:deviceName:)`. Errors come back as `VaultError` with the base's status, code and words.

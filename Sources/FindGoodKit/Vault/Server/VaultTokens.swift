@@ -1,0 +1,213 @@
+import Foundation
+import CryptoKit
+
+/// What a token may do on the base. `admin` may do everything.
+public enum VaultScope: String, Codable, CaseIterable, Comparable, Sendable {
+    /// Search, clips, sheets, transcripts, routes, libraries, jobs, changes.
+    case read
+    /// Browse copies (`/preview`).
+    case preview
+    /// Original files and exports of them.
+    case original
+    /// File new footage in (intake, trip uploads, a mirror's journal).
+    case intake
+    /// Suggest tags, review and rating, and record a use. Never decides anything.
+    case suggest
+    /// Tokens, pairing codes, backup and everything else.
+    case admin
+
+    public static func < (a: VaultScope, b: VaultScope) -> Bool { allCases.firstIndex(of: a)! < allCases.firstIndex(of: b)! }
+
+    /// `read,preview` → scopes; nil when a word isn't one.
+    public static func parse(_ text: String) -> [VaultScope]? {
+        let words = text.split(whereSeparator: { $0 == "," || $0 == " " }).map { $0.lowercased() }
+        let scopes = words.compactMap(VaultScope.init(rawValue:))
+        return scopes.count == words.count && !scopes.isEmpty ? Array(Set(scopes)).sorted() : nil
+    }
+}
+
+/// The base's tokens, kept as JSON in FindGood's Application Support (`vault-tokens.json`): each with a name and scopes,
+/// stored only as the SHA-256 of the token, so the file never holds one that works. Pairing codes live there too
+/// (hashed, 10 minutes, single use), so `findgood pair-code` and a running `findgood serve` share them.
+public final class VaultTokens: @unchecked Sendable {
+    public struct Token: Codable, Equatable, Sendable {
+        public var id: String
+        public var name: String
+        public var scopes: [VaultScope]
+        /// SHA-256 (hex) of the token itself.
+        public var hash: String
+        public var created: Date
+        public var lastUsed: Date?
+        public func allows(_ scope: VaultScope) -> Bool { scopes.contains(.admin) || scopes.contains(scope) }
+    }
+
+    struct PairCode: Codable, Equatable {
+        var hash: String
+        var name: String
+        var scopes: [VaultScope]
+        var expires: Date
+    }
+
+    struct File: Codable, Equatable {
+        var schema = "findgood.vault-tokens.v1"
+        var tokens: [Token] = []
+        var pairCodes: [PairCode] = []
+        /// Wrong codes tried since the last good one: past `maxWrongCodes` every waiting code is dropped.
+        var wrongCodes = 0
+    }
+
+    /// How long a pairing code works.
+    public static let codeLifetime: TimeInterval = 10 * 60
+    /// Wrong pairing codes before every waiting code stops working (a million codes can't be tried in ten).
+    public static let maxWrongCodes = 10
+
+    public let url: URL
+    private let lock = NSLock()
+    private var cached: (file: File, modified: Date?)?
+
+    public init(url: URL) { self.url = url }
+
+    /// `~/Library/Application Support/FindGood/vault-tokens.json`.
+    public static var defaultURL: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("FindGood", isDirectory: true).appendingPathComponent("vault-tokens.json")
+    }
+
+    // MARK: Tokens
+
+    /// A new token: the secret is returned once and never kept.
+    public func add(name: String, scopes: [VaultScope]) throws -> (secret: String, token: Token) {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { throw VaultError.badRequest("Give the token a name (the Mac or app it's for).") }
+        guard !scopes.isEmpty else { throw VaultError.badRequest("Give the token at least one scope.") }
+        let secret = Self.makeSecret()
+        let token = Token(id: VaultID.make("tok"), name: name, scopes: Array(Set(scopes)).sorted(), hash: Self.hash(secret), created: Date())
+        try change { $0.tokens.append(token) }
+        return (secret, token)
+    }
+
+    public func list() -> [Token] { lock.withLock { load() }.tokens }
+
+    /// Revokes by id or name. Returns how many went.
+    @discardableResult
+    public func revoke(_ idOrName: String) throws -> Int {
+        var removed = 0
+        try change { file in
+            let before = file.tokens.count
+            file.tokens.removeAll { $0.id == idOrName || $0.name == idOrName }
+            removed = before - file.tokens.count
+        }
+        return removed
+    }
+
+    /// The token this secret is, or nil. Notes when it was last used (at most once a minute, so reads stay reads).
+    public func check(_ secret: String) -> Token? {
+        let hash = Self.hash(secret)
+        let found: Token? = lock.withLock {
+            load().tokens.first { Self.same($0.hash, hash) }
+        }
+        guard var token = found else { return nil }
+        if (token.lastUsed.map { Date().timeIntervalSince($0) > 60 } ?? true) {
+            token.lastUsed = Date()
+            try? change { file in
+                if let at = file.tokens.firstIndex(where: { $0.id == token.id }) { file.tokens[at].lastUsed = token.lastUsed }
+            }
+        }
+        return token
+    }
+
+    /// The token from `Authorization: Bearer …`: 401 without one or with one that doesn't work, 403 without the scope.
+    public func authorize(_ header: String?, scope: VaultScope) -> Result<Token, VaultError> {
+        guard let header, header.lowercased().hasPrefix("bearer ") else { return .failure(.unauthorized()) }
+        let secret = header.dropFirst(7).trimmingCharacters(in: .whitespaces)
+        guard let token = check(secret) else { return .failure(.unauthorized("That token doesn't work here: it was revoked, or is for another base.")) }
+        guard token.allows(scope) else {
+            return .failure(.forbidden("The token “\(token.name)” can't do that: it needs the \(scope.rawValue) scope, and has \(token.scopes.map(\.rawValue).joined(separator: ", ")))."))
+        }
+        return .success(token)
+    }
+
+    // MARK: Pairing
+
+    /// A 6-digit code, shown on the base, that a device trades once (within 10 minutes) for a token with these scopes.
+    public func makePairCode(name: String = "Paired device", scopes: [VaultScope], now: Date = Date()) throws -> String {
+        guard !scopes.isEmpty else { throw VaultError.badRequest("Give the code at least one scope.") }
+        var code = ""
+        try change { file in
+            file.pairCodes.removeAll { $0.expires <= now }
+            let taken = Set(file.pairCodes.map(\.hash))
+            repeat { code = String(format: "%06d", Int.random(in: 0...999_999)) } while taken.contains(Self.hash(code))
+            file.pairCodes.append(PairCode(hash: Self.hash(code), name: name, scopes: Array(Set(scopes)).sorted(), expires: now.addingTimeInterval(Self.codeLifetime)))
+        }
+        return code
+    }
+
+    /// Trades a code for a new token, once. Wrong codes count: after `maxWrongCodes` every waiting code is dropped.
+    public func pair(code: String, deviceName: String?, now: Date = Date()) throws -> (secret: String, token: Token) {
+        let digits = code.filter(\.isNumber)
+        var result: Result<(String, Token), VaultError> = .failure(.forbidden("That code doesn't work. Make a new one on the base."))
+        try change { file in
+            file.pairCodes.removeAll { $0.expires <= now }
+            guard digits.count == 6, let at = file.pairCodes.firstIndex(where: { Self.same($0.hash, Self.hash(digits)) }) else {
+                file.wrongCodes += 1
+                if file.wrongCodes >= Self.maxWrongCodes {
+                    file.pairCodes = []
+                    file.wrongCodes = 0
+                    result = .failure(.tooMany("Too many wrong codes: every waiting code was cancelled. Make a new one on the base."))
+                }
+                return
+            }
+            let pairing = file.pairCodes.remove(at: at)
+            file.wrongCodes = 0
+            let secret = Self.makeSecret()
+            let name = deviceName?.trimmingCharacters(in: .whitespacesAndNewlines).vaultNonEmpty ?? pairing.name
+            let token = Token(id: VaultID.make("tok"), name: name, scopes: pairing.scopes, hash: Self.hash(secret), created: now)
+            file.tokens.append(token)
+            result = .success((secret, token))
+        }
+        return try result.get()
+    }
+
+    // MARK: The file
+
+    private func load() -> File {
+        let modified = (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date
+        if let cached, cached.modified == modified { return cached.file }
+        let file = (try? Data(contentsOf: url)).flatMap { try? VaultJSON.decoder.decode(File.self, from: $0) } ?? File()
+        cached = (file, modified)
+        return file
+    }
+
+    private func change(_ body: (inout File) throws -> Void) throws {
+        try lock.withLock {
+            // Another process (the CLI beside a running base) may have written since: read it fresh.
+            cached = nil
+            if FileManager.default.fileExists(atPath: url.path), (try? Data(contentsOf: url)).flatMap({ try? VaultJSON.decoder.decode(File.self, from: $0) }) == nil {
+                throw VaultError.internal("\(url.path) can't be read, so it was left alone.")
+            }
+            var file = load()
+            try body(&file)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let encoder = VaultJSON.encoder
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(file).write(to: url, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            cached = nil
+        }
+    }
+
+    static func makeSecret() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        for i in bytes.indices { bytes[i] = UInt8.random(in: 0...255) }   // SystemRandomNumberGenerator: the kernel's CSPRNG
+        return "fgt_" + VaultID.base32(bytes)
+    }
+
+    static func hash(_ secret: String) -> String { HTTPConnection.hex(SHA256.hash(data: Data(secret.utf8))) }
+
+    /// Compares two hashes in time that doesn't depend on where they differ.
+    static func same(_ a: String, _ b: String) -> Bool {
+        let (x, y) = (Array(a.utf8), Array(b.utf8))
+        guard x.count == y.count else { return false }
+        return zip(x, y).reduce(UInt8(0)) { $0 | ($1.0 ^ $1.1) } == 0
+    }
+}
