@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import AVFoundation
 import UniformTypeIdentifiers
 
@@ -597,11 +598,13 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
     public func recordUse(_ id: String, _ use: VaultUsageRequest) async throws -> VaultUsageResult {
         let project = use.project.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !project.isEmpty, project.count <= 300 else { throw VaultError.badRequest("Say which project used it (at most 300 characters).") }
-        let (entry, found) = try find(id)
-        var record = found
+        let (entry, _) = try find(id)
         let usage = ClipRecord.Usage(project: project, at: use.at ?? Date(), videoId: use.videoId, segmentId: use.segmentId, segmentTitle: use.segmentTitle, how: use.how)
-        record.usage = (record.usage ?? []) + [usage]
-        let saved = try entry.library.write(record)
+        // Read and written as one step under the catalog's lock: two uses at once (here, or from the app or the CLI)
+        // are both kept.
+        guard let saved = try entry.library.update(id, { $0.usage = ($0.usage ?? []) + [usage] }) else {
+            throw VaultError.notFound("No clip \(id) on this base (or its drive isn't attached).")
+        }
         return VaultUsageResult(clipId: id, uses: saved.usage?.count ?? 0, rev: saved.rev)
     }
 
@@ -620,15 +623,35 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
         }
         let line = VaultSuggestionEntry(id: VaultID.make("sug"), clipId: id, at: Date(), from: suggestion.by.map { "\($0) (\(from))" } ?? from, suggestion: suggestion)
         let url = entry.library.workspace.appendingPathComponent("suggestions.jsonl")
+        let data = try VaultJSON.encoder.encode(line) + Data("\n".utf8)
         try suggestLock.withLock {
             try FileManager.default.createDirectory(at: entry.library.workspace, withIntermediateDirectories: true)
-            if !FileManager.default.fileExists(atPath: url.path) { FileManager.default.createFile(atPath: url.path, contents: nil) }
-            let handle = try FileHandle(forWritingTo: url)
-            defer { try? handle.close() }
-            try handle.seekToEnd()
-            try handle.write(contentsOf: try VaultJSON.encoder.encode(line) + Data("\n".utf8))
+            try Self.append(data, to: url)
         }
         return VaultSuggestResult(id: line.id, clipId: id, queued: true)
+    }
+
+    /// One whole line at the end of `url` (made if it isn't there; never through a link), holding an exclusive `flock`
+    /// on it, so lines from this process and another (the app beside `findgood serve`) never land over each other.
+    static func append(_ data: Data, to url: URL) throws {
+        let fd = Darwin.open(url.path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o644)
+        guard fd >= 0 else { throw VaultError.unavailable("FindGood couldn't add to \(url.lastPathComponent): \(String(cString: strerror(errno))).") }
+        defer { Darwin.close(fd) }
+        while flock(fd, LOCK_EX) != 0 {
+            guard errno == EINTR else { throw VaultError.unavailable("FindGood couldn't lock \(url.lastPathComponent).") }
+        }
+        defer { flock(fd, LOCK_UN) }
+        try data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            var done = 0
+            while done < bytes.count {
+                let wrote = Darwin.write(fd, bytes.baseAddress! + done, bytes.count - done)
+                if wrote < 0 {
+                    if errno == EINTR { continue }
+                    throw VaultError.unavailable("FindGood couldn't add to \(url.lastPathComponent): \(String(cString: strerror(errno))).")
+                }
+                done += wrote
+            }
+        }
     }
 
     /// The change feed: records whose revision is after `since`, oldest first. Each library counts its own revisions

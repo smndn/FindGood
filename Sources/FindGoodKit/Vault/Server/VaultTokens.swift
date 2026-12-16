@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// What a token may do on the base. `admin` may do everything.
 public enum VaultScope: String, Codable, CaseIterable, Comparable, Sendable {
@@ -62,7 +63,22 @@ public final class VaultTokens: @unchecked Sendable {
 
     public let url: URL
     private let lock = NSLock()
-    private var cached: (file: File, modified: Date?)?
+    private var cached: (file: File, stamp: Stamp?)?
+
+    /// What the tokens file is on disk now: a new one (written by this process or another) always has a new inode.
+    private struct Stamp: Equatable {
+        var inode: UInt64
+        var size: Int64
+        var modified: timespec
+        static func == (a: Stamp, b: Stamp) -> Bool {
+            a.inode == b.inode && a.size == b.size && a.modified.tv_sec == b.modified.tv_sec && a.modified.tv_nsec == b.modified.tv_nsec
+        }
+        init?(_ path: String) {
+            var info = stat()
+            guard stat(path, &info) == 0 else { return nil }
+            inode = UInt64(info.st_ino); size = Int64(info.st_size); modified = info.st_mtimespec
+        }
+    }
 
     public init(url: URL) { self.url = url }
 
@@ -170,29 +186,47 @@ public final class VaultTokens: @unchecked Sendable {
     // MARK: The file
 
     private func load() -> File {
-        let modified = (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date
-        if let cached, cached.modified == modified { return cached.file }
+        let stamp = Stamp(url.path)
+        if let cached, cached.stamp == stamp, stamp != nil { return cached.file }
         let file = (try? Data(contentsOf: url)).flatMap { try? VaultJSON.decoder.decode(File.self, from: $0) } ?? File()
-        cached = (file, modified)
+        cached = (file, stamp)
         return file
     }
 
+    /// Reads the file fresh, changes it and writes it back, holding an exclusive `flock` on `vault-tokens.json.lock`
+    /// beside it: the app's base, `findgood serve` and `findgood tokens` / `pair-code` change it one at a time, so a
+    /// revoke, a new token or a new code is never written over by another process's older copy.
     private func change(_ body: (inout File) throws -> Void) throws {
         try lock.withLock {
-            // Another process (the CLI beside a running base) may have written since: read it fresh.
-            cached = nil
-            if FileManager.default.fileExists(atPath: url.path), (try? Data(contentsOf: url)).flatMap({ try? VaultJSON.decoder.decode(File.self, from: $0) }) == nil {
-                throw VaultError.internal("\(url.path) can't be read, so it was left alone.")
-            }
-            var file = load()
-            try body(&file)
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let encoder = VaultJSON.encoder
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            try encoder.encode(file).write(to: url, options: .atomic)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-            cached = nil
+            try withFileLock {
+                cached = nil
+                if FileManager.default.fileExists(atPath: url.path), (try? Data(contentsOf: url)).flatMap({ try? VaultJSON.decoder.decode(File.self, from: $0) }) == nil {
+                    throw VaultError.internal("\(url.path) can't be read, so it was left alone.")
+                }
+                var file = load()
+                try body(&file)
+                let encoder = VaultJSON.encoder
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                try encoder.encode(file).write(to: url, options: .atomic)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+                cached = nil
+            }
         }
+    }
+
+    /// `body` while holding an exclusive `flock` on `<tokens file>.lock` (made private to this user). Another process
+    /// doing the same waits.
+    private func withFileLock<T>(_ body: () throws -> T) throws -> T {
+        let path = url.path + ".lock"
+        let fd = Darwin.open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw VaultError.internal("FindGood couldn't lock \(url.lastPathComponent): \(String(cString: strerror(errno))).") }
+        defer { Darwin.close(fd) }
+        while flock(fd, LOCK_EX) != 0 {
+            guard errno == EINTR else { throw VaultError.internal("FindGood couldn't lock \(url.lastPathComponent).") }
+        }
+        defer { flock(fd, LOCK_UN) }
+        return try body()
     }
 
     static func makeSecret() -> String {

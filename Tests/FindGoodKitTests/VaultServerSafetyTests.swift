@@ -138,6 +138,53 @@ final class VaultCoreSafetyTests: XCTestCase {
 
     // MARK: H11: two processes at once
 
+    func testTwoProcessesLabellingMakeOneId() throws {
+        let library = Library(root: root.appendingPathComponent("Race"))
+        try library.prepare()
+        // A library from before library.json had an id.
+        try write(Data(#"{"schema":"findgood.library.v1","kind":"broll","name":"Race"}"#.utf8), library.infoURL)
+        var ids = [String?](repeating: nil, count: 12)
+        let lock = NSLock()
+        DispatchQueue.concurrentPerform(iterations: 12) { n in
+            let id = try? Library(root: library.root).label(.broll).id
+            lock.withLock { ids[n] = id }
+        }
+        XCTAssertEqual(ids.compactMap { $0 }.count, 12)
+        XCTAssertEqual(Set(ids.compactMap { $0 }).count, 1, "\(ids)")
+        XCTAssertEqual(library.info()?.id, ids[0])
+    }
+
+    func testTwoProcessesWritingTokensLoseNothing() throws {
+        let url = root.appendingPathComponent("Support/vault-tokens.json")
+        let app = VaultTokens(url: url), cli = VaultTokens(url: url)
+        DispatchQueue.concurrentPerform(iterations: 40) { n in
+            _ = try? (n % 2 == 0 ? app : cli).add(name: "Device \(n)", scopes: [.read])
+        }
+        XCTAssertEqual(Set(VaultTokens(url: url).list().map(\.name)).count, 40)
+        // A revoke from one isn't undone by the other noting a use.
+        let (secret, _) = try app.add(name: "Revoked", scopes: [.read])
+        XCTAssertNotNil(cli.check(secret))
+        XCTAssertEqual(try app.revoke("Revoked"), 1)
+        XCTAssertNil(cli.check(secret))
+        XCTAssertFalse(VaultTokens(url: url).list().contains { $0.name == "Revoked" })
+    }
+
+    func testTwoProcessesCountRevisionsWithoutRepeats() throws {
+        let library = Library(root: root.appendingPathComponent("Base"))
+        try library.label(.broll)
+        try library.claimRevisions()
+        let start = library.revisionCounter()?.rev ?? 0
+        var revs = [Int?](repeating: nil, count: 30)
+        let lock = NSLock()
+        DispatchQueue.concurrentPerform(iterations: 30) { n in
+            let record = ClipRecord(id: "fg1-rev\(n)", source: .init(root: "/raid", relativePath: "c\(n).mov", byteSize: 1, modified: Date()))
+            let rev = try? Library(root: library.root).write(record, sidecar: false).rev
+            lock.withLock { revs[n] = rev }
+        }
+        XCTAssertEqual(Set(revs.compactMap { $0 }).count, 30, "\(revs)")
+        XCTAssertEqual(library.revisionCounter()?.rev, start + 30)
+    }
+
     // MARK: M2: who may connect in `lan` mode
 
     func testListenFilterReadsTheAddressBytes() {
@@ -336,6 +383,35 @@ final class VaultServerSafetyTests: XCTestCase {
 
     // MARK: H11: uses from two processes
 
+    func testUsesFromTwoProcessesAreAllKept() async throws {
+        let id = try clip("MAY-26/a.mov")
+        let other = VaultService(configuration: configuration())
+        let services = [server.service, other]
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for n in 0..<24 {
+                group.addTask { _ = try await services[n % 2].recordUse(id, VaultUsageRequest(project: "Video \(n)")) }
+            }
+            try await group.waitForAll()
+        }
+        let record = try XCTUnwrap(try broll.record(id))
+        XCTAssertEqual(record.usage?.count, 24)
+        XCTAssertEqual(Set(record.usage?.map(\.project) ?? []).count, 24)
+    }
+
+    func testSuggestionsFromTwoProcessesAreAllKept() async throws {
+        let id = try clip("MAY-26/a.mov")
+        let other = VaultService(configuration: configuration())
+        let services = [server.service, other]
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for n in 0..<40 {
+                group.addTask { _ = try services[n % 2].suggest(id, VaultSuggestion(note: String(repeating: "n\(n) ", count: 400)), from: "agent") }
+            }
+            try await group.waitForAll()
+        }
+        let lines = try String(contentsOf: broll.workspace.appendingPathComponent("suggestions.jsonl"), encoding: .utf8).split(separator: "\n")
+        XCTAssertEqual(lines.count, 40)
+        for line in lines { XCTAssertNoThrow(try VaultJSON.decoder.decode(VaultSuggestionEntry.self, from: Data(line.utf8))) }
+    }
 }
 
 private final class ModesSeen: @unchecked Sendable {

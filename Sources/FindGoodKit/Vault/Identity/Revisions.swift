@@ -93,31 +93,55 @@ extension Library {
     @discardableResult
     public func write(_ record: ClipRecord, sidecar: Bool = true, revision: RevisionRule = .next) throws -> ClipRecord {
         var record = record
-        let url = recordURL(record.id)
         if revision == .next, FileManager.default.fileExists(atPath: revisionURL.path) {
             try FileManager.default.createDirectory(at: catalog, withIntermediateDirectories: true)
-            record = try withCatalogLock {
-                guard var counter = readRevision(), isClaimedHere(counter) else { return try writeAsIs(record, to: url) }
-                let old = try? Data(contentsOf: url)
-                var candidate = record
-                candidate.rev = old.flatMap { try? FileIO.decoder.decode(RevisionOnly.self, from: $0) }?.rev
-                if let old, try FileIO.encoder.encode(candidate) == old { return candidate }
-                // The counter goes down first: a stop between the two skips a number, never gives one twice.
-                counter.rev += 1
-                try writeRevision(counter)
-                candidate.rev = counter.rev
-                let data = try FileIO.encoder.encode(candidate)
-                try FileIO.writeAtomically(data, to: url)
-                LibraryStore.shared.saved(candidate, data: data, in: self)
-                return candidate
-            }
+            record = try withCatalogLock { try writeCounting(record) }
         } else {
-            record = try writeAsIs(record, to: url)
+            record = try writeAsIs(record, to: recordURL(record.id))
         }
-        if sidecar, let copy = record.library {
-            try FileIO.writeIfChanged(try FileIO.sidecarEncoder.encode(record), to: root.appendingPathComponent(copy.relativePath + ".findgood.json"))
-        }
+        if sidecar { try writeSidecar(record) }
         return record
+    }
+
+    /// Reads the record, changes it and writes it back as one step, under the catalog's lock: a change made at the same
+    /// moment here or in another process (the app beside the base, the CLI) is read first and kept, never written over.
+    /// Saved as `write` saves (the next revision on the base's own folder). Nil when there is no such record.
+    @discardableResult
+    public func update(_ id: String, sidecar: Bool = true, revision: RevisionRule = .next,
+                       _ change: (inout ClipRecord) throws -> Void) throws -> ClipRecord? {
+        try FileManager.default.createDirectory(at: catalog, withIntermediateDirectories: true)
+        return try withCatalogLock {
+            guard var record = try self.record(id) else { return nil }
+            try change(&record)
+            let written = revision == .next && FileManager.default.fileExists(atPath: revisionURL.path)
+                ? try writeCounting(record) : try writeAsIs(record, to: recordURL(record.id))
+            if sidecar { try writeSidecar(written) }
+            return written
+        }
+    }
+
+    /// With the catalog lock held: on the base's own folder, a record whose catalogue entry changed gets the next
+    /// revision; anywhere else it is written as it is.
+    private func writeCounting(_ record: ClipRecord) throws -> ClipRecord {
+        let url = recordURL(record.id)
+        guard var counter = readRevision(), isClaimedHere(counter) else { return try writeAsIs(record, to: url) }
+        let old = try? Data(contentsOf: url)
+        var candidate = record
+        candidate.rev = old.flatMap { try? FileIO.decoder.decode(RevisionOnly.self, from: $0) }?.rev
+        if let old, try FileIO.encoder.encode(candidate) == old { return candidate }
+        // The counter goes down first: a stop between the two skips a number, never gives one twice.
+        counter.rev += 1
+        try writeRevision(counter)
+        candidate.rev = counter.rev
+        let data = try FileIO.encoder.encode(candidate)
+        try FileIO.writeAtomically(data, to: url)
+        LibraryStore.shared.saved(candidate, data: data, in: self)
+        return candidate
+    }
+
+    private func writeSidecar(_ record: ClipRecord) throws {
+        guard let copy = record.library else { return }
+        try FileIO.writeIfChanged(try FileIO.sidecarEncoder.encode(record), to: root.appendingPathComponent(copy.relativePath + ".findgood.json"))
     }
 
     private func writeAsIs(_ record: ClipRecord, to url: URL) throws -> ClipRecord {
