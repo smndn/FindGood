@@ -326,17 +326,35 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
         return out
     }
 
-    /// The contact sheet page's file: in `.findgood/sheets`, else beside the library copy.
+    /// The contact sheet page's file: in `.findgood/sheets`, else beside the library copy. Only a plain file whose real
+    /// place (every link followed) is in the library's own `.findgood/sheets`; one that a link leads out of is refused
+    /// (403), never read.
     func sheetFile(_ id: String, page: Int) throws -> URL {
         let (entry, record) = try find(id)
         let pages = max(1, record.sheet?.pages ?? 1)
         guard (1...pages).contains(page) else { throw VaultError.notFound("\(id) has \(pages) sheet page\(pages == 1 ? "" : "s").") }
         let url = entry.library.sheetURL(id, page: page)
-        if FileManager.default.fileExists(atPath: url.path) { return url }
+        var info = stat()
+        if lstat(url.path, &info) == 0 {
+            guard let file = Self.sheet(url, of: entry.library) else {
+                throw VaultError.forbidden("\(id)'s contact sheet isn't a file in its library's sheets folder, so it isn't sent.")
+            }
+            return file
+        }
         if page == 1, let copy = record.library?.relativePath, let beside = Self.inside(entry.library.root, copy + ".sheet.jpg"), FileManager.default.fileExists(atPath: beside.path) {
             return beside
         }
         throw VaultError.notFound("\(id) has no contact sheet yet.")
+    }
+
+    /// `url` (a page in `.findgood/sheets`) as its real path, when that is a plain file inside the library's real
+    /// `.findgood/sheets` folder (neither the sheet, the sheets folder nor `.findgood` a link out); else nil.
+    static func sheet(_ url: URL, of library: Library) -> URL? {
+        guard let realRoot = GoodJunkWorker.realPath(library.root), let real = GoodJunkWorker.realPath(url) else { return nil }
+        let folder = URL(fileURLWithPath: realRoot, isDirectory: true).appendingPathComponent(".findgood/sheets", isDirectory: true).path
+        var info = stat()
+        guard real.hasPrefix(folder + "/"), lstat(real, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+        return URL(fileURLWithPath: real)
     }
 
     public func sheet(_ id: String, page: Int) async throws -> Data { try Data(contentsOf: try sheetFile(id, page: page)) }

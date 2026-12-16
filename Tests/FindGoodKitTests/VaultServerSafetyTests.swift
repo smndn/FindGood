@@ -240,6 +240,35 @@ final class VaultServerSafetyTests: XCTestCase {
 
     // MARK: M8: sheets only from the sheets folder
 
+    func testASheetLinkedOutOfTheSheetsFolderIsNotSent() async throws {
+        let id = try clip("MAY-26/a.mov")
+        let secret = folder.appendingPathComponent("secret.txt")
+        try Data("not for the network".utf8).write(to: secret)
+        try FileManager.default.removeItem(at: broll.sheetURL(id))
+        try FileManager.default.createSymbolicLink(at: broll.sheetURL(id), withDestinationURL: secret)
+        let (status, data, _) = try await call("GET", "/v1/clips/\(id)/sheet/1.jpg", token: admin)
+        XCTAssertNotEqual(status, 200)
+        XCTAssertFalse(String(data: data, encoding: .utf8)?.contains("not for the network") ?? false)
+        do { _ = try await server.service.sheet(id, page: 1); XCTFail("sent") } catch { XCTAssertEqual((error as? VaultError)?.status, 403) }
+
+        // The sheets folder itself linked elsewhere: refused too.
+        let other = try clip("MAY-26/b.mov", seed: 2)
+        let away = folder.appendingPathComponent("away", isDirectory: true)
+        try FileManager.default.createDirectory(at: away, withIntermediateDirectories: true)
+        try Data("away".utf8).write(to: away.appendingPathComponent("\(other).jpg"))
+        try FileManager.default.removeItem(at: broll.sheets)
+        try FileManager.default.createSymbolicLink(at: broll.sheets, withDestinationURL: away)
+        let (moved, _, _) = try await call("GET", "/v1/clips/\(other)/sheet/1.jpg", token: admin)
+        XCTAssertNotEqual(moved, 200)
+    }
+
+    func testARealSheetIsStillSent() async throws {
+        let id = try clip("MAY-26/a.mov")
+        let (status, data, _) = try await call("GET", "/v1/clips/\(id)/sheet/1.jpg", token: admin)
+        XCTAssertEqual(status, 200)
+        XCTAssertEqual(data, Data("sheet".utf8))
+    }
+
     // MARK: H7: intake stages, checks and files without overwriting
 
     func found(_ name: String, seed: UInt8) throws -> URL {
