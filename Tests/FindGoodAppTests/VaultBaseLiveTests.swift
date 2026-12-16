@@ -1,0 +1,425 @@
+import XCTest
+import AVFoundation
+import Darwin
+@testable import FindGoodKit
+@testable import FindGoodApp
+
+/// Settings › Home base and Settings › Backup driving a real `HomeBase` on 127.0.0.1 over temporary folders: pairing
+/// through the real tokens and `VaultClient`, Test This Wi-Fi and a section's Get It from the base, a saved trip carrying
+/// on at launch, the backup's schedule kept on the base, and plain words when the base can't start. Never a real
+/// drive, Google Drive, Good Junk or the Keychain; every base is stopped after each test.
+@MainActor
+final class VaultBaseLiveTests: XCTestCase {
+    private var temp: URL!
+    private var suites: [String] = []
+    private var bases: [HomeBase] = []
+    private var library: Library!
+    private var master: URL!
+
+    override func setUp() async throws {
+        temp = FileManager.default.temporaryDirectory.appendingPathComponent("findgood-base-live-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        library = Library(root: temp.appendingPathComponent("Library", isDirectory: true))
+        try library.label(.broll, name: "Flight Formula B-roll")
+        master = temp.appendingPathComponent("RAID/RawFootage", isDirectory: true)
+        try FileManager.default.createDirectory(at: master, withIntermediateDirectories: true)
+        // Pairing names this Mac by its device; never the real Application Support.
+        VaultDevice.remember(VaultDevice(name: "Travel Mac"))
+    }
+
+    override func tearDown() async throws {
+        for base in bases { await base.stop() }
+        bases = []
+        VaultDevice.forgetCached()
+        for suite in suites { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        suites = []
+        try? FileManager.default.removeItem(at: temp)
+    }
+
+    // MARK: Helpers
+
+    private func defaults() -> UserDefaults {
+        let name = "findgood.base-live-tests.\(UUID().uuidString)"
+        suites.append(name)
+        return UserDefaults(suiteName: name)!
+    }
+
+    private func link() -> VaultLink { VaultLink(defaults: defaults(), secrets: VaultMemorySecrets()) }
+
+    private func homeBase(_ name: String = "Base") -> HomeBase {
+        let state = temp.appendingPathComponent(name, isDirectory: true)
+        let base = HomeBase(stateFolder: state.appendingPathComponent("state", isDirectory: true),
+                            tokens: VaultTokens(url: state.appendingPathComponent("tokens.json")), name: "Test base",
+                            routeSpeeds: RouteSpeeds(url: state.appendingPathComponent("speeds.json")),
+                            rclone: { throw FindGoodError.invalid("no rclone in tests") })
+        bases.append(base)
+        return base
+    }
+
+    /// Settings › Home base on the base Mac, its settings in a temporary file (port 0: any free one).
+    private func baseScreen(_ base: HomeBase, settings: HomeBaseSettings? = nil, libraries: [String]? = nil) throws -> (VaultBaseModel, VaultBaseLive, URL) {
+        let url = temp.appendingPathComponent("settings-\(UUID().uuidString).json")
+        try (settings ?? HomeBaseSettings(isOn: false, port: 0, listen: "local", masterRoot: master.path)).save(to: url)
+        let chosen = libraries ?? [library.root.path]
+        let service = VaultBaseLive(link: link(), homeBase: base, settingsURL: url, appLibraries: { chosen })
+        return (VaultBaseModel(service: service), service, url)
+    }
+
+    private func wait(_ what: String = "", seconds: Double = 30, until done: () -> Bool) async throws {
+        let end = Date().addingTimeInterval(seconds)
+        while !done() {
+            guard Date() < end else { XCTFail("Timed out \(what)"); return }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+    }
+
+    /// A port nothing is using now (asked of the system, then let go).
+    private func freePort() throws -> UInt16 {
+        let (fd, port) = try listen(on: 0)
+        Darwin.close(fd)
+        return port
+    }
+
+    /// A socket listening on 127.0.0.1 (port 0: any). The caller closes it.
+    private func listen(on port: UInt16) throws -> (Int32, UInt16) {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw FindGoodError.invalid("socket") }
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = port.bigEndian
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let bound = withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+        guard bound == 0, Darwin.listen(fd, 4) == 0 else { Darwin.close(fd); throw FindGoodError.invalid("bind") }
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) } }
+        return (fd, UInt16(bigEndian: address.sin_port))
+    }
+
+    /// A 3-second movie in the library, kept and classified, so the base can search it, send it and cut a section.
+    private func clip() async throws -> ClipRecord {
+        let file = library.root.appendingPathComponent("MAY-26/BOM-KUL/X4/VID_0001.mov")
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let writer = try AVAssetWriter(outputURL: file, fileType: .mov)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 320, AVVideoHeightKey: 180])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: 320, kCVPixelBufferHeightKey as String: 180,
+        ])
+        writer.add(input)
+        writer.startWriting()
+        writer.startSession(atSourceTime: .zero)
+        for frame in 0..<30 {
+            while !input.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(5)) }
+            var buffer: CVPixelBuffer?
+            CVPixelBufferPoolCreatePixelBuffer(nil, adaptor.pixelBufferPool!, &buffer)
+            let pixels = try XCTUnwrap(buffer)
+            CVPixelBufferLockBaseAddress(pixels, [])
+            memset(CVPixelBufferGetBaseAddress(pixels), Int32(40 + frame * 4), CVPixelBufferGetDataSize(pixels))
+            CVPixelBufferUnlockBaseAddress(pixels, [])
+            adaptor.append(pixels, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 10))
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        XCTAssertEqual(writer.status, .completed)
+
+        let bytes = (try FileManager.default.attributesOfItem(atPath: file.path)[.size] as! NSNumber).int64Value
+        let relative = "MAY-26/BOM-KUL/X4/VID_0001.mov"
+        var record = ClipRecord(id: try Fingerprint.id(of: file, byteSize: bytes),
+                                source: .init(root: library.root.path, relativePath: relative, byteSize: bytes, modified: Date()))
+        record.media = ClipRecord.Media(durationSeconds: 3, width: 320, height: 180)
+        record.classification = ClipRecord.Classification(tier: .definitely, kind: .bRoll, confidence: 0.9, description: "Qantas A380 taking off at dusk",
+                                                          tags: ["dusk"], facets: ["airlines": ["Qantas"]], quality: 4,
+                                                          shot: .init(type: "wide", motion: "static", creatorInFrame: false), shots: [], reason: "",
+                                                          model: "test", effort: nil, briefId: "test", at: Date())
+        record.library = ClipRecord.LibraryCopy(relativePath: relative, copiedAt: Date())
+        record.review = .init(decision: .keep)
+        try library.save(record)
+        return record
+    }
+
+    /// The base turned on from Settings › Home base, and another Mac paired with it through the same screen.
+    private func pairedBase() async throws -> (base: HomeBase, baseModel: VaultBaseModel, url: URL, client: VaultLink) {
+        let base = homeBase()
+        let (baseModel, baseService, _) = try baseScreen(base)
+        baseModel.service.setHomeBase(true)
+        await baseService.settled()
+        XCTAssertTrue(baseModel.running, baseModel.problem ?? "")
+        XCTAssertNil(baseModel.problem)
+        XCTAssertEqual(baseModel.addresses.first?.label, "On this Mac")
+        XCTAssertEqual(baseModel.addresses.first?.host, "127.0.0.1")
+        let port = baseModel.port
+        XCTAssertGreaterThan(port, 0)
+
+        baseModel.service.startPairing()
+        let code = try XCTUnwrap(baseModel.pairing?.code)
+
+        let client = link()
+        let clientService = VaultBaseLive(link: client, homeBase: homeBase("Other"), settingsURL: temp.appendingPathComponent("client-settings.json"),
+                                          appLibraries: { [] })
+        let clientModel = VaultBaseModel(service: clientService)
+        clientModel.address = "127.0.0.1:\(port)"
+        clientModel.service.connect(code: code)
+        try await wait("pairing") { if case .connected = clientModel.connection { true } else { false } }
+        if case .failed(let why) = clientModel.connection { XCTFail(why) }
+        XCTAssertEqual(client.base?.name, "Test base")
+        XCTAssertNotNil(client.client())
+        baseService.refreshClients()
+        XCTAssertEqual(baseModel.clients.map(\.name), ["Travel Mac"], "the token is named by this Mac's device")
+        return (base, baseModel, try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)")), client)
+    }
+
+    // MARK: Item 5: the screens against a real base
+
+    func testSettingsPairWithARealBaseThenTestWifiAndGetASection() async throws {
+        let record = try await clip()
+        let (_, _, url, client) = try await pairedBase()
+
+        // Test This Wi-Fi, from Ingest on the paired Mac.
+        let ingest = VaultIngestModel(service: VaultIngestLive.app(link: client, homeBase: homeBase("Unused"), isBase: { false },
+                                                                    stateURL: temp.appendingPathComponent("queue/queue.json"),
+                                                                    clearance: ClearanceBook(folder: temp.appendingPathComponent("receipts", isDirectory: true)),
+                                                                    deviceId: { "dev_travel" }, watchConnection: false))
+        ingest.service.testWifi()
+        try await wait("wifi") { if case .testing = ingest.wifi { false } else { true } }
+        guard case .measured(let mbps, _) = ingest.wifi else { return XCTFail("\(ingest.wifi)") }
+        XCTAssertGreaterThan(mbps, 0)
+
+        // Get It, a section, from the base: the Libraries page on the paired Mac (the same library, as a mirror holds it).
+        let masterLocation = try XCTUnwrap(try library.locations().master, "the base registered the RAID as the master")
+        let hash = try await ContentHash.sha256(of: library.root.appendingPathComponent(record.source.relativePath))
+        var known = record
+        known.locations = [ClipLocation(at: masterLocation.id, role: .original, sha256: hash,
+                                        bytes: record.source.byteSize, verified: Date())]
+        var inputs = VaultLibrariesInputs()
+        let folders = [VaultLibraryFolder(root: library.root, kind: .broll, records: [known], chosen: true)]
+        inputs.folders = { folders }
+        inputs.defaults = defaults()
+        inputs.base = { client.base }
+        inputs.baseReachable = { true }
+        inputs.client = { client.client() }
+        inputs.fetched = temp.appendingPathComponent("Fetched", isDirectory: true)
+        var revealed: [URL] = []
+        inputs.reveal = { revealed.append($0) }
+        let source = VaultLibrariesLive(inputs: inputs)
+        let page = VaultLibrariesModel(source: source)
+        try await wait("libraries") { !source.libraries.isEmpty }
+        _ = page
+
+        let whereabouts = try XCTUnwrap(source.whereIs(known, section: 0.5...1.5))
+        let route = try XCTUnwrap(whereabouts.routes.routes.first { $0.kind == .base }, "\(whereabouts.routes)")
+        XCTAssertTrue(route.canSendSection)
+        XCTAssertEqual(route.address, url.absoluteString)
+        try await source.get(route, clipId: record.id)
+        let fetched = try XCTUnwrap(revealed.first)
+        XCTAssertTrue(fetched.path.hasPrefix(inputs.fetched.path))
+        let duration = try await AVURLAsset(url: fetched).load(.duration).seconds
+        XCTAssertEqual(duration, 1.0, accuracy: 0.25, "just the section, not the whole clip")
+    }
+
+    func testThePortRaidAndLibraryChangesRestartTheBaseAndProblemsAreInPlainWords() async throws {
+        let base = homeBase()
+        let (model, service, settingsURL) = try baseScreen(base)
+        model.service.setHomeBase(true)
+        await service.settled()
+        XCTAssertTrue(model.running, model.problem ?? "")
+
+        // A new port: the base moves to it.
+        let port = try freePort()
+        model.service.setPort(Int(port))
+        await service.settled()
+        XCTAssertTrue(model.running, model.problem ?? "")
+        XCTAssertEqual(model.port, Int(port))
+        let running = await base.status()
+        XCTAssertEqual(running.port, port)
+        XCTAssertEqual(HomeBaseSettings.load(from: settingsURL).port, port)
+
+        // A port another app has: said so, and the base is stopped (not left on the old port).
+        let (taken, takenPort) = try listen(on: 0)
+        defer { Darwin.close(taken) }
+        model.service.setPort(Int(takenPort))
+        await service.settled()
+        XCTAssertFalse(model.running)
+        XCTAssertEqual(model.problem, "Port \(takenPort) is already in use by another app. Choose another port, or quit the app using it.")
+        let stopped = await base.status()
+        XCTAssertFalse(stopped.running)
+
+        // Back to a free port; then a RAID folder that isn't there.
+        model.service.setPort(Int(try freePort()))
+        await service.settled()
+        XCTAssertTrue(model.running, model.problem ?? "")
+        model.service.setMasterRoot(temp.appendingPathComponent("Unplugged/RawFootage").path)
+        await service.settled()
+        XCTAssertFalse(model.running)
+        XCTAssertTrue(model.problem?.contains("isn't there. Is the drive connected?") == true, model.problem ?? "")
+        model.service.setMasterRoot(master.path)
+        await service.settled()
+        XCTAssertTrue(model.running, model.problem ?? "")
+
+        // Off stops it.
+        model.service.setHomeBase(false)
+        await service.settled()
+        XCTAssertFalse(model.running)
+        let off = await base.status()
+        XCTAssertFalse(off.running)
+        XCTAssertFalse(HomeBaseSettings.load(from: settingsURL).isOn)
+    }
+
+    func testAFolderThatIsntALibraryOrNoLibraryIsSaidPlainly() async throws {
+        let notALibrary = temp.appendingPathComponent("Unplugged/B-Roll", isDirectory: true)
+        let (model, service, _) = try baseScreen(homeBase(), libraries: [notALibrary.path])
+        model.service.setHomeBase(true)
+        await service.settled()
+        XCTAssertFalse(model.running)
+        XCTAssertEqual(model.problem, "The home base didn't start: \(notALibrary.path) is not a FindGood library. Is the drive connected?")
+
+        let (empty, emptyService, _) = try baseScreen(homeBase("Empty"), libraries: [])
+        empty.service.setHomeBase(true)
+        await emptyService.settled()
+        XCTAssertFalse(empty.running)
+        XCTAssertEqual(empty.problem, "Choose a library first: the home base serves the B-roll, Overlay and Music libraries chosen in FindGood.")
+    }
+
+    func testTheBaseProblemIsShownWhileItRuns() async throws {
+        // Drive backup asked for, rclone missing: the base runs and says what's wrong.
+        let drive = temp.appendingPathComponent("Drive/RawFootage", isDirectory: true)
+        let (model, service, _) = try baseScreen(homeBase(), settings: HomeBaseSettings(isOn: false, port: 0, listen: "local", masterRoot: master.path,
+                                                                                         driveRemote: drive.path))
+        model.service.setHomeBase(true)
+        await service.settled()
+        XCTAssertTrue(model.running)
+        XCTAssertEqual(model.problem, "rclone isn't installed, so the Drive backup can't run (brew install rclone).")
+    }
+
+    func testTheAppsLibrariesAreTheChosenOnesThatAreLibraries() throws {
+        let store = defaults()
+        let plain = temp.appendingPathComponent("Music", isDirectory: true)
+        try FileManager.default.createDirectory(at: plain, withIntermediateDirectories: true)
+        let unplugged = "/Volumes/NotMounted-\(UUID().uuidString)/Overlay"
+        store.set(library.root.path, forKey: "library")
+        store.set(unplugged, forKey: "overlay")
+        store.set(plain.path, forKey: "music")
+        store.set([library.root.path + "/"], forKey: VaultLibrariesLive.foldersKey)
+        XCTAssertEqual(VaultBaseLive.appLibraries(defaults: store), [library.root.standardizedFileURL.path, unplugged],
+                       "a folder that isn't a library is left out; one whose drive is off is kept, so the base says so")
+    }
+
+    // MARK: Item 4: a code hidden stops working
+
+    func testHidingTheCodeCancelsIt() async throws {
+        let base = homeBase()
+        let (model, service, _) = try baseScreen(base)
+        model.service.setHomeBase(true)
+        await service.settled()
+        model.service.startPairing()
+        let first = try XCTUnwrap(model.pairing?.code)
+        // A new code replaces the one shown.
+        model.service.startPairing()
+        let code = try XCTUnwrap(model.pairing?.code)
+        XCTAssertThrowsError(try base.tokens.pair(code: first, deviceName: "Old"))
+        model.service.cancelPairing()
+        XCTAssertNil(model.pairing)
+
+        let client = link()
+        let clientModel = VaultBaseModel(service: VaultBaseLive(link: client, homeBase: homeBase("Other"),
+                                                                settingsURL: temp.appendingPathComponent("client-settings.json"), appLibraries: { [] }))
+        clientModel.address = "127.0.0.1:\(model.port)"
+        clientModel.service.connect(code: code)
+        try await wait("refused") { if case .failed = clientModel.connection { true } else { false } }
+        XCTAssertEqual(clientModel.connection, .failed("That code doesn't work. Make a new one on the base."))
+        XCTAssertNil(client.base)
+        XCTAssertTrue(base.tokens.list().isEmpty)
+    }
+
+    // MARK: Item 3: a trip carries on at launch
+
+    func testASavedTripCarriesOnAtLaunchWithoutOpeningIngest() async throws {
+        let (_, _, _, client) = try await pairedBase()
+        let trip = temp.appendingPathComponent("Trip SSD/MAY-26/BOM-KUL-ADL", isDirectory: true)
+        for (path, size) in ["iPhone/IMG_7513.MOV": 250_000, "iPhone/IMG_7513.AAE": 900] {
+            let url = trip.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data((0..<size).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ path.count) }).write(to: url)
+        }
+        let state = temp.appendingPathComponent("queue/queue.json")
+        let receipts = temp.appendingPathComponent("receipts", isDirectory: true)
+
+        // Before the quit: the trip queued while the base couldn't be reached.
+        let away = UploadQueue(stateURL: state, endpoint: HTTPUploadEndpoint(base: URL(string: "http://127.0.0.1:9")!, token: "fgt_x"), deviceId: "dev_travel",
+                               options: UploadQueue.Options(retryDelay: 30, retryDelayCap: 30))
+        try await away.add(try IngestPlanner.plan(folder: trip, trip: TripName(month: "MAY-26", route: "BOM-KUL-ADL")))
+        await away.shutdown()
+        XCTAssertTrue(UploadQueue.hasUnfinishedWork(at: state))
+
+        // Nothing to carry on, or nowhere to send it: nothing is made.
+        var made = 0
+        XCTAssertNil(VaultIngestLive.resumeAtLaunch(stateURL: temp.appendingPathComponent("none.json"), isBase: false, paired: { true },
+                                                    make: { made += 1; return VaultIngestModel(service: VaultIngestFixture(.midUpload)) }))
+        XCTAssertNil(VaultIngestLive.resumeAtLaunch(stateURL: state, isBase: false, paired: { false },
+                                                    make: { made += 1; return VaultIngestModel(service: VaultIngestFixture(.midUpload)) }))
+        XCTAssertEqual(made, 0)
+
+        // At launch, paired: the queue starts (with its connection watcher) and the trip arrives. No window.
+        var model: VaultIngestModel?
+        let task = VaultIngestLive.resumeAtLaunch(stateURL: state, isBase: false, paired: { client.client() != nil }, make: {
+            let made = VaultIngestModel(service: VaultIngestLive.app(link: client, homeBase: self.homeBase("Unused"), isBase: { false }, stateURL: state,
+                                                                     clearance: ClearanceBook(folder: receipts), deviceId: { "dev_travel" }))
+            model = made
+            return made
+        })
+        await (try XCTUnwrap(task)).value
+        let ingest = try XCTUnwrap(model)
+        try await wait("trip", seconds: 60) { (ingest.trip?.count ?? 0) > 0 && ingest.trip?.safe == ingest.trip?.count }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: master.appendingPathComponent("MAY-26/BOM-KUL-ADL/iPhone/IMG_7513.MOV").path))
+        XCTAssertFalse(UploadQueue.hasUnfinishedWork(at: state))
+    }
+
+    // MARK: Item 2: the backup's schedule is the base's
+
+    func testTheBackupScheduleIsSavedOnTheBaseAndTheRunningBackupTakesIt() async throws {
+        let base = homeBase()
+        let drive = temp.appendingPathComponent("Drive/RawFootage", isDirectory: true)
+        let (baseModel, baseService, settingsURL) = try baseScreen(base, settings: HomeBaseSettings(isOn: false, port: 0, listen: "local",
+                                                                                                    masterRoot: master.path, driveRemote: drive.path))
+        baseModel.service.setHomeBase(true)
+        await baseService.settled()
+        XCTAssertTrue(baseModel.running)
+        let firstBackup = await base.backup()
+        var backup = try XCTUnwrap(firstBackup)
+        XCTAssertEqual(backup.config.schedule, .overnight)
+        XCTAssertEqual(backup.config.folders, [""], "the master is the RawFootage folder: all of it")
+
+        // A choice an older build kept in the app's defaults moves onto the base, once.
+        let store = defaults()
+        store.set("anyTime", forKey: VaultBackupLive.scheduleKey)
+        let live = VaultBackupLive(link: link(), defaults: store, settingsURL: settingsURL, homeBase: base)
+        let page = VaultBackupModel(service: live)
+        XCTAssertNil(store.string(forKey: VaultBackupLive.scheduleKey))
+        XCTAssertEqual(HomeBaseSettings.load(from: settingsURL).backupSchedule, .anyTime)
+        XCTAssertEqual(live.schedule, .anyTime)
+
+        // Overnight, from the page: saved on the base, and the running backup restarts with it.
+        page.service.setSchedule(.overnight)
+        XCTAssertEqual(HomeBaseSettings.load(from: settingsURL).backupSchedule, .overnight)
+        var schedule: FindGoodKit.BackupSchedule?
+        let end = Date().addingTimeInterval(20)
+        repeat {
+            try await Task.sleep(for: .milliseconds(100))
+            schedule = await base.backup()?.config.schedule
+        } while schedule != .overnight && Date() < end
+        XCTAssertEqual(schedule, .overnight)
+        page.service.setSchedule(.anyTime)
+        repeat {
+            try await Task.sleep(for: .milliseconds(100))
+            schedule = await base.backup()?.config.schedule
+        } while schedule != .anyTime && Date() < end
+        XCTAssertEqual(schedule, .anyTime)
+        let status = await base.status()
+        XCTAssertTrue(status.running)
+        let laterBackup = await base.backup()
+        backup = try XCTUnwrap(laterBackup)
+        XCTAssertEqual(backup.config.remote, drive.path)
+        // The Home base screen saving the port keeps the schedule the Backup screen saved.
+        baseModel.service.setPort(Int(try freePort()))
+        await baseService.settled()
+        XCTAssertEqual(HomeBaseSettings.load(from: settingsURL).backupSchedule, .anyTime)
+    }
+}

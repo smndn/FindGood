@@ -35,6 +35,8 @@ struct VaultLibraryFolder: Sendable {
         .appendingPathComponent("FindGood Fetched", isDirectory: true)
     /// Reads `RouteSpeeds` (the app's: `RouteSpeeds.shared`).
     var speeds: RouteSpeeds? = nil
+    /// Shows a fetched file (the app's: in Finder; tests note it).
+    var reveal: (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
 }
 
 /// The Libraries page's source, for real: the B-roll, Overlay and Music folders chosen in FindGood and any added on the
@@ -449,7 +451,7 @@ struct VaultLibraryFolder: Sendable {
 
     private func done(_ file: URL) {
         model?.getProgress = nil
-        NSWorkspace.shared.activateFileViewerSelecting([file])
+        inputs.reveal(file)
     }
 
     func refine(_ draft: BriefDraft, words: String, library: String) async throws -> BriefDraft { draft }

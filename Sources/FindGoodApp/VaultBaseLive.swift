@@ -11,13 +11,40 @@ import FindGoodKit
 
     private weak var model: VaultBaseModel?
     private let link: VaultLink
-    private var settings = HomeBaseSettings.load()
+    private let homeBase: HomeBase
+    private let settingsURL: URL
+    /// The library folders chosen in the app, which the base serves.
+    private let appLibraries: () -> [String]
     private var startedAtLaunch = false
+    /// The start or stop asked for last: each waits for the one before, so two never overlap.
+    private var restarting: Task<Void, Never>?
 
-    init(link: VaultLink = .shared) { self.link = link }
+    init(link: VaultLink = .shared, homeBase: HomeBase = .shared, settingsURL: URL = HomeBaseSettings.defaultURL,
+         appLibraries: @escaping () -> [String] = { VaultBaseLive.appLibraries() }) {
+        self.link = link; self.homeBase = homeBase; self.settingsURL = settingsURL; self.appLibraries = appLibraries
+    }
+
+    /// Read fresh every time: Settings › Backup saves the Drive folder and schedule into the same file.
+    private var settings: HomeBaseSettings { HomeBaseSettings.load(from: settingsURL) }
+
+    /// The libraries chosen in FindGood (B-roll, Overlay, Music) and any added on the Libraries page. Only reads the
+    /// app's settings and checks each folder is a library; a folder whose drive is off is kept (the base says so).
+    nonisolated static func appLibraries(defaults: UserDefaults = .standard) -> [String] {
+        var paths = ["library", "overlay", "music"].compactMap { defaults.string(forKey: $0) }
+        paths += defaults.stringArray(forKey: VaultLibrariesLive.foldersKey) ?? []
+        var out: [String] = []
+        for path in paths where !path.isEmpty {
+            let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true).standardizedFileURL
+            let there = FileManager.default.fileExists(atPath: url.path)
+            guard !there || Library(root: url).info() != nil, !out.contains(url.path) else { continue }
+            out.append(url.path)
+        }
+        return out
+    }
 
     func attach(_ model: VaultBaseModel) {
         self.model = model
+        let settings = self.settings
         model.isBase = settings.isOn
         model.port = Int(settings.port)
         model.masterRoot = settings.masterRoot
@@ -28,11 +55,11 @@ import FindGoodKit
         }
         refreshClients()
         Task {
-            let status = await HomeBase.shared.status()
+            let status = await homeBase.status()
             // The base starts by itself only when it was left on.
             if settings.isOn, !status.running, !startedAtLaunch {
                 startedAtLaunch = true
-                await start()
+                restart()
             } else {
                 apply(status)
             }
@@ -43,51 +70,86 @@ import FindGoodKit
 
     func setHomeBase(_ on: Bool) {
         guard let model else { return }
-        settings.isOn = on
         model.isBase = on
         model.problem = nil
-        save()
-        Task {
-            if on { await start() } else { await HomeBase.shared.stop(); apply(await HomeBase.shared.status()) }
-            refreshClients()
-        }
+        guard update({ $0.isOn = on }) else { return }
+        restart { [weak self] in self?.refreshClients() }
     }
 
     func setPort(_ port: Int) {
         guard let model, port != Int(settings.port) else { return }
         guard (1024...65_535).contains(port) else { model.problem = "Pick a port from 1024 to 65535."; return }
-        settings.port = UInt16(port)
         model.port = port
-        save()
-        if settings.isOn { Task { await HomeBase.shared.stop(); await start() } }
+        guard update({ $0.port = UInt16(port) }) else { return }
+        if settings.isOn { restart() }
     }
 
     func setMasterRoot(_ path: String?) {
-        settings.masterRoot = path
         model?.masterRoot = path
-        save()
-        if settings.isOn { Task { await HomeBase.shared.stop(); await start() } }
+        guard update({ $0.masterRoot = path }) else { return }
+        if settings.isOn { restart() }
     }
 
-    private func start() async {
-        do { apply(try await HomeBase.shared.start(settings)) }
-        catch {
-            var status = await HomeBase.shared.status()
-            status.running = false
-            status.problem = "The home base didn't start: \(error.localizedDescription)"
-            apply(status)
+    /// Starts the base as the settings are now (stopping it first), or stops it when they say off. One at a time.
+    private func restart(then: (@MainActor () -> Void)? = nil) {
+        let previous = restarting
+        restarting = Task { [weak self] in
+            await previous?.value
+            guard let self else { return }
+            var settings = self.settings
+            if settings.isOn {
+                let chosen = self.appLibraries()
+                if !chosen.isEmpty, chosen != settings.libraryFolders {
+                    settings.libraryFolders = chosen
+                    _ = self.update { $0.libraryFolders = chosen }
+                }
+                do { self.apply(try await self.homeBase.start(settings)) }
+                catch {
+                    await self.homeBase.stop()
+                    self.apply(HomeBaseStatus(running: false, problem: Self.startProblem(error, settings: settings)))
+                }
+            } else {
+                await self.homeBase.stop()
+                self.apply(await self.homeBase.status())
+            }
+            then?()
         }
     }
 
-    private func save() {
-        do { try settings.save() } catch { model?.problem = "Couldn't save the home base settings: \(error.localizedDescription)" }
+    /// Waits for the last start or stop (tests).
+    func settled() async { await restarting?.value }
+
+    /// Why the base didn't start, in plain words.
+    nonisolated static func startProblem(_ error: Error, settings: HomeBaseSettings) -> String {
+        let words = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        let lower = words.lowercased()
+        if lower.contains("address already in use") || lower.contains("error 48") || lower.contains("eaddrinuse") {
+            return "Port \(settings.port) is already in use by another app. Choose another port, or quit the app using it."
+        }
+        if settings.libraryFolders.isEmpty || lower.contains("choose at least one library") {
+            return "Choose a library first: the home base serves the B-roll, Overlay and Music libraries chosen in FindGood."
+        }
+        return "The home base didn't start: \(words)"
+    }
+
+    /// Changes the saved settings (read fresh, so nothing another page saved is lost). False when it couldn't save.
+    @discardableResult
+    private func update(_ change: (inout HomeBaseSettings) -> Void) -> Bool {
+        var settings = self.settings
+        change(&settings)
+        do { try settings.save(to: settingsURL); return true }
+        catch { model?.problem = "Couldn't save the home base settings: \(error.localizedDescription)"; return false }
     }
 
     private func apply(_ status: HomeBaseStatus) {
         guard let model else { return }
         model.running = status.running
         model.since = status.running ? (model.since ?? Date()) : nil
-        model.addresses = status.addresses.map { (Self.label($0), $0) }
+        // The kit gives whole addresses ("http://192.168.1.20:7788"); the page shows the host beside the port.
+        model.addresses = status.addresses.map { address in
+            let host = URL(string: address)?.host ?? address
+            return (Self.label(host), host)
+        }
         if let port = status.port { model.port = Int(port) }
         model.problem = status.problem
     }
@@ -102,7 +164,7 @@ import FindGoodKit
     // MARK: Devices
 
     func refreshClients() {
-        model?.clients = HomeBase.shared.tokens.list().map { token in
+        model?.clients = homeBase.tokens.list().map { token in
             BaseClient(id: token.id, name: token.name, kind: Self.kind(token.name), scopes: token.scopes.map(\.rawValue), lastSeen: token.lastUsed)
         }
     }
@@ -116,13 +178,15 @@ import FindGoodKit
     }
 
     func remove(client: String) {
-        do { _ = try HomeBase.shared.tokens.revoke(client) } catch { model?.problem = "Couldn't remove it: \(error.localizedDescription)" }
+        do { _ = try homeBase.tokens.revoke(client) } catch { model?.problem = "Couldn't remove it: \(error.localizedDescription)" }
         refreshClients()
     }
 
     func startPairing() {
+        // One code at a time: the one shown before stops working.
+        if let old = model?.pairing?.code { _ = try? homeBase.tokens.cancelPairCode(old) }
         do {
-            let code = try HomeBase.shared.tokens.makePairCode(name: "Paired device", scopes: Self.pairingScopes)
+            let code = try homeBase.tokens.makePairCode(name: "Paired device", scopes: Self.pairingScopes)
             model?.pairing = PairingCode(code: code, expires: Date().addingTimeInterval(VaultTokens.codeLifetime),
                                          scopes: Self.pairingScopes.map(\.rawValue))
         } catch {
@@ -130,8 +194,12 @@ import FindGoodKit
         }
     }
 
-    /// Hides the code. It stops working on its own when its time runs out.
-    func cancelPairing() { model?.pairing = nil }
+    /// Hides the code and stops it working.
+    func cancelPairing() {
+        guard let code = model?.pairing?.code else { return }
+        model?.pairing = nil
+        do { try homeBase.tokens.cancelPairCode(code) } catch { model?.problem = "Couldn't cancel the code: \(error.localizedDescription)" }
+    }
 
     // MARK: Not the base
 
