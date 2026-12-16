@@ -7,6 +7,8 @@ import Foundation
 public enum PreScreen {
     /// Why the clip is skipped, or nil to classify it.
     public static func reason(_ record: ClipRecord) -> String? {
+        // One view can show the speaker while another shows the whole scene.
+        guard !record.is360 else { return nil }
         guard let speech = record.facts?.speech, let duration = record.media?.durationSeconds else { return nil }
         let share = Int((speech.share * 100).rounded()), length = ContactSheetMaker.timecode(duration)
         if speech.share >= 0.6, duration >= 60 { return "Talking: a voice through \(share)% of \(length)" }

@@ -64,6 +64,9 @@ public enum Classifier {
     static func facts(record: ClipRecord, media: ClipRecord.Media) -> String {
         var lines = ["- length: \(ContactSheetMaker.timecode(media.durationSeconds)), \(ByteCountFormatter.string(fromByteCount: record.source.byteSize, countStyle: .file))"]
         lines.append("- picture: \(media.width)×\(media.height)" + (media.fps.map { String(format: " at %.0f fps", $0) } ?? ""))
+        if record.is360 {
+            lines.append("- These frames are a 360 camera’s fisheye or equirectangular preview, so describe the scene and ignore the projection distortion when judging quality.")
+        }
         let facts = record.facts
         if let camera = facts?.camera, !camera.isEmpty { lines.append("- camera: \(camera)") }
         if let local = media.recordedLocal { lines.append("- recorded (camera local time): \(local)") }
