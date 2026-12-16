@@ -831,6 +831,63 @@ final class VaultBackupTests: XCTestCase {
         XCTAssertEqual(planChangedLocal.alreadyBackedUpFiles, 0, "Modified local file with nil remote SHA-256 must not count as backed up")
         XCTAssertEqual(planChangedLocal.items.map(\.relativePath), [rel])
     }
+
+    // MARK: - M4: trailing `/` prefix check and strict `--folders` validation
+
+    func testM4RefusesParentTraversalAbsolutePathsAndSymlinkedFolders() async throws {
+        // Create a sibling directory whose name shares `masterRoot`'s path prefix ("master" vs "master2").
+        let siblingDir = tempRoot.appendingPathComponent("master2", isDirectory: true)
+        try writeFile(under: siblingDir, relativePath: "secret.mov", content: "outside-master")
+        try writeFile(under: masterRoot, relativePath: "RawFootage/MAY-26/ok.mov", content: "inside-master")
+
+        // Create symlinked folders: one pointing outside master, one nested, one pointing inside master.
+        let linkedOutside = masterRoot.appendingPathComponent("LinkedOutside", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: linkedOutside, withDestinationURL: siblingDir)
+
+        let linkedNested = masterRoot.appendingPathComponent("RawFootage/LinkedSub", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: linkedNested, withDestinationURL: siblingDir)
+
+        let linkedInside = masterRoot.appendingPathComponent("LinkedInside", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: linkedInside, withDestinationURL: masterRoot.appendingPathComponent("RawFootage", isDirectory: true))
+
+        let runner = FakeRcloneRunner(remoteRoot: remoteRoot)
+
+        for badFolder in [
+            "../master2",
+            "RawFootage/../../master2",
+            "..",
+            siblingDir.path,
+            "/",
+            "~/Desktop",
+            "LinkedOutside",
+            "RawFootage/LinkedSub",
+            "LinkedInside"
+        ] {
+            let planner = BackupPlanner(
+                masterRoot: masterRoot,
+                remote: remoteRoot.path,
+                folders: [badFolder],
+                runner: runner,
+                store: ledgerStore
+            )
+            XCTAssertThrowsError(try planner.scanLocalFiles(), "Expected refusal for folder \"\(badFolder)\"")
+        }
+
+        // Direct check on relativePath: sibling path sharing prefix ("master" vs "master2") must not match.
+        XCTAssertEqual(BackupPlanner.relativePath(of: siblingDir.appendingPathComponent("secret.mov"), under: masterRoot), "")
+        XCTAssertEqual(BackupPlanner.relativePath(of: masterRoot.appendingPathComponent("RawFootage/MAY-26/ok.mov"), under: masterRoot), "RawFootage/MAY-26/ok.mov")
+
+        // Valid relative folder and root `[""]` still work cleanly (even under macOS `/var` -> `/private/var`).
+        let validPlanner = BackupPlanner(
+            masterRoot: masterRoot,
+            remote: remoteRoot.path,
+            folders: ["RawFootage"],
+            runner: runner,
+            store: ledgerStore
+        )
+        let scanned = try validPlanner.scanLocalFiles()
+        XCTAssertEqual(scanned.map(\.relativePath), ["RawFootage/MAY-26/ok.mov"])
+    }
 }
 
 // MARK: - Test doubles
