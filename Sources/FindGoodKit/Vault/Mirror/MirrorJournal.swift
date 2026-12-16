@@ -120,15 +120,21 @@ public struct JournalReadResult: Equatable, Sendable {
 /// Append-only per-device journal at `.findgood/journal/<deviceId>.jsonl`, one `JournalEntry` per line.
 /// Survives crashes mid-write (a torn last line is skipped and reported, never breaks reading) and keeps
 /// a cursor file at `.findgood/journal/<deviceId>.cursor.json` for what the home base has acknowledged.
+///
+/// The app and the CLI may both write one journal: every append, read and acknowledgement holds an exclusive `flock` on
+/// `<deviceId>.lock` beside it, and an append takes its `seq` from the file as it is inside that lock (re-read whenever
+/// the file grew since this instance last saw it), so two writers never hand out the same `seq`.
 public final class MirrorJournal: @unchecked Sendable {
     public let deviceId: String
     public let journalURL: URL
     public let cursorURL: URL
+    public let lockURL: URL
     public let clock: VaultClock
 
     private let lock = NSLock()
     private var lastSeq: Int = 0
-    private var initializedFromDisk = false
+    /// The journal's size when this instance last read it or wrote to it (-1: never).
+    private var knownSize: Int64 = -1
 
     private static let lineEncoder: JSONEncoder = {
         let encoder = JSONEncoder()
@@ -137,16 +143,12 @@ public final class MirrorJournal: @unchecked Sendable {
         return encoder
     }()
 
-    public init(
+    public convenience init(
         library: Library,
         deviceId: String,
         clock: VaultClock? = nil
     ) {
-        self.deviceId = deviceId
-        let folder = library.workspace.appendingPathComponent("journal", isDirectory: true)
-        self.journalURL = folder.appendingPathComponent("\(deviceId).jsonl")
-        self.cursorURL = folder.appendingPathComponent("\(deviceId).cursor.json")
-        self.clock = clock ?? VaultClock(deviceId: deviceId)
+        self.init(directory: library.workspace.appendingPathComponent("journal", isDirectory: true), deviceId: deviceId, clock: clock)
     }
 
     public init(
@@ -157,6 +159,7 @@ public final class MirrorJournal: @unchecked Sendable {
         self.deviceId = deviceId
         self.journalURL = directory.appendingPathComponent("\(deviceId).jsonl")
         self.cursorURL = directory.appendingPathComponent("\(deviceId).cursor.json")
+        self.lockURL = directory.appendingPathComponent("\(deviceId).lock")
         self.clock = clock ?? VaultClock(deviceId: deviceId)
     }
 
@@ -169,28 +172,31 @@ public final class MirrorJournal: @unchecked Sendable {
         op: JournalEntry.Op
     ) throws -> JournalEntry {
         try lock.withLock {
-            try recoverStateLocked()
-            let seq = lastSeq + 1
-            let stamp = clock.tick()
-            let entry = JournalEntry(
-                seq: seq,
-                stamp: stamp,
-                libraryId: libraryId,
-                clipId: clipId,
-                baseRev: baseRev,
-                op: op
-            )
-            let encoded = try Self.lineEncoder.encode(entry)
-            try appendLineLocked(encoded)
-            lastSeq = seq
-            return entry
+            try MirrorFileLock.withLock(lockURL) {
+                try refreshFromDiskLocked()
+                let seq = lastSeq + 1
+                let stamp = clock.tick()
+                let entry = JournalEntry(
+                    seq: seq,
+                    stamp: stamp,
+                    libraryId: libraryId,
+                    clipId: clipId,
+                    baseRev: baseRev,
+                    op: op
+                )
+                let encoded = try Self.lineEncoder.encode(entry)
+                try appendLineLocked(encoded)
+                lastSeq = seq
+                knownSize = fileSize()
+                return entry
+            }
         }
     }
 
     /// Reads all valid entries with `seq > after`, reporting any torn lines instead of failing.
     public func read(after seq: Int = 0) throws -> JournalReadResult {
         try lock.withLock {
-            try readLocked(after: seq)
+            try withSharedFileLock { try readLocked(after: seq) }
         }
     }
 
@@ -206,43 +212,63 @@ public final class MirrorJournal: @unchecked Sendable {
     /// Reads the acknowledgement cursor (defaults to `acknowledgedSeq = 0` when no cursor file exists yet).
     public func cursor() throws -> JournalCursor {
         try lock.withLock {
-            try loadCursorLocked()
+            try withSharedFileLock { try loadCursorLocked() }
         }
     }
 
-    /// Advances the acknowledgement cursor monotonically (never moves backwards).
+    /// Advances the acknowledgement cursor monotonically (never moves backwards), against the cursor on disk now.
     @discardableResult
     public func acknowledge(seq: Int, at date: Date = Date()) throws -> JournalCursor {
         try lock.withLock {
-            var current = try loadCursorLocked()
-            if seq > current.acknowledgedSeq {
-                current.acknowledgedSeq = seq
-                current.updatedAt = date
-                let data = try FileIO.encoder.encode(current)
-                try FileIO.writeAtomically(data, to: cursorURL)
+            try MirrorFileLock.withLock(lockURL) {
+                var current = try loadCursorLocked()
+                if seq > current.acknowledgedSeq {
+                    current.acknowledgedSeq = seq
+                    current.updatedAt = date
+                    let data = try FileIO.encoder.encode(current)
+                    try FileIO.writeAtomically(data, to: cursorURL)
+                }
+                return current
             }
-            return current
         }
     }
 
     /// Entries not yet acknowledged by the home base (those with `seq > cursor().acknowledgedSeq`).
     public func unacknowledged() throws -> JournalReadResult {
         try lock.withLock {
-            let ack = try loadCursorLocked().acknowledgedSeq
-            return try readLocked(after: ack)
+            try withSharedFileLock {
+                let ack = try loadCursorLocked().acknowledgedSeq
+                return try readLocked(after: ack)
+            }
         }
     }
 
     // MARK: - Internals
 
-    private func recoverStateLocked() throws {
-        guard !initializedFromDisk else { return }
+    /// Reading takes the lock too (so it never sees a line half written), but never makes the journal's folder: a
+    /// journal that was never written reads as empty.
+    private func withSharedFileLock<T>(_ body: () throws -> T) throws -> T {
+        guard FileManager.default.fileExists(atPath: journalURL.deletingLastPathComponent().path) else { return try body() }
+        return try MirrorFileLock.withLock(lockURL, body)
+    }
+
+    private func fileSize() -> Int64 {
+        var info = stat()
+        return stat(journalURL.path, &info) == 0 ? Int64(info.st_size) : 0
+    }
+
+    /// Brings `lastSeq` and the clock up to the file as it is now, when it changed since this instance last saw it (the
+    /// file only grows; another writer's append changes its size). `seq` never goes below what the base acknowledged.
+    private func refreshFromDiskLocked() throws {
+        let size = fileSize()
+        guard size != knownSize else { return }
         let result = try readLocked(after: 0)
         for entry in result.entries {
             if entry.seq > lastSeq { lastSeq = entry.seq }
             clock.restore(entry.stamp)
         }
-        initializedFromDisk = true
+        lastSeq = max(lastSeq, try loadCursorLocked().acknowledgedSeq)
+        knownSize = size
     }
 
     private func readLocked(after seq: Int) throws -> JournalReadResult {

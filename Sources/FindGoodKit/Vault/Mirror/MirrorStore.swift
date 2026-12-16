@@ -156,7 +156,7 @@ public final class FileMirrorRecordStore: MirrorRecordStore, @unchecked Sendable
     public func get(clipId: String) throws -> VaultClipRecord? {
         try lock.withLock {
             try migrateLocked()
-            guard FileManager.default.fileExists(atPath: library.recordURL(clipId).path) else { return nil }
+            guard MirrorPaths.isClipId(clipId), FileManager.default.fileExists(atPath: library.recordURL(clipId).path) else { return nil }
             let data = try Data(contentsOf: library.recordURL(clipId))
             let record = try FileIO.decoder.decode(ClipRecord.self, from: data)
             return wrap(record, counts: countsLocked(), waiting: loadWaitingLocked())
@@ -208,6 +208,10 @@ public final class FileMirrorRecordStore: MirrorRecordStore, @unchecked Sendable
 
     @discardableResult
     private func saveLocked(_ clip: VaultClipRecord, revision: Library.RevisionRule) throws -> VaultClipRecord {
+        // The id names the catalogue file: one from a journal or a feed never leads out of the catalogue.
+        guard MirrorPaths.isClipId(clip.id) else {
+            throw FindGoodError.invalid("\"\(clip.id)\" isn't a clip id FindGood can save.")
+        }
         try library.prepare()
         var record = clip.record
         var extra = clip.extraTags
@@ -332,6 +336,9 @@ public struct HeldClip: Codable, Equatable, Sendable {
     public var verifiedAt: Date
     /// True until another location holds a verified copy with the same SHA-256.
     public var onlyCopy: Bool
+    /// A 360 recording's other members as FindGood copied them here (name beside the primary → SHA-256 read back from
+    /// the mirror). Proof for an eviction when the recording's receipt gave a member no hash.
+    public var memberHashes: [String: String]?
 
     public init(
         clipId: String,
@@ -339,7 +346,8 @@ public struct HeldClip: Codable, Equatable, Sendable {
         sha256: String,
         bytes: Int64,
         verifiedAt: Date = Date(),
-        onlyCopy: Bool = false
+        onlyCopy: Bool = false,
+        memberHashes: [String: String]? = nil
     ) {
         self.clipId = clipId
         self.relativePath = relativePath
@@ -347,6 +355,7 @@ public struct HeldClip: Codable, Equatable, Sendable {
         self.bytes = bytes
         self.verifiedAt = verifiedAt
         self.onlyCopy = onlyCopy
+        self.memberHashes = memberHashes
     }
 }
 
@@ -380,7 +389,9 @@ public struct MirrorState: Codable, Equatable, Sendable {
     }
 }
 
-/// Reads and writes `.findgood/mirror/state.json`.
+/// Reads and writes `.findgood/mirror/state.json`. Every write holds an exclusive `flock` on `state.json.lock` beside
+/// it and re-reads the file inside it, so the app and the CLI (a filler and a sync) never write over each other's
+/// changes. Reading needs no lock: the file is always replaced whole.
 public final class MirrorStateStore: @unchecked Sendable {
     public let url: URL
     private let lock = NSLock()
@@ -395,6 +406,9 @@ public final class MirrorStateStore: @unchecked Sendable {
         self.url = url
     }
 
+    /// The lock file beside the state.
+    public var lockURL: URL { url.appendingPathExtension("lock") }
+
     public func load(defaultLibraryId: String = "", defaultLocationId: String = "", defaultDeviceId: String = "") throws -> MirrorState {
         try lock.withLock {
             guard FileManager.default.fileExists(atPath: url.path) else {
@@ -405,13 +419,17 @@ public final class MirrorStateStore: @unchecked Sendable {
         }
     }
 
+    /// Replaces the whole state. Use `update` to change part of it: this writes over whatever another writer changed.
     public func save(_ state: MirrorState) throws {
         try lock.withLock {
-            let data = try FileIO.encoder.encode(state)
-            try FileIO.writeIfChanged(data, to: url)
+            try MirrorFileLock.withLock(lockURL) {
+                let data = try FileIO.encoder.encode(state)
+                try FileIO.writeIfChanged(data, to: url)
+            }
         }
     }
 
+    /// Reads the state as it is on disk now, changes it and writes it back, all inside the lock.
     @discardableResult
     public func update(
         defaultLibraryId: String = "",
@@ -420,17 +438,19 @@ public final class MirrorStateStore: @unchecked Sendable {
         _ mutate: (inout MirrorState) throws -> Void
     ) throws -> MirrorState {
         try lock.withLock {
-            var state: MirrorState
-            if FileManager.default.fileExists(atPath: url.path) {
-                let data = try Data(contentsOf: url)
-                state = try FileIO.decoder.decode(MirrorState.self, from: data)
-            } else {
-                state = MirrorState(libraryId: defaultLibraryId, locationId: defaultLocationId, deviceId: defaultDeviceId)
+            try MirrorFileLock.withLock(lockURL) {
+                var state: MirrorState
+                if FileManager.default.fileExists(atPath: url.path) {
+                    let data = try Data(contentsOf: url)
+                    state = try FileIO.decoder.decode(MirrorState.self, from: data)
+                } else {
+                    state = MirrorState(libraryId: defaultLibraryId, locationId: defaultLocationId, deviceId: defaultDeviceId)
+                }
+                try mutate(&state)
+                let data = try FileIO.encoder.encode(state)
+                try FileIO.writeIfChanged(data, to: url)
+                return state
             }
-            try mutate(&state)
-            let data = try FileIO.encoder.encode(state)
-            try FileIO.writeIfChanged(data, to: url)
-            return state
         }
     }
 }

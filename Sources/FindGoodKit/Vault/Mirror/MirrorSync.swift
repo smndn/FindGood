@@ -300,9 +300,12 @@ public final class MirrorSync: @unchecked Sendable {
     }
 
     /// Applies base changes newer than the mirror's `lastBaseRev` to the mirror's catalogue and sidecars.
-    /// Sidecars are written only for clips whose media file is present on this mirror, and only when changed.
+    /// Sidecars are written only for clips whose media file is present on this mirror (at a path checked to be inside
+    /// it, through real folders: `MirrorPaths`), and only when changed. The mirror's state is changed in one locked
+    /// update at the end, field by field, so a filler copying or evicting meanwhile (in this process or another) keeps
+    /// what it wrote.
     public func applyBaseChanges(_ changes: [VaultClipRecord], latestRev: Int? = nil) throws -> PullResult {
-        var state = try stateStore.load(
+        let state = try stateStore.load(
             defaultLibraryId: libraryId,
             defaultLocationId: locationId,
             defaultDeviceId: journal.deviceId
@@ -317,40 +320,38 @@ public final class MirrorSync: @unchecked Sendable {
         var sidecarsWritten = 0
         var sidecarsUnchanged = 0
         var maxRev = previousRev
+        /// Held clips to bring up to date: their path here, and whether a verified copy elsewhere now ends "only copy".
+        var heldChanges: [String: (path: String, copyElsewhere: Bool)] = [:]
 
         for change in newer {
+            // A record whose id can't name a catalogue file is never taken.
+            guard MirrorPaths.isClipId(change.id) else { continue }
             // Update the mirror's catalogue copy (never writes a sidecar on its own).
             try mirrorStore.put(change)
             catalogUpdated += 1
             maxRev = max(maxRev, change.rev)
 
             // If this mirror holds the clip, update onlyCopy status and sidecar (write-if-changed).
-            if let heldPath = heldMediaPath(for: change, in: &state) {
-                if var held = state.heldClips[change.id] {
-                    let hasOther = change.hasOtherVerifiedOriginal(excluding: locationId, matching: held.sha256)
-                    if hasOther { held.onlyCopy = false }
-                    held.relativePath = heldPath
-                    state.heldClips[change.id] = held
+            let held = state.heldClips[change.id]
+            if let heldPath = heldMedia(for: change, held: held)?.path {
+                if let held {
+                    heldChanges[change.id] = (heldPath, change.hasOtherVerifiedOriginal(excluding: locationId, matching: held.sha256))
                 }
-
-                let mediaURL = mirrorLibrary.root.appendingPathComponent(heldPath)
-                if FileManager.default.fileExists(atPath: mediaURL.path) {
-                    var sidecarRecord = change.record
-                    if var libCopy = sidecarRecord.library {
-                        libCopy.relativePath = heldPath
-                        sidecarRecord.library = libCopy
-                    }
-                    let sidecarURL = mirrorLibrary.root.appendingPathComponent(heldPath + ".findgood.json")
-                    let wrote = try MirrorSidecar.writeIfChanged(
-                        record: sidecarRecord,
-                        sha256: change.sha256 ?? state.heldClips[change.id]?.sha256,
-                        to: sidecarURL
-                    )
-                    if wrote {
-                        sidecarsWritten += 1
-                    } else {
-                        sidecarsUnchanged += 1
-                    }
+                guard let sidecarURL = try? MirrorPaths.file(heldPath + ".findgood.json", under: mirrorLibrary.root) else { continue }
+                var sidecarRecord = change.record
+                if var libCopy = sidecarRecord.library {
+                    libCopy.relativePath = heldPath
+                    sidecarRecord.library = libCopy
+                }
+                let wrote = try MirrorSidecar.writeIfChanged(
+                    record: sidecarRecord,
+                    sha256: change.sha256 ?? held?.sha256,
+                    to: sidecarURL
+                )
+                if wrote {
+                    sidecarsWritten += 1
+                } else {
+                    sidecarsUnchanged += 1
                 }
             }
         }
@@ -358,9 +359,20 @@ public final class MirrorSync: @unchecked Sendable {
         if let latestRev {
             maxRev = max(maxRev, latestRev)
         }
-        state.lastBaseRev = maxRev
-        state.lastSyncAt = Date()
-        try stateStore.save(state)
+        try stateStore.update(
+            defaultLibraryId: libraryId,
+            defaultLocationId: locationId,
+            defaultDeviceId: journal.deviceId
+        ) { current in
+            for (id, change) in heldChanges {
+                guard var held = current.heldClips[id] else { continue }
+                if change.copyElsewhere { held.onlyCopy = false }
+                held.relativePath = change.path
+                current.heldClips[id] = held
+            }
+            current.lastBaseRev = max(current.lastBaseRev, maxRev)
+            current.lastSyncAt = Date()
+        }
 
         return PullResult(
             catalogUpdated: catalogUpdated,
@@ -379,19 +391,17 @@ public final class MirrorSync: @unchecked Sendable {
         try mirrorLibrary.saveLocations(registry)
     }
 
-    /// Resolves the relative path of a held clip on this mirror, or nil if this mirror doesn't hold it.
-    private func heldMediaPath(for change: VaultClipRecord, in state: inout MirrorState) -> String? {
+    /// The relative path and file of a clip this mirror holds, or nil if it doesn't. A path (the base's record says it,
+    /// or the mirror's state) that would leave the mirror or pass through a link is never used.
+    private func heldMedia(for change: VaultClipRecord, held: HeldClip?) -> (path: String, url: URL)? {
+        var candidates: [String] = []
         if let mirrorLoc = change.locations.first(where: { $0.at == locationId && $0.role == .original }) {
-            let path = mirrorLoc.path ?? change.record.source.relativePath
-            let url = mirrorLibrary.root.appendingPathComponent(path)
-            if FileManager.default.fileExists(atPath: url.path) {
-                return path
-            }
+            candidates.append(mirrorLoc.path ?? change.record.source.relativePath)
         }
-        if let held = state.heldClips[change.id] {
-            let url = mirrorLibrary.root.appendingPathComponent(held.relativePath)
-            if FileManager.default.fileExists(atPath: url.path) {
-                return held.relativePath
+        if let held { candidates.append(held.relativePath) }
+        for path in candidates {
+            if let url = try? MirrorPaths.file(path, under: mirrorLibrary.root), MirrorPaths.isRegularFile(url) {
+                return (path, url)
             }
         }
         return nil

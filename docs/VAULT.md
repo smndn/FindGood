@@ -129,6 +129,18 @@ sends `POST /v1/journal` and pages `GET /v1/changes?library=…&detail=1`, and b
 a mirror writes use the sidecar encoder (no `rev`, no `locations`). A 360 recording (`facts.capture360`) is copied with
 every member beside it (all to `.partial`, all read back, then all moved), and evicted whole (every member to the Trash).
 
+Safety (review round 1): a journal speaks only for its own drive, the location the base maps the device to, else the
+batch's `locationId`, never a master, backup or base location and never one mapped to another device. `renameLocal`,
+`evictLocal` and `addClip` touch only that location; `addClip` never sets an existing record's hash or ends **Only copy**
+(only `markArrived` or a base verify does). Clip ids and paths from a journal or a record are checked (`MirrorPaths`:
+inside the mirror, no hidden part, no link on the way) before anything is read, written or trashed. Evicting reads the
+file on the mirror in full and needs a verified original of that same hash at a place that isn't a mirror. Review and
+rating conflict only with someone else's change since the entry's `baseRev`, never the same mirror's earlier entries;
+a tag removal keeps tags added after `baseRev` by anyone else (reported back as refused, to remove again after a sync).
+The applier saves Needs a look and delete requests before the seqs it applied; the journal (`<deviceId>.lock`) and the
+mirror's state (`state.json.lock`) are written under an `flock`, so the app and the CLI never lose each other's lines.
+Each copy has its own `.partial`, written and read back past the file cache, moved with `RENAME_EXCL`.
+
 ## Ingest and arrival receipts
 
 The Ingest page groups a dropped folder by trip (month / route, as `TripSummary`) and by **capture bundle**

@@ -40,12 +40,17 @@ public struct FillResult: Equatable, Sendable {
 /// Copies planned clips onto a mirror drive and safely evicts unwanted clips.
 ///
 /// Safety guarantees:
-/// - Copies go to a hidden `.partial` file, are flushed with `F_FULLFSYNC`, read back for full SHA-256 verification
-///   against the source's hash, moved atomically into place, and only then receive their `.findgood.json` sidecar.
+/// - Every path on the mirror (from a record, the mirror's state or a journal) is checked first (`MirrorPaths.file`):
+///   inside the mirror's folder, through real folders only. A link is never followed, so nothing is ever written or
+///   trashed on another drive.
+/// - Copies go to a hidden `.partial` file of their own (a unique name per copy, so two runs never share one), written
+///   and read back past the file cache (`F_NOCACHE`), flushed with `F_FULLFSYNC`, checked by full SHA-256 against the
+///   source's hash, moved into place with `renamex_np(RENAME_EXCL)`, and only then given their `.findgood.json` sidecar.
 /// - Never overwrites a different file already at the destination path.
 /// - Cancellation mid-copy cleans up the `.partial` file and leaves nothing visible behind.
-/// - Eviction re-checks that another location holds a verified original with matching SHA-256 and always uses
-///   `FileManager.trashItem` — never `removeItem` on media.
+/// - Eviction reads the file on the mirror in full and goes ahead only when another location holds a verified original
+///   with that same SHA-256 (never the record's word for what is on the mirror), and always uses `FileManager.trashItem`
+///   — never `removeItem` on media.
 public final class MirrorFiller: @unchecked Sendable {
     public enum Event: Equatable, Sendable {
         case copyStarted(clipId: String, relativePath: String, totalBytes: Int64)
@@ -110,10 +115,20 @@ public final class MirrorFiller: @unchecked Sendable {
         try mirrorLibrary.refuseIfMusic("fill mirror footage into")
         var result = FillResult()
 
-        // 1. Evict first to free space within the drive budget.
+        // 1. Evict first to free space within the drive budget. One clip that can't be checked never stops the rest.
         for clip in plan.toEvict {
             try Task.checkCancellation()
-            let outcome = try evict(clip: clip, libraryId: libraryId, deviceId: deviceId, events: events)
+            let outcome: EvictOutcome
+            do {
+                outcome = try evict(clip: clip, libraryId: libraryId, deviceId: deviceId, events: events)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                let reason = "Refused to evict \(clip.id): \(Self.words(error))"
+                events(.evictionRefused(clipId: clip.id, reason: reason))
+                result.evictionRefused.append(.init(clipId: clip.id, reason: reason))
+                continue
+            }
             switch outcome {
             case .evicted(let trashed):
                 result.evicted.append(clip.id)
@@ -176,23 +191,31 @@ public final class MirrorFiller: @unchecked Sendable {
     }
 
     /// The clip's files: its own, and for a 360 recording (`record.capture360`) every other member of the recording,
-    /// which sit beside it (the lens files and the preview). Paths that would leave a folder are refused.
+    /// which sit beside it (the lens files and the preview). Paths that would leave a folder, or reach the mirror's through
+    /// a link, are refused.
     func bundleFiles(_ clip: VaultClipRecord, sourceRoot: URL, sourceRelPath: String, relativePath: String,
                      expected: String?) throws -> [BundleFile] {
         let source = try VaultPath.file(sourceRelPath, under: sourceRoot)
-        let destination = try VaultPath.file(relativePath, under: mirrorLibrary.root)
+        let destination = try MirrorPaths.file(relativePath, under: mirrorLibrary.root)
         var files = [BundleFile(source: source, destination: destination, relativePath: relativePath, expected: expected)]
-        guard let bundle = clip.record.capture360?.bundle else { return files }
-        let folder = (relativePath as NSString).deletingLastPathComponent
-        for member in bundle.members where member.relativePath != bundle.id {
-            let name = (member.relativePath as NSString).lastPathComponent
-            guard !name.isEmpty, name != ".", name != "..", !name.hasPrefix(".") else { continue }
-            let path = folder.isEmpty ? name : folder + "/" + name
-            files.append(BundleFile(source: source.deletingLastPathComponent().appendingPathComponent(name),
-                                    destination: try VaultPath.file(path, under: mirrorLibrary.root), relativePath: path,
+        for member in Self.otherMembers(of: clip, beside: relativePath) {
+            files.append(BundleFile(source: source.deletingLastPathComponent().appendingPathComponent(member.name),
+                                    destination: try MirrorPaths.file(member.path, under: mirrorLibrary.root), relativePath: member.path,
                                     expected: member.sha256))
         }
         return files
+    }
+
+    /// A 360 recording's other members (not the primary), each by its name beside the primary at `relativePath`, with the
+    /// hash its arrival receipt proved (when there was one).
+    static func otherMembers(of clip: VaultClipRecord, beside relativePath: String) -> [(name: String, path: String, sha256: String?)] {
+        guard let bundle = clip.record.capture360?.bundle else { return [] }
+        let folder = (relativePath as NSString).deletingLastPathComponent
+        return bundle.members.filter { $0.relativePath != bundle.id }.compactMap { member in
+            let name = (member.relativePath as NSString).lastPathComponent
+            guard !name.isEmpty, name != ".", name != "..", !name.hasPrefix(".") else { return nil }
+            return (name, folder.isEmpty ? name : folder + "/" + name, member.sha256)
+        }
     }
 
     /// Copies a single clip from `sourceRoot` into the mirror at the same relative path, with full verification. A
@@ -222,7 +245,10 @@ public final class MirrorFiller: @unchecked Sendable {
 
         // Never overwrite a different file already sitting at a destination path.
         var present: [Int: String] = [:]
-        for (index, file) in files.enumerated() where fm.fileExists(atPath: file.destination.path) {
+        for (index, file) in files.enumerated() where MirrorPaths.exists(file.destination) {
+            guard MirrorPaths.isRegularFile(file.destination) else {
+                throw FindGoodError.invalid("Something that isn't a file is already at \(file.relativePath) on the mirror; refusing to touch it.")
+            }
             let existingHash = try hasher(file.destination)
             let referenceHash = try file.expected ?? hasher(file.source)
             guard existingHash == referenceHash else {
@@ -232,30 +258,32 @@ public final class MirrorFiller: @unchecked Sendable {
         }
         if present.count == files.count, let primaryHash = present[0] {
             try finalizeMetadata(clip: clip, relativePath: relativePath, sha256: primaryHash, bytes: totalBytes,
-                                 destinationURL: files[0].destination, libraryId: libraryId, deviceId: deviceId)
+                                 memberHashes: memberHashes(files, present), libraryId: libraryId, deviceId: deviceId)
             events(.alreadyPresent(clipId: clip.id, relativePath: relativePath, sha256: primaryHash))
             return .alreadyPresent(sha256: primaryHash)
         }
 
         events(.copyStarted(clipId: clip.id, relativePath: relativePath, totalBytes: totalBytes))
 
+        // Only this copy's own partials: each has a name no other run uses.
         var partials: [(index: Int, partial: URL)] = []
         defer {
-            for item in partials where fm.fileExists(atPath: item.partial.path) { try? fm.removeItem(at: item.partial) }
+            for item in partials where MirrorPaths.isRegularFile(item.partial) { try? fm.removeItem(at: item.partial) }
         }
         var hashes = present
         var copiedBytes: Int64 = 0
         for (index, file) in files.enumerated() where present[index] == nil {
             let parentDir = file.destination.deletingLastPathComponent()
             try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
-            let partialURL = parentDir.appendingPathComponent(".\(file.destination.lastPathComponent).partial")
-            // Remove any stale hidden partial from a previous interrupted run (never committed media).
-            if fm.fileExists(atPath: partialURL.path) { try? fm.removeItem(at: partialURL) }
-            partials.append((index, partialURL))
+            // The folders made: check again that none on the way is a link.
+            _ = try MirrorPaths.file(file.relativePath, under: mirrorLibrary.root)
+            Self.removeStalePartials(of: file.destination)
+            let partialURL = Self.partialURL(for: file.destination)
 
             // Stream source -> hidden .partial in chunks while hashing the source bytes and checking cancellation.
             let size = Int64((try? file.source.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
             let (sourceHash, bytesCopied) = try streamToPartial(clipId: clip.id, from: file.source, to: partialURL, totalBytes: size, events: events)
+            partials.append((index, partialURL))
             try Task.checkCancellation()
 
             // If the record already carried an expected SHA-256, confirm the source matched it too.
@@ -266,7 +294,8 @@ public final class MirrorFiller: @unchecked Sendable {
             if let beforeVerifyPartial { try beforeVerifyPartial(partialURL) }
             try Task.checkCancellation()
 
-            // Read back the full .partial file from disk and compare its SHA-256 with the source's.
+            // Read back the full .partial file from the drive (written and read past the file cache) and compare its
+            // SHA-256 with the source's.
             let copiedHash = try hasher(partialURL)
             guard copiedHash == sourceHash else {
                 throw FindGoodError.invalid("Copied file for \(file.relativePath) failed SHA-256 verification (corrupted copy).")
@@ -276,19 +305,26 @@ public final class MirrorFiller: @unchecked Sendable {
         }
         try Task.checkCancellation()
 
-        // Every file checked: only now move them into place, never over anything that appeared meanwhile.
-        for item in partials where fm.fileExists(atPath: files[item.index].destination.path) {
+        // Every file checked: only now move them into place, never over anything that appeared meanwhile (checked first
+        // for all of them, then each move refuses a taken name itself).
+        for item in partials where MirrorPaths.exists(files[item.index].destination) {
             throw FindGoodError.invalid("A file appeared at \(files[item.index].relativePath) while copying; refusing to overwrite it.")
         }
-        for item in partials {
-            try fm.moveItem(at: item.partial, to: files[item.index].destination)
+        while let item = partials.first {
+            let destination = try MirrorPaths.file(files[item.index].relativePath, under: mirrorLibrary.root)
+            guard renamex_np(item.partial.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
+                let code = errno
+                throw FindGoodError.invalid(code == EEXIST
+                    ? "A file appeared at \(files[item.index].relativePath) while copying; refusing to overwrite it."
+                    : "The copy of \(files[item.index].relativePath) couldn't be moved into place: \(String(cString: strerror(code))).")
+            }
+            partials.removeFirst()
         }
-        partials = []
         let primaryHash = hashes[0] ?? ""
 
         // Sidecar and mirror state are written only AFTER the verified media files are in place.
         try finalizeMetadata(clip: clip, relativePath: relativePath, sha256: primaryHash, bytes: totalBytes,
-                             destinationURL: files[0].destination, libraryId: libraryId, deviceId: deviceId)
+                             memberHashes: memberHashes(files, hashes), libraryId: libraryId, deviceId: deviceId)
 
         events(.copied(clipId: clip.id, relativePath: relativePath, sha256: primaryHash, bytes: copiedBytes))
         return .copied(sha256: primaryHash, bytes: copiedBytes)
@@ -299,8 +335,11 @@ public final class MirrorFiller: @unchecked Sendable {
         case refused(reason: String)
     }
 
-    /// Evicts one clip from the mirror using `FileManager.trashItem` ONLY after checking again that another
-    /// location holds a verified original with the same SHA-256. Never calls `removeItem` on media.
+    /// Evicts one clip from the mirror using `FileManager.trashItem` ONLY after reading the file on the mirror in full and
+    /// finding another location (not another mirror) that holds a verified original with that same SHA-256. The record's
+    /// hash is never taken for what is on the mirror. A 360 recording's other members are each read too, and must be the
+    /// files its receipt (or FindGood's own copy) proved. Every path is checked first (`MirrorPaths.file`): inside the
+    /// mirror, no link on the way. Never calls `removeItem` on media.
     public func evict(
         clip: VaultClipRecord,
         libraryId: String = "",
@@ -308,6 +347,11 @@ public final class MirrorFiller: @unchecked Sendable {
         events: @escaping @Sendable (Event) -> Void = { _ in }
     ) throws -> EvictOutcome {
         try Task.checkCancellation()
+        func refuse(_ why: String) -> EvictOutcome {
+            let reason = "Refused to evict \(clip.id): \(why)"
+            events(.evictionRefused(clipId: clip.id, reason: reason))
+            return .refused(reason: reason)
+        }
 
         // Re-read the latest record if a fresh lookup was provided.
         let latest = try recordLookup?(clip.id) ?? clip
@@ -317,59 +361,77 @@ public final class MirrorFiller: @unchecked Sendable {
             defaultDeviceId: deviceId
         )
         let held = state.heldClips[clip.id]
+        let root = mirrorLibrary.root
+
+        // Safety rule 3 before anything is read: the only copy stays.
+        if latest.onlyCopy || held?.onlyCopy == true {
+            return refuse("this mirror holds the only verified copy.")
+        }
 
         let relativePath = held?.relativePath
             ?? latest.locations.first(where: { $0.at == mirrorLocationId && $0.role == .original })?.path
             ?? latest.record.source.relativePath
-        let mediaURL = try VaultPath.file(relativePath, under: mirrorLibrary.root)
-
-        // Determine the SHA-256 to match against another location.
-        var expectedHash = held?.sha256
-            ?? latest.locations.first(where: { $0.at == mirrorLocationId && $0.role == .original })?.sha256
-            ?? latest.sha256
-        if expectedHash == nil, FileManager.default.fileExists(atPath: mediaURL.path) {
-            expectedHash = try hasher(mediaURL)
+        let mediaURL: URL
+        do {
+            mediaURL = try MirrorPaths.file(relativePath, under: root)
+        } catch {
+            return refuse(Self.words(error))
+        }
+        guard MirrorPaths.isRegularFile(mediaURL) else {
+            return refuse("\(relativePath) isn't a file on this mirror, so there is nothing FindGood can check.")
         }
 
-        // Safety check: refuse if only-copy or no other location holds a verified original with the same SHA-256.
-        guard let expectedHash, !expectedHash.isEmpty else {
-            let reason = "Refused to evict \(clip.id): no SHA-256 available to confirm another verified copy."
-            events(.evictionRefused(clipId: clip.id, reason: reason))
-            return .refused(reason: reason)
+        // What is on the mirror, read in full now (past the file cache).
+        let localHash = try hasher(mediaURL)
+        try Task.checkCancellation()
+        if let held, held.sha256 != localHash {
+            return refuse("\(relativePath) has changed since FindGood copied and checked it.")
         }
-
+        if let recordHash = latest.sha256, !recordHash.isEmpty, recordHash != localHash {
+            return refuse("\(relativePath) on this mirror isn't this clip's bytes.")
+        }
+        // Another place holds those same bytes, verified: not this mirror, not another mirror (a cache, evicted in turn).
+        let mirrors = Set(((try? mirrorLibrary.locations())?.locations ?? []).filter { $0.role == .mirror }.map(\.id))
         let anotherVerified = latest.locations.contains { loc in
-            loc.at != mirrorLocationId && loc.isVerifiedOriginal && loc.sha256 == expectedHash
+            loc.at != mirrorLocationId && !mirrors.contains(loc.at) && loc.isVerifiedOriginal && loc.sha256 == localHash
         }
-        guard anotherVerified, !latest.onlyCopy else {
-            let reason = "Refused to evict \(clip.id): this mirror holds the only verified copy."
-            events(.evictionRefused(clipId: clip.id, reason: reason))
-            return .refused(reason: reason)
+        guard anotherVerified else {
+            return refuse("no other location holds a verified copy of the bytes on this mirror.")
         }
 
+        // A 360 recording leaves whole, and only when every other member on the mirror is the file that was proved.
+        var doomed: [(path: String, url: URL)] = [(relativePath, mediaURL)]
+        for member in Self.otherMembers(of: latest, beside: relativePath) {
+            let url: URL
+            do {
+                url = try MirrorPaths.file(member.path, under: root)
+            } catch {
+                return refuse(Self.words(error))
+            }
+            guard MirrorPaths.exists(url) else { continue }
+            guard MirrorPaths.isRegularFile(url), let expected = member.sha256 ?? held?.memberHashes?[member.name] else {
+                return refuse("FindGood has no proof for \(member.name), so the 360 recording stays whole.")
+            }
+            guard try hasher(url) == expected else {
+                return refuse("\(member.name) on this mirror isn't the file that was proved, so the 360 recording stays whole.")
+            }
+            doomed.append((member.path, url))
+        }
+        let sidecarPath = relativePath + ".findgood.json"
+        if let sidecar = try? MirrorPaths.file(sidecarPath, under: root), MirrorPaths.isRegularFile(sidecar) {
+            doomed.append((sidecarPath, sidecar))
+        }
+        try Task.checkCancellation()
+
+        // Checked again right before: still plain files, still inside the mirror.
+        for item in doomed {
+            guard (try? MirrorPaths.file(item.path, under: root)) == item.url, MirrorPaths.isRegularFile(item.url) else {
+                return refuse("\(item.path) changed while FindGood was checking it.")
+            }
+        }
         var trashed: [URL] = []
-        let fm = FileManager.default
-
-        if fm.fileExists(atPath: mediaURL.path) {
-            if let trashedMedia = try trashFile(mediaURL) {
-                trashed.append(trashedMedia)
-            }
-        }
-        // A 360 recording leaves whole: its other members beside it go to the Trash too.
-        if let bundle = latest.record.capture360?.bundle {
-            for member in bundle.members where member.relativePath != bundle.id {
-                let name = (member.relativePath as NSString).lastPathComponent
-                guard !name.isEmpty, name != ".", name != "..", !name.hasPrefix(".") else { continue }
-                let url = mediaURL.deletingLastPathComponent().appendingPathComponent(name)
-                if fm.fileExists(atPath: url.path), let gone = try trashFile(url) { trashed.append(gone) }
-            }
-        }
-
-        let sidecarURL = mirrorLibrary.root.appendingPathComponent(relativePath + ".findgood.json")
-        if fm.fileExists(atPath: sidecarURL.path) {
-            if let trashedSidecar = try trashFile(sidecarURL) {
-                trashed.append(trashedSidecar)
-            }
+        for item in doomed {
+            if let gone = try trashFile(item.url) { trashed.append(gone) }
         }
 
         try stateStore.update(
@@ -395,6 +457,45 @@ public final class MirrorFiller: @unchecked Sendable {
 
     // MARK: - Low-level copy & metadata helpers
 
+    /// A partial past this age is left over from a run that stopped (a copy in progress writes to its own every moment).
+    static let stalePartialAge: TimeInterval = 6 * 3600
+
+    /// A hidden name beside `destination` that only this copy uses: `.<name>.<UUID>.partial`.
+    static func partialURL(for destination: URL) -> URL {
+        destination.deletingLastPathComponent().appendingPathComponent(".\(destination.lastPathComponent).\(UUID().uuidString).partial")
+    }
+
+    /// Removes partials of `destination` that an earlier, interrupted run left (older than `stalePartialAge`). A partial
+    /// another run is writing now is never touched.
+    static func removeStalePartials(of destination: URL) {
+        let folder = destination.deletingLastPathComponent()
+        let prefix = ".\(destination.lastPathComponent)."
+        let cutoff = Date().addingTimeInterval(-stalePartialAge)
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] where name.hasPrefix(prefix) && name.hasSuffix(".partial") {
+            let url = folder.appendingPathComponent(name)
+            guard MirrorPaths.isRegularFile(url),
+                  let modified = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date,
+                  modified < cutoff else { continue }
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    /// Plain words for an error.
+    static func words(_ error: Error) -> String {
+        (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+    }
+
+    /// Each copied member's hash by its name (a 360 recording), kept with the held clip as proof for a later eviction.
+    private func memberHashes(_ files: [BundleFile], _ hashes: [Int: String]) -> [String: String]? {
+        guard files.count > 1 else { return nil }
+        var byName: [String: String] = [:]
+        for index in files.indices.dropFirst() { byName[files[index].destination.lastPathComponent] = hashes[index] }
+        return byName
+    }
+
+    /// Copies `sourceURL` into a new partial (made here: never one that already exists, never through a link), both read
+    /// and written past the file cache so the read-back that follows comes from the drive. A failed or cancelled copy
+    /// removes its partial.
     private func streamToPartial(
         clipId: String,
         from sourceURL: URL,
@@ -402,17 +503,23 @@ public final class MirrorFiller: @unchecked Sendable {
         totalBytes: Int64,
         events: @escaping @Sendable (Event) -> Void
     ) throws -> (sha256: String, bytesCopied: Int64) {
-        let srcFD = open(sourceURL.path, O_RDONLY)
+        let srcFD = open(sourceURL.path, O_RDONLY | O_CLOEXEC)
         guard srcFD >= 0 else {
             throw FindGoodError.unreadable(sourceURL.path)
         }
         defer { close(srcFD) }
+        _ = fcntl(srcFD, F_NOCACHE, 1)
 
-        let dstFD = open(partialURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+        let dstFD = open(partialURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
         guard dstFD >= 0 else {
             throw FindGoodError.invalid("Could not create partial file \(partialURL.path): \(String(cString: strerror(errno)))")
         }
-        defer { close(dstFD) }
+        var finished = false
+        defer {
+            close(dstFD)
+            if !finished { unlink(partialURL.path) }
+        }
+        _ = fcntl(dstFD, F_NOCACHE, 1)
 
         var buffer = [UInt8](repeating: 0, count: chunkSize)
         var hasher = ContentHash.Running()
@@ -434,7 +541,7 @@ public final class MirrorFiller: @unchecked Sendable {
             }
             if readCount == 0 { break }
 
-            hasher.update(UnsafeRawBufferPointer(start: buffer, count: readCount))
+            buffer.withUnsafeBytes { raw in hasher.update(UnsafeRawBufferPointer(rebasing: raw[0..<readCount])) }
 
             try buffer.withUnsafeBytes { raw in
                 guard let base = raw.baseAddress else { return }
@@ -467,6 +574,7 @@ public final class MirrorFiller: @unchecked Sendable {
         }
 
         let digest = hasher.hex
+        finished = true
         return (digest, copied)
     }
 
@@ -475,7 +583,7 @@ public final class MirrorFiller: @unchecked Sendable {
         relativePath: String,
         sha256: String,
         bytes: Int64,
-        destinationURL: URL,
+        memberHashes: [String: String]?,
         libraryId: String,
         deviceId: String
     ) throws {
@@ -484,7 +592,7 @@ public final class MirrorFiller: @unchecked Sendable {
             relativePath: relativePath,
             copiedAt: sidecarRecord.library?.copiedAt ?? Date()
         )
-        let sidecarURL = mirrorLibrary.root.appendingPathComponent(relativePath + ".findgood.json")
+        let sidecarURL = try MirrorPaths.file(relativePath + ".findgood.json", under: mirrorLibrary.root)
         try MirrorSidecar.writeIfChanged(record: sidecarRecord, sha256: sha256, to: sidecarURL)
 
         let onlyCopy = !clip.hasOtherVerifiedOriginal(excluding: mirrorLocationId, matching: sha256)
@@ -499,7 +607,8 @@ public final class MirrorFiller: @unchecked Sendable {
                 sha256: sha256,
                 bytes: bytes,
                 verifiedAt: Date(),
-                onlyCopy: onlyCopy
+                onlyCopy: onlyCopy,
+                memberHashes: memberHashes
             )
         }
     }
