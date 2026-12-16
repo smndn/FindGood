@@ -50,24 +50,25 @@ public enum Pruning {
     }
 
     /// Why vault safety rules forbid pruning `record` from `library`, or nil when it may be moved to the Trash.
-    /// Never allows trashing a clip whose only verified copy is the one being pruned (or any clip on an add-only master).
+    /// - Nothing leaves an add-only master (RawFootage).
+    /// - A clip the vault tracks (it has `locations`) is never trashed when the copy being pruned is its only verified
+    ///   copy (rule 3), whatever kind of location this library is (an Overlay or Music master included): it needs a
+    ///   verified copy at another location its registry knows. No verified copy anywhere means no.
+    /// - A clip the vault doesn't track (no `locations`) is pruned as before: found clips can be fetched again.
     public static func vaultSkipReason(for record: ClipRecord, in library: Library, registry: LocationRegistry? = nil) -> String? {
         let reg = registry ?? ((try? library.locations()) ?? LocationRegistry())
         let here = reg.location(of: library)
         if let here, here.addOnly {
             return "\(here.name) is an add-only master"
         }
+        guard !(record.locations ?? []).isEmpty else { return nil }
         let verified = record.verifiedCopies
-        if let here {
-            let elsewhere = verified.filter { $0.at != here.id }
-            if verified.contains(where: { $0.at == here.id }) && elsewhere.isEmpty {
-                return "only verified copy is here (\(here.name))"
-            }
-            if !(record.locations ?? []).isEmpty && elsewhere.isEmpty {
-                return "no verified copy at another location"
-            }
-        } else if verified.count == 1 {
-            return "only one verified copy"
+        // Another place this library's registry knows (an unknown id might be this very folder under another name).
+        let known = Set(reg.locations.filter { !VaultInit.samePath($0.root, library.root.path) }.map(\.id))
+        let elsewhere = verified.filter { $0.at != here?.id && known.contains($0.at) }
+        if elsewhere.isEmpty {
+            if let here, verified.contains(where: { $0.at == here.id }) { return "only verified copy is here (\(here.name))" }
+            return "no verified copy at another location"
         }
         return nil
     }

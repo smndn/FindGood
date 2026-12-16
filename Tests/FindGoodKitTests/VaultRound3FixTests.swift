@@ -203,6 +203,49 @@ final class VaultRound3FixTests: XCTestCase {
         XCTAssertTrue(String(decoding: gone.1, as: UTF8.self).contains("expired"), String(decoding: gone.1, as: UTF8.self))
     }
 
+    // MARK: F5. The prune guard
+
+    func testF5_ATrackedClipIsNeverPrunedWithoutAVerifiedCopyElsewhere() throws {
+        let library = Library(root: root.appendingPathComponent("Overlay", isDirectory: true))
+        try library.label(.overlay, name: "Overlay")
+        var here = VaultLocation(name: "Overlay", kind: .volume, role: .master, root: library.root.path)
+        here.addOnly = false   // as VaultLibrariesLive.setUp makes it for Overlay and Music
+        let mirror = VaultLocation(name: "Travel SSD", kind: .volume, role: .mirror, root: "/Volumes/TravelSSD/Overlay")
+        try library.saveLocations(LocationRegistry(locations: [here, mirror]))
+        let hash = String(repeating: "b", count: 64)
+        func clip(_ id: String, _ locations: [ClipLocation]?) -> ClipRecord {
+            var record = ClipRecord(id: id, source: .init(root: library.root.path, relativePath: "Found/\(id).mp4", byteSize: 10, modified: Date()))
+            record.sha256 = hash
+            record.locations = locations
+            return record
+        }
+        func copy(_ at: String, verified: Bool = true) -> ClipLocation {
+            ClipLocation(at: at, role: .original, sha256: hash, bytes: 10, verified: verified ? Date() : nil)
+        }
+        // Only verified copy here, on an Overlay master that isn't add-only: kept.
+        XCTAssertNotNil(Pruning.vaultSkipReason(for: clip("fg1-r3onlyhere", [copy(here.id)]), in: library))
+        // Tracked, but no verified copy anywhere: kept.
+        XCTAssertNotNil(Pruning.vaultSkipReason(for: clip("fg1-r3unverified", [copy(here.id, verified: false), copy(mirror.id, verified: false)]), in: library))
+        // Tracked, its only other verified copy at a location this library doesn't know: kept.
+        XCTAssertNotNil(Pruning.vaultSkipReason(for: clip("fg1-r3unknown", [copy("loc_somewhereunknownzzzzzzzzz")]), in: library))
+        // A verified copy at another known location: may go (Simon is fine with Overlay clips being fetched again).
+        XCTAssertNil(Pruning.vaultSkipReason(for: clip("fg1-r3mirror", [copy(here.id), copy(mirror.id)]), in: library))
+        // Not tracked by the vault at all: pruned as before.
+        XCTAssertNil(Pruning.vaultSkipReason(for: clip("fg1-r3untracked", nil), in: library))
+
+        // A library not in its own registry: tracked with no verified copy is kept.
+        let loose = Library(root: root.appendingPathComponent("Loose", isDirectory: true))
+        try loose.label(.overlay, name: "Loose")
+        try loose.saveLocations(LocationRegistry(locations: [mirror]))
+        XCTAssertNotNil(Pruning.vaultSkipReason(for: clip("fg1-r3loose", [copy(mirror.id, verified: false)]), in: loose))
+        XCTAssertNil(Pruning.vaultSkipReason(for: clip("fg1-r3loose2", [copy(mirror.id)]), in: loose))
+        // An add-only master (RawFootage) never gives anything up.
+        var raw = here
+        raw.addOnly = true
+        try library.saveLocations(LocationRegistry(locations: [raw, mirror]))
+        XCTAssertNotNil(Pruning.vaultSkipReason(for: clip("fg1-r3raw", [copy(raw.id), copy(mirror.id)]), in: library))
+    }
+
     // MARK: F13. The status probe never makes a run say "already running"
 
     func testF13_ARunWaitsOutAStatusProbe() throws {
