@@ -376,4 +376,40 @@ final class VaultLiveTests: XCTestCase {
         XCTAssertEqual(try overlay.locations().master?.root, overlay.root.standardizedFileURL.path)
         XCTAssertEqual(try overlay.locations().master?.addOnly, false)
     }
+
+    func testNeedsALookLoadsAndResolvesInLibrariesModel() async throws {
+        let (library, record) = try oldLibrary()
+        let info = try library.label(.broll, name: "Flight Formula B-roll")
+        try library.saveLocations(LocationRegistry(locations: [
+            VaultLocation(name: "Travel SSD", kind: .volume, role: .mirror, root: library.root.path)
+        ]))
+        let stamp = VaultStamp(ms: 1_778_000_000_000, counter: 1, device: "dev_laptop")
+        try FileIO.writeAtomically(try FileIO.encoder.encode(NeedsALookList(items: [
+            NeedsALookItem(id: "nal_app1", libraryId: info.id ?? "", clipId: record.id, field: .rating,
+                           masterValue: "3", mirrorValue: "5", fromDevice: "dev_laptop",
+                           entrySeq: 1, entryStamp: stamp, entryBaseRev: 0, masterRev: 1,
+                           reason: "Rated 3 on base, 5 on laptop.")
+        ])), to: VaultNeedsALook.needsALookURL(in: library))
+        try FileIO.writeAtomically(try FileIO.encoder.encode(PendingDeleteList(requests: [
+            DeleteRequest(id: "del_app1", libraryId: info.id ?? "", clipId: record.id, fromDevice: "dev_laptop",
+                          entrySeq: 2, stamp: stamp, reason: "Shaky shot")
+        ])), to: VaultNeedsALook.pendingDeletesURL(in: library))
+
+        let (model, source) = live([VaultLibraryFolder(root: library.root, kind: .broll, records: nil, chosen: true)])
+        await source.settle()
+        let card = try XCTUnwrap(model.libraries.first)
+        XCTAssertEqual(card.needsALookCount, 2)
+
+        await model.loadNeedsALook(card.id)
+        XCTAssertEqual(model.needsALook.conflicts.count, 1)
+        XCTAssertEqual(model.needsALook.conflicts.first?.clipName, "VID_0001.mp4")
+        XCTAssertEqual(model.needsALook.deletes.count, 1)
+
+        await model.resolveConflict(card.id, itemId: "nal_app1", takeMirror: true)
+        await model.resolveDelete(card.id, requestId: "del_app1", delete: false)
+        await source.settle()
+        XCTAssertTrue(model.needsALook.isEmpty)
+        XCTAssertEqual(model.libraries.first?.needsALookCount, 0)
+        XCTAssertEqual(try library.record(record.id)?.rating, 5)
+    }
 }

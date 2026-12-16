@@ -201,6 +201,7 @@ struct VaultLibraryFolder: Sendable {
                 brief: kind == .music || !exists ? nil : library.savedBrief(), formerNames: info?.formerNames ?? [])
             summary.needsSetUp = info != nil && (info?.id == nil || registry.locations.isEmpty)
             summary.setUpMasterPath = kind == .broll ? folder.master?.standardizedFileURL.path : nil
+            summary.needsALookCount = exists ? VaultNeedsALook.count(in: library) : 0
             out.append(Built(summary: summary, place: Place(id: id, root: root, kind: kind, master: folder.master, registry: registry, attached: attached),
                              read: read))
         }
@@ -321,6 +322,82 @@ struct VaultLibraryFolder: Sendable {
                     try library.saveLocations(registry)
                 }
             }
+        }.value
+        inputs.changed(place.root)
+        refresh()
+    }
+
+    // MARK: Needs a look
+
+    func needsALook(_ libraryId: String) async throws -> VaultNeedsALookBundle {
+        let place = try place(libraryId)
+        return try await Task.detached {
+            let library = Library(root: place.root)
+            let rawConflicts = try VaultNeedsALook.loadConflicts(in: library)
+            let rawDeletes = try VaultNeedsALook.loadDeleteRequests(in: library)
+            let isMaster = VaultNeedsALook.isMasterLocation(library)
+
+            func clipName(_ id: String) -> String {
+                if let record = try? library.record(id) {
+                    return (record.source.relativePath as NSString).lastPathComponent
+                }
+                return id
+            }
+            func plainValue(_ value: String?, field: NeedsALookItem.Field) -> String {
+                guard let value, !value.isEmpty else { return "Unset" }
+                switch field {
+                case .review:
+                    switch value.lowercased() {
+                    case "keep": return "Keep"
+                    case "reject": return "Reject"
+                    default: return value
+                    }
+                case .rating:
+                    return "\(value) ★"
+                }
+            }
+
+            let conflicts = rawConflicts.map { item in
+                VaultNeedsALookConflict(
+                    id: item.id,
+                    clipId: item.clipId,
+                    clipName: clipName(item.clipId),
+                    field: item.field,
+                    baseValue: plainValue(item.masterValue, field: item.field),
+                    mirrorValue: plainValue(item.mirrorValue, field: item.field),
+                    fromDevice: item.fromDevice,
+                    reason: item.reason,
+                    createdAt: item.createdAt
+                )
+            }
+            let deletes = rawDeletes.map { req in
+                VaultNeedsALookDelete(
+                    id: req.id,
+                    clipId: req.clipId,
+                    clipName: clipName(req.clipId),
+                    fromDevice: req.fromDevice,
+                    reason: req.reason,
+                    requestedAt: req.requestedAt,
+                    onMasterLocation: isMaster
+                )
+            }
+            return VaultNeedsALookBundle(conflicts: conflicts, deletes: deletes)
+        }.value
+    }
+
+    func resolveConflict(_ libraryId: String, itemId: String, takeMirror: Bool) async throws {
+        let place = try place(libraryId)
+        try await Task.detached {
+            try VaultNeedsALook.resolveConflict(id: itemId, takeMirror: takeMirror, in: Library(root: place.root))
+        }.value
+        inputs.changed(place.root)
+        refresh()
+    }
+
+    func resolveDelete(_ libraryId: String, requestId: String, delete: Bool) async throws {
+        let place = try place(libraryId)
+        try await Task.detached {
+            try VaultNeedsALook.resolveDelete(id: requestId, delete: delete, in: Library(root: place.root))
         }.value
         inputs.changed(place.root)
         refresh()

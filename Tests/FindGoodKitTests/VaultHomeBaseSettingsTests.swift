@@ -305,6 +305,103 @@ final class VaultHomeBaseSettingsTests: XCTestCase {
         XCTAssertEqual(plan.master?.addOnly, true)
         XCTAssertEqual(plan.mirror.role, .mirror)
     }
+
+    func testNeedsALookResolvesConflictsAndNeverDeletesOnMaster() throws {
+        // 1. A mirror library (separate master) where Delete moves only the mirror copy to the Trash.
+        let mirror = Library(root: scratch.appendingPathComponent("TravelSSD/B-Roll", isDirectory: true))
+        let info = try mirror.label(.broll, name: "B-roll")
+        let libId = try XCTUnwrap(info.id)
+        let masterDir = scratch.appendingPathComponent("LocalRAID/RawFootage", isDirectory: true)
+        try FileManager.default.createDirectory(at: masterDir, withIntermediateDirectories: true)
+        let mirrorLoc = VaultLocation(name: "Travel SSD", kind: .volume, role: .mirror, root: mirror.root.path)
+        let masterLoc = VaultLocation(name: "LocalRAID", kind: .volume, role: .master, root: masterDir.path, addOnly: true)
+        try mirror.saveLocations(LocationRegistry(locations: [mirrorLoc, masterLoc]))
+
+        let rel = "MAY-26/SYD-MEL/IMG_001.MOV"
+        let media = mirror.root.appendingPathComponent(rel)
+        let sidecar = URL(fileURLWithPath: media.path + ".findgood.json")
+        try FileManager.default.createDirectory(at: media.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("mirror-clip".utf8).write(to: media)
+        try Data("{}".utf8).write(to: sidecar)
+
+        var record = ClipRecord(id: "fg1-needsalook00000000000001",
+                                source: .init(root: masterDir.path, relativePath: rel, byteSize: 11, modified: Date()))
+        record.library = .init(relativePath: rel, copiedAt: Date())
+        record.review = .init(decision: .keep)
+        record.rating = 3
+        try mirror.save(record, sidecar: false)
+
+        let stamp = VaultStamp(ms: 1_778_000_000_000, counter: 1, device: "dev_laptop")
+        let conflicts = NeedsALookList(items: [
+            NeedsALookItem(id: "nal_review", libraryId: libId, clipId: record.id, field: .review,
+                           masterValue: "keep", mirrorValue: "reject", fromDevice: "dev_laptop",
+                           entrySeq: 1, entryStamp: stamp, entryBaseRev: 0, masterRev: 1,
+                           reason: "Kept on base, rejected on laptop."),
+            NeedsALookItem(id: "nal_rating", libraryId: libId, clipId: record.id, field: .rating,
+                           masterValue: "3", mirrorValue: "5", fromDevice: "dev_laptop",
+                           entrySeq: 2, entryStamp: stamp, entryBaseRev: 0, masterRev: 1,
+                           reason: "Rated 3 on base, 5 on laptop.")
+        ])
+        try FileIO.writeAtomically(try FileIO.encoder.encode(conflicts), to: VaultNeedsALook.needsALookURL(in: mirror))
+
+        let deletes = PendingDeleteList(requests: [
+            DeleteRequest(id: "del_keep", libraryId: libId, clipId: record.id, fromDevice: "dev_laptop", entrySeq: 3, stamp: stamp, reason: "Duplicate"),
+            DeleteRequest(id: "del_trash", libraryId: libId, clipId: record.id, fromDevice: "dev_laptop", entrySeq: 4, stamp: stamp, reason: "Out of focus")
+        ])
+        try FileIO.writeAtomically(try FileIO.encoder.encode(deletes), to: VaultNeedsALook.pendingDeletesURL(in: mirror))
+
+        XCTAssertEqual(VaultNeedsALook.count(in: mirror), 4)
+        XCTAssertFalse(VaultNeedsALook.isMasterLocation(mirror))
+
+        // Keep base for review conflict.
+        try VaultNeedsALook.resolveConflict(id: "nal_review", takeMirror: false, in: mirror)
+        XCTAssertEqual(try mirror.record(record.id)?.review?.decision, .keep)
+        XCTAssertEqual(try VaultNeedsALook.loadConflicts(in: mirror).map(\.id), ["nal_rating"])
+
+        // Take mirror for rating conflict.
+        try VaultNeedsALook.resolveConflict(id: "nal_rating", takeMirror: true, in: mirror)
+        XCTAssertEqual(try mirror.record(record.id)?.rating, 5)
+        XCTAssertTrue(try VaultNeedsALook.loadConflicts(in: mirror).isEmpty)
+
+        // Keep on first delete request: file stays untouched.
+        try VaultNeedsALook.resolveDelete(id: "del_keep", delete: false, in: mirror)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: media.path))
+        XCTAssertEqual(try VaultNeedsALook.loadDeleteRequests(in: mirror).map(\.id), ["del_trash"])
+
+        // Delete on second request (non-master mirror): moves copy and sidecar to Trash.
+        try VaultNeedsALook.resolveDelete(id: "del_trash", delete: true, in: mirror)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: media.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sidecar.path))
+        XCTAssertTrue(try VaultNeedsALook.loadDeleteRequests(in: mirror).isEmpty)
+        XCTAssertEqual(VaultNeedsALook.count(in: mirror), 0)
+
+        // 2. On a master location: delete MUST be refused and the file must stay untouched.
+        let masterLib = Library(root: scratch.appendingPathComponent("MasterOverlay", isDirectory: true))
+        let masterInfo = try masterLib.label(.overlay, name: "Overlay")
+        try masterLib.saveLocations(LocationRegistry(locations: [
+            VaultLocation(name: "Master SSD", kind: .volume, role: .master, root: masterLib.root.path, addOnly: false)
+        ]))
+        let masterMedia = masterLib.root.appendingPathComponent("Found/clip.mov")
+        try FileManager.default.createDirectory(at: masterMedia.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("master-bytes".utf8).write(to: masterMedia)
+        var masterRec = ClipRecord(id: "fg1-masterclip00000000000001",
+                                   source: .init(root: masterLib.root.path, relativePath: "Found/clip.mov", byteSize: 12, modified: Date()))
+        masterRec.library = .init(relativePath: "Found/clip.mov", copiedAt: Date())
+        try masterLib.save(masterRec, sidecar: false)
+        let masterDeletes = PendingDeleteList(requests: [
+            DeleteRequest(id: "del_master", libraryId: masterInfo.id ?? "", clipId: masterRec.id, fromDevice: "dev_laptop", entrySeq: 1, stamp: stamp, reason: "Try delete")
+        ])
+        try FileIO.writeAtomically(try FileIO.encoder.encode(masterDeletes), to: VaultNeedsALook.pendingDeletesURL(in: masterLib))
+
+        XCTAssertTrue(VaultNeedsALook.isMasterLocation(masterLib))
+        XCTAssertThrowsError(try VaultNeedsALook.resolveDelete(id: "del_master", delete: true, in: masterLib)) { err in
+            XCTAssertTrue(err.localizedDescription.lowercased().contains("master"), "Expected plain master protection message: \(err.localizedDescription)")
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: masterMedia.path), "Master file must never be deleted")
+        // Keep still dismisses the request cleanly.
+        try VaultNeedsALook.resolveDelete(id: "del_master", delete: false, in: masterLib)
+        XCTAssertTrue(try VaultNeedsALook.loadDeleteRequests(in: masterLib).isEmpty)
+    }
 }
 
 /// Pairing codes cancelled on the base, and a saved upload queue read without making one.

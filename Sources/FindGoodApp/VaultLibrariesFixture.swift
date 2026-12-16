@@ -15,10 +15,31 @@ final class VaultLibrariesFixture: VaultLibrariesSource {
     var whereabouts: Whereabouts
     var canRefine = true
     private(set) var libraries: [VaultLibrarySummary]
+    private var sampleNeedsALook: [String: VaultNeedsALookBundle] = [:]
 
     init(raidOnline: Bool = true, signedIn: Bool = true, googleDriveReady: Bool = true, whereabouts: Whereabouts = .threeRoutes, empty: Bool = false) {
         self.raidOnline = raidOnline; self.signedIn = signedIn; self.googleDriveReady = googleDriveReady; self.whereabouts = whereabouts
         libraries = empty ? [] : Self.libraries(raidOnline: raidOnline)
+        if !empty, let first = libraries.first {
+            sampleNeedsALook[first.id] = Self.defaultNeedsALook()
+        }
+    }
+
+    static func defaultNeedsALook() -> VaultNeedsALookBundle {
+        VaultNeedsALookBundle(
+            conflicts: [
+                .init(id: "nal_1", clipId: "fg1-a380", clipName: "IMG_7513.MOV", field: .review,
+                      baseValue: "Keep", mirrorValue: "Reject", fromDevice: "Simon's MacBook Pro",
+                      reason: "Kept on the base, rejected on Simon's MacBook Pro.", createdAt: Date().addingTimeInterval(-3600)),
+                .init(id: "nal_2", clipId: "fg1-lounge", clipName: "DJI_0042.MP4", field: .rating,
+                      baseValue: "4 ★", mirrorValue: "2 ★", fromDevice: "Simon's MacBook Pro",
+                      reason: "Rated differently on the base and on Simon's MacBook Pro.", createdAt: Date().addingTimeInterval(-7200)),
+            ],
+            deletes: [
+                .init(id: "del_1", clipId: "fg1-blur", clipName: "IMG_7520.MOV", fromDevice: "Simon's MacBook Pro",
+                      reason: "Out of focus", requestedAt: Date().addingTimeInterval(-5400), onMasterLocation: false),
+            ]
+        )
     }
 
     static let flightFormula = OrgRef(id: "org_flightformula", name: "Flight Formula")
@@ -47,7 +68,7 @@ final class VaultLibrariesFixture: VaultLibrariesSource {
                     .init(location: travel, online: true, holds: .bytes(1_900 * gb)),
                     .init(location: drive, online: true, holds: .backup(done: 4_200 * gb, total: 13 * tb)),
                 ],
-                brief: .aviation, formerNames: ["B-Roll"]),
+                brief: .aviation, formerNames: ["B-Roll"], needsALookCount: 3),
             VaultLibrarySummary(
                 id: "lib_flightformulaoverlay0000", name: "Flight Formula Overlay", org: flightFormula, kind: .foundOnline,
                 total: .init(count: 1_132, seconds: nil, bytes: 148 * gb),
@@ -143,6 +164,26 @@ final class VaultLibrariesFixture: VaultLibrariesSource {
     }
 
     func get(_ route: VaultRoute, clipId: String) async throws {}
+
+    func needsALook(_ libraryId: String) async throws -> VaultNeedsALookBundle {
+        sampleNeedsALook[libraryId] ?? VaultNeedsALookBundle()
+    }
+
+    func resolveConflict(_ libraryId: String, itemId: String, takeMirror: Bool) async throws {
+        sampleNeedsALook[libraryId]?.conflicts.removeAll { $0.id == itemId }
+        updateNeedsALookCount(libraryId)
+    }
+
+    func resolveDelete(_ libraryId: String, requestId: String, delete: Bool) async throws {
+        sampleNeedsALook[libraryId]?.deletes.removeAll { $0.id == requestId }
+        updateNeedsALookCount(libraryId)
+    }
+
+    private func updateNeedsALookCount(_ libraryId: String) {
+        guard let i = libraries.firstIndex(where: { $0.id == libraryId }) else { return }
+        let b = sampleNeedsALook[libraryId] ?? VaultNeedsALookBundle()
+        libraries[i].needsALookCount = b.conflicts.count + b.deletes.count
+    }
 
     func refine(_ draft: BriefDraft, words: String, library: String) async throws -> BriefDraft { draft }
 }
