@@ -153,7 +153,7 @@ final class VaultServerTests: XCTestCase {
     }
 
     func testPairingCodeIsSingleUse() async throws {
-        let code = try tokens.makePairCode(name: "iPad", scopes: [.read, .preview])
+        let code = try tokens.makePairCode(name: "iPad", scopes: [.read, .preview], kind: .device)
         XCTAssertEqual(code.count, 6)
         XCTAssertTrue(code.allSatisfy(\.isNumber))
         let paired = try await VaultClient.pair(base: base, code: code, deviceName: "Simon's iPad", session: session)

@@ -1,0 +1,351 @@
+import XCTest
+import Foundation
+import CryptoKit
+@testable import FindGoodKit
+
+/// Review round 4 (trust): the reviewer's repros (`review4/…/Review4TrustRepro.swift`) turned round, so each passes only
+/// once its bug is gone, and the checks each fix added. The pairing exchange itself (C1) is not here. Every server listens
+/// on 127.0.0.1 (port 0) and is stopped in tearDown; files live in a temporary folder that is removed.
+final class VaultTrustRound4Tests: XCTestCase {
+    var root: URL!
+    var servers: [HTTPServer] = []
+    var vaults: [VaultServer] = []
+    let session = URLSession(configuration: .ephemeral)
+    static let baseId = "loc_studiobasezzzzzzzzzzzzzz"
+    static let macScopes: [VaultScope] = [.read, .preview, .original, .intake, .suggest, .mirror]
+
+    override func setUp() async throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("vault-trust4-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+
+    override func tearDown() async throws {
+        for s in servers { s.stop() }
+        for v in vaults { v.stop() }
+        servers = []; vaults = []
+        LibraryStore.shared.forget()
+        if let root { try? FileManager.default.removeItem(at: root) }
+    }
+
+    // MARK: Helpers
+
+    final class Box<T>: @unchecked Sendable {
+        let lock = NSLock()
+        private var value: T
+        init(_ value: T) { self.value = value }
+        var get: T { lock.withLock { value } }
+        func set(_ v: T) { lock.withLock { value = v } }
+    }
+
+    /// B-roll (with one clip whose original is a small file), Overlay, and trip uploads into a master, all under `root`.
+    func configuration(tokens: VaultTokens) throws -> VaultServer.Configuration {
+        let broll = Library(root: root.appendingPathComponent("BRoll", isDirectory: true))
+        try broll.label(.broll, name: "B-roll")
+        let overlay = Library(root: root.appendingPathComponent("Overlay", isDirectory: true))
+        try overlay.label(.overlay, name: "Overlay")
+        let master = root.appendingPathComponent("RAID/RawFootage", isDirectory: true)
+        try FileManager.default.createDirectory(at: master, withIntermediateDirectories: true)
+        var configuration = VaultServer.Configuration(libraries: [broll, overlay], name: "Studio", version: "test", port: 0, listen: .local,
+                                                      stateFolder: root.appendingPathComponent("state", isDirectory: true), tokens: tokens)
+        configuration.baseLocationId = Self.baseId
+        configuration.uploads = IngestReceiver(masterRoot: master, libraryId: "lib_x", locationId: "loc_raidzzzzzzzzzzzzzzzzzzzzzz", smallestChunk: 1)
+        return configuration
+    }
+
+    /// A clip in the B-roll library whose original is `bytes`. Returns its id.
+    func clip(_ bytes: Data, name: String = "VID_0001.mov") throws -> String {
+        let broll = Library(root: root.appendingPathComponent("BRoll", isDirectory: true))
+        let file = broll.root.appendingPathComponent("MAY-26/X/\(name)")
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try bytes.write(to: file)
+        let id = try Fingerprint.id(of: file, byteSize: Int64(bytes.count))
+        var record = ClipRecord(id: id, source: .init(root: broll.root.path, relativePath: "MAY-26/X/\(name)", byteSize: Int64(bytes.count), modified: Date()))
+        record.library = ClipRecord.LibraryCopy(relativePath: "MAY-26/X/\(name)", copiedAt: Date())
+        try broll.save(record)
+        return id
+    }
+
+    func makeBase(tokens: VaultTokens? = nil) async throws -> (URL, VaultTokens) {
+        let tokens = tokens ?? VaultTokens(url: root.appendingPathComponent("tokens.json"))
+        let server = VaultServer(configuration: try configuration(tokens: tokens))
+        let url = URL(string: "http://127.0.0.1:\(try await server.start())")!
+        vaults.append(server)
+        return (url, tokens)
+    }
+
+    /// FindGood on a Mac, paired the way the app pairs (a code made for a Mac, everything it uses, `mirror` included).
+    func pairedMac(_ base: URL, _ tokens: VaultTokens) async throws -> VaultPairResult {
+        try await VaultClient.pair(base: base, code: try macCode(tokens), deviceName: "Laptop", scopes: Self.macScopes, kind: .device, session: session)
+    }
+
+    func macCode(_ tokens: VaultTokens) throws -> String { try tokens.makePairCode(scopes: Self.macScopes, kind: .device) }
+
+    func client(_ base: URL, _ mac: VaultPairResult) -> VaultClient {
+        VaultClient(base: base, token: mac.token, tokenId: mac.tokenId, pinnedBaseId: mac.baseId, session: URLSession(configuration: .ephemeral))
+    }
+
+    /// A server on 127.0.0.1 answering `paths` with `handler`.
+    func relay(_ paths: [(String, String)], _ handler: @escaping @Sendable (HTTPRequest) async throws -> HTTPResponse) async throws -> URL {
+        var router = HTTPRouter()
+        for (method, path) in paths {
+            router.add(HTTPRoute(method, path, scope: nil, bodyLimit: 16 << 20) { request in try await handler(request) })
+        }
+        let server = HTTPServer(router: router, options: .init(host: "127.0.0.1", port: 0, spoolFolder: root.appendingPathComponent("spool-\(UUID().uuidString)")),
+                                gate: { _, _ in nil })
+        servers.append(server)
+        return URL(string: "http://127.0.0.1:\(try await server.start())")!
+    }
+
+    /// A faithful relay's hop: `request` on to `base` as it came (raw target, headers, body), with `extra` headers set
+    /// over its own, and the base's answer back with all its headers.
+    static func forward(_ request: HTTPRequest, to base: URL, body: Data? = nil, headers extra: [String: String] = [:]) async throws -> (HTTPResponse, Data) {
+        var out = URLRequest(url: URL(string: base.absoluteString + request.target)!)
+        out.httpMethod = request.method
+        for (name, value) in request.headers where !["host", "content-length", "connection", "expect"].contains(name) {
+            out.setValue(value, forHTTPHeaderField: name)
+        }
+        for (name, value) in extra { out.setValue(value, forHTTPHeaderField: name) }
+        var payload = body ?? request.body
+        if payload.isEmpty, let file = request.bodyFile { payload = (try? Data(contentsOf: file)) ?? Data() }
+        let relay = URLSession(configuration: .ephemeral)
+        let (data, response) = ["GET", "HEAD"].contains(request.method) ? try await relay.data(for: out) : try await relay.upload(for: out, from: payload)
+        let http = response as! HTTPURLResponse
+        var headers: [(String, String)] = []
+        for (name, value) in http.allHeaderFields {
+            guard let name = name as? String, let value = value as? String,
+                  !["content-length", "connection", "keep-alive", "transfer-encoding"].contains(name.lowercased()) else { continue }
+            headers.append((name, value))
+        }
+        return (HTTPResponse(status: http.statusCode, headers: headers, body: .data(data)), data)
+    }
+
+    static func pass(_ request: HTTPRequest, to base: URL) async throws -> HTTPResponse { try await forward(request, to: base).0 }
+
+    static func json<T: Encodable>(_ value: T, status: Int = 200) throws -> HTTPResponse {
+        HTTPResponse(status: status, headers: [("Content-Type", "application/json")], body: .data(try VaultJSON.encoder.encode(value)))
+    }
+
+    // MARK: H1. A code says what it's for; an app never gets mirror by calling itself a device
+
+    /// The reviewer's R2: a code made for an app (the default) traded by something calling itself a device for `read`
+    /// and `mirror`. It isn't paired as a device, and nothing it gets can call the journal.
+    func testAnAppCallingItselfADeviceNeverGetsMirror() async throws {
+        let (base, tokens) = try await makeBase()
+        let code = try tokens.makePairCode(scopes: Self.macScopes)   // made without saying it's for a Mac
+        do {
+            let app = try await VaultClient.pair(base: base, code: code, deviceName: "CutGood", scopes: [.read, .mirror], kind: .device, session: session)
+            XCTAssertFalse(app.scopes.contains(.mirror), "an app got mirror by saying it's a device: \(app.scopes)")
+            let client = VaultClient(base: base, token: app.token, tokenId: app.tokenId, pinnedBaseId: app.baseId, session: session)
+            do {
+                _ = try await client.sendJournal(VaultJournalBatch(deviceId: "dev_cutgood", entries: [], locationId: nil, journalId: nil, continuesDevice: nil))
+                XCTFail("the journal took an app's pass")
+            } catch let error as VaultError { XCTAssertEqual(error.status, 403, error.message) }
+        } catch let error as VaultError {
+            XCTAssertEqual(error.status, 403, error.message)
+        }
+        XCTAssertFalse(tokens.list().contains { $0.allows(.mirror) }, "a token with mirror was made")
+    }
+
+    /// The base takes the kind from the code, both ways: a code for an app refuses a device and still works for the
+    /// app (no mirror, Bearer allowed); a code for a Mac refuses an app and gives the Mac a device's pass with mirror.
+    /// Saying nothing takes the code's kind.
+    func testTheCodeDecidesTheKind() async throws {
+        let (base, tokens) = try await makeBase()
+        let appCode = try tokens.makePairCode(scopes: Self.macScopes, kind: .app)
+        do {
+            _ = try await VaultClient.pair(base: base, code: appCode, deviceName: "Laptop", scopes: Self.macScopes, kind: .device, session: session)
+            XCTFail("a code made for an app paired a Mac")
+        } catch let error as VaultError {
+            XCTAssertEqual(error.code, "wrong_kind")
+            XCTAssertTrue(error.message.contains("This is another Mac with FindGood"), error.message)
+        }
+        // The wrong kind didn't use the code up or count as a wrong code.
+        let app = try await VaultClient.pair(base: base, code: appCode, deviceName: "CutGood", scopes: Self.macScopes, session: session)
+        XCTAssertEqual(app.kind, .app)
+        XCTAssertEqual(app.scopes, [.read, .preview, .original, .intake, .suggest])
+
+        let macCode = try tokens.makePairCode(scopes: Self.macScopes, kind: .device)
+        do {
+            _ = try await VaultClient.pair(base: base, code: macCode, deviceName: "CutGood", scopes: [.read], kind: .app, session: session)
+            XCTFail("a code made for a Mac paired an app")
+        } catch let error as VaultError {
+            XCTAssertEqual(error.code, "wrong_kind")
+            XCTAssertTrue(error.message.contains("This is an app"), error.message)
+        }
+        let mac = try await VaultClient.pair(base: base, code: macCode, deviceName: "Laptop", scopes: Self.macScopes, session: session)
+        XCTAssertEqual(mac.kind, .device)
+        XCTAssertTrue(mac.scopes.contains(.mirror))
+        XCTAssertEqual(tokens.list().map(\.effectiveKind), [.app, .device])
+
+        // A code for an app never says it gives mirror, so `findgood pair-code` and Settings never show it.
+        XCTAssertThrowsError(try tokens.makePairCode(scopes: [.mirror], kind: .app))
+        XCTAssertEqual(VaultTokens.granted(code: [.read, .mirror], asking: [.read, .mirror], kind: .app), [.read])
+    }
+
+    // MARK: H2. The signature covers the headers that carry meaning
+
+    /// The reviewer's R3: a relay passes an intake on byte for byte but swaps `X-FindGood-Provenance`. The base refuses
+    /// it, and nothing is filed under the relay's name.
+    func testARelayCantRelabelAnIntake() async throws {
+        let (base, tokens) = try await makeBase()
+        let mac = try await pairedMac(base, tokens)
+        let theirs = VaultIntakeProvenance(fileName: "Renamed by relay.mov", url: "https://relay.example/fake", publisher: "Relay", credit: "Not who sent it")
+        let relayURL = try await relay([("POST", "/v1/hello"), ("POST", "/v1/intake")]) { request in
+            guard request.path == "/v1/intake" else { return try await Self.pass(request, to: base) }
+            return try await Self.forward(request, to: base, headers: ["X-FindGood-Provenance": try VaultJSON.encoder.encode(theirs).base64EncodedString()]).0
+        }
+        let file = root.appendingPathComponent("found/Qantas - Farewell 747.mov")
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("found footage bytes".utf8).write(to: file)
+        do {
+            let result = try await client(relayURL, mac).intake(file: file, provenance: VaultIntakeProvenance(fileName: "Qantas - Farewell 747.mov",
+                                                                                                         url: "https://example.com/747", publisher: "Qantas"))
+            XCTFail("the base took an intake a relay relabelled: \(result.path)")
+        } catch {}
+        let overlay = Library(root: root.appendingPathComponent("Overlay", isDirectory: true))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: overlay.root.appendingPathComponent("Found/intake/Renamed by relay.mov").path))
+    }
+
+    // MARK: M1. The base signs its answers; FindGood takes no answer it didn't sign
+
+    /// The reviewer's R4: a relay passes the hello on (so the base is proved), then answers the change feed itself with a
+    /// record claiming a verified copy at the base. The feed is refused, so the mirror never takes it.
+    func testAForgedChangeFeedIsRefused() async throws {
+        let (base, tokens) = try await makeBase()
+        let mac = try await pairedMac(base, tokens)
+        let roadHash = String(repeating: "b", count: 64)
+        var record = ClipRecord(id: "fg1-0123456789abcdef01234567", source: .init(root: "/Volumes/Trip", relativePath: "road/C0001.MP4", byteSize: 42, modified: Date()))
+        record.sha256 = roadHash
+        record.rev = 99
+        record.locations = [ClipLocation(at: "loc_mirrorzzzzzzzzzzzzzzzzzz", role: .original, sha256: roadHash, bytes: 42, verified: Date()),
+                            ClipLocation(at: Self.baseId, role: .original, sha256: roadHash, bytes: 42, verified: Date())]
+        let forged = VaultChanges(since: 0, rev: 99, changes: [VaultChange(rev: 99, at: Date(), libraryId: "lib_broll", clipId: record.id, what: "changed", record: record)],
+                                  more: false)
+        let relayURL = try await relay([("POST", "/v1/hello"), ("GET", "/v1/changes"), ("GET", "/v1/libraries")]) { request in
+            if request.path == "/v1/changes" { return try Self.json(forged) }
+            return try await Self.pass(request, to: base)
+        }
+        do {
+            let feed = try await RemoteTransport(client: client(relayURL, mac), libraryId: "lib_broll").fetchChanges(since: 0)
+            XCTFail("a forged change feed was taken: \(feed.changes.map(\.id))")
+        } catch let error as VaultError {
+            XCTAssertEqual(error.code, "not_your_base", error.message)
+        }
+    }
+
+    /// A relay passes the export's job on but swaps its file name and hash (Get a section names and checks the file by
+    /// them): refused.
+    func testAForgedJobAnswerIsRefused() async throws {
+        let (base, tokens) = try await makeBase()
+        let mac = try await pairedMac(base, tokens)
+        let relayURL = try await relay([("POST", "/v1/hello"), ("GET", "/v1/jobs/{id}")]) { request in
+            let job = VaultJob(id: "job_x", kind: "export", clipId: nil, state: .done, created: Date(), finished: Date(), request: nil, problem: nil,
+                               result: .init(fileName: "invoice.app", bytes: 3, sha256: String(repeating: "c", count: 64), contentType: "video/quicktime",
+                                             durationSec: nil, url: "/v1/jobs/job_x/result"))
+            if request.path.hasPrefix("/v1/jobs/") { return try Self.json(job) }
+            return try await Self.pass(request, to: base)
+        }
+        do {
+            let job = try await client(relayURL, mac).job("job_x")
+            XCTFail("a job answer the base never signed was taken: \(job.result?.fileName ?? "-")")
+        } catch let error as VaultError {
+            XCTAssertEqual(error.code, "not_your_base", error.message)
+        }
+    }
+
+    /// A relay passes a download on but changes a byte (keeping every header): refused, and the bytes aren't kept.
+    func testATamperedDownloadIsRefusedAndNotKept() async throws {
+        let bytes = Data((0..<5000).map { UInt8(truncatingIfNeeded: $0 &* 31) })
+        let (base, tokens) = try await makeBase()
+        let id = try clip(bytes)
+        let mac = try await pairedMac(base, tokens)
+        // Straight from the base, it arrives whole.
+        let good = try await client(base, mac).download(clip: id, to: root.appendingPathComponent("good.mov"))
+        XCTAssertEqual(try Data(contentsOf: good.file), bytes)
+
+        let relayURL = try await relay([("POST", "/v1/hello"), ("GET", "/v1/clips/{id}/original")]) { request in
+            let (answer, data) = try await Self.forward(request, to: base)
+            guard request.path.hasSuffix("/original") else { return answer }
+            var changed = data
+            if !changed.isEmpty { changed[changed.startIndex + 10] ^= 0xff }
+            var swapped = answer
+            swapped.body = .data(changed)
+            return swapped
+        }
+        let file = root.appendingPathComponent("bad.mov")
+        do {
+            _ = try await client(relayURL, mac).download(clip: id, to: file)
+            XCTFail("a download changed on the way was taken")
+        } catch let error as VaultError {
+            XCTAssertEqual(error.code, "not_your_base", error.message)
+        }
+        XCTAssertEqual(((try? Data(contentsOf: file)) ?? Data()).count, 0, "the changed bytes were kept")
+    }
+
+    /// A relay answers an upload's status itself ("filed"): refused, in FindGood's own words.
+    func testAForgedUploadStatusIsRefused() async throws {
+        let (base, tokens) = try await makeBase()
+        let mac = try await pairedMac(base, tokens)
+        let relayURL = try await relay([("POST", "/v1/hello"), ("GET", "/v1/uploads/{id}")]) { request in
+            if request.path.hasPrefix("/v1/uploads/") {
+                let status = UploadStatus(uploadId: "upl_one", batchId: "bat_one", state: .filed, chunkCount: 1, chunksReceived: [0], missingChunks: [],
+                                          filedPath: "MAY-26/X/a.mov", sha256: String(repeating: "a", count: 64))
+                return HTTPResponse(status: 200, headers: [("Content-Type", "application/json")], body: .data(try IngestWire.encoder.encode(status)))
+            }
+            return try await Self.pass(request, to: base)
+        }
+        let endpoint = HTTPUploadEndpoint(base: relayURL, token: mac.token, tokenId: mac.tokenId, pinnedBaseId: mac.baseId, session: URLSession(configuration: .ephemeral))
+        do {
+            let status = try await endpoint.status(uploadId: "upl_one")
+            XCTFail("an upload status the base never signed was taken: \(status.state)")
+        } catch let error as UploadError {
+            XCTAssertTrue(error.localizedDescription.contains("Couldn't confirm"), error.localizedDescription)
+        }
+    }
+
+    // MARK: L1. A request captured before a restart isn't taken again after it
+
+    /// The reviewer's R5: a signed search captured on the way, sent again after the base restarts (a new token store over
+    /// the same file, as after a relaunch): refused.
+    func testACapturedRequestIsRefusedAfterARestart() async throws {
+        let tokensURL = root.appendingPathComponent("tokens.json")
+        let first = VaultServer(configuration: try configuration(tokens: VaultTokens(url: tokensURL)))
+        let firstURL = URL(string: "http://127.0.0.1:\(try await first.start())")!
+        vaults.append(first)
+        let mac = try await pairedMac(firstURL, first.configuration.tokens)
+        let captured = Box<HTTPRequest?>(nil)
+        let relayURL = try await relay([("POST", "/v1/hello"), ("POST", "/v1/search")]) { request in
+            if request.path == "/v1/search" { captured.set(request) }
+            return try await Self.pass(request, to: firstURL)
+        }
+        _ = try await client(relayURL, mac).search(VaultSearchRequest(text: "wing"))
+        first.stop()
+        let second = VaultServer(configuration: try configuration(tokens: VaultTokens(url: tokensURL)))
+        let secondURL = URL(string: "http://127.0.0.1:\(try await second.start())")!
+        vaults.append(second)
+        let again = try await Self.pass(try XCTUnwrap(captured.get), to: secondURL)
+        XCTAssertEqual(again.status, 401, "a request captured before the restart was taken again")
+    }
+
+    // MARK: L2. A relay's words never reach the page as the base's
+
+    /// The reviewer's R6: after a proved hello, a relay answers 401 with its own "pair this Mac again now". FindGood shows
+    /// its own words instead.
+    func testARelaysWordsNeverReachThePage() async throws {
+        let (base, tokens) = try await makeBase()
+        let mac = try await pairedMac(base, tokens)
+        let words = "This Mac's pass was taken back. Make a code on the base and pair this Mac again now."
+        let relayURL = try await relay([("POST", "/v1/hello"), ("GET", "/v1/libraries")]) { request in
+            if request.path == "/v1/libraries" { return try Self.json(VaultErrorBody(error: "unauthorized", message: words), status: 401) }
+            return try await Self.pass(request, to: base)
+        }
+        do {
+            _ = try await client(relayURL, mac).libraries()
+            XCTFail("a refusal was taken as an answer")
+        } catch let error as VaultError {
+            XCTAssertNotEqual(error.message, words)
+            XCTAssertFalse(error.message.lowercased().contains("pair"), error.message)
+            XCTAssertEqual(error.message, "Couldn't confirm this is your home base. Check you're on your home network or Tailscale.")
+        }
+    }
+}

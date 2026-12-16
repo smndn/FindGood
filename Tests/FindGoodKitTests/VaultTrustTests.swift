@@ -33,7 +33,7 @@ final class VaultTrustTests: XCTestCase {
     // MARK: Pairing names the base, and the client keeps to it
 
     func testPairingSaysTheBaseIdAndAClientProvesTheBaseBeforeSendingItsToken() async throws {
-        let code = try tokens.makePairCode(scopes: [.read, .preview])
+        let code = try tokens.makePairCode(scopes: [.read, .preview], kind: .device)
         let paired = try await VaultClient.pair(base: base, code: code, deviceName: "Laptop", session: session)
         XCTAssertEqual(paired.baseId, "loc_studiobasezzzzzzzzzzzzzz")
 

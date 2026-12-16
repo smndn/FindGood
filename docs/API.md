@@ -38,9 +38,12 @@ two ways:
   agent). A FindGood device's token (`kind: device`) is **never** taken as Bearer (401), because anyone who saw it on
   the network could then sign receipts with it.
 
-Each token has a kind. `findgood tokens add` makes `app` tokens (`--kind device` for one that must sign); pairing makes
-`device` tokens (an app pairing may ask for `app`, and then never gets `mirror`). A token made before kinds existed has
-none and counts as `device`: an outside tool that used such a token as Bearer needs a new `app` token.
+Each token has a kind. `findgood tokens add` makes `app` tokens (`--kind device` for one that must sign). A pairing
+makes the kind its code was made for: Settings › Home base › Add a Device asks ("This is another Mac with FindGood" makes
+a `device` code, "This is an app: CutGood, PilotGood, an agent" an `app` code), and so does `findgood pair-code --for
+mac|app`. The base takes the kind from the code, never from the request; an `app` token never gets `mirror`. A token made
+before kinds existed has none and counts as `device`: an outside tool that used such a token as Bearer needs a new `app`
+token.
 
 **CutGood** (and PilotGood, agents) use an `app` token with Bearer until they adopt signing; send it only over Tailscale
 or on the base itself (it crosses the network in plain HTTP). Signing is a few lines (below) and then the token never
@@ -65,15 +68,17 @@ findgood tokens add --name "CutGood on the Air" --scopes read,preview,original [
 findgood tokens list
 findgood tokens revoke <id or name>
 findgood tokens rebind <id or name> [--location loc_…] [--device dev_…|any]
-findgood pair-code --scopes read,preview --name "iPad"     # 6 digits, 10 minutes, one use
+findgood pair-code --for app --scopes read,preview --name "CutGood"   # 6 digits, 10 minutes, one use; --for mac|app
 ```
 
 A device without a token pairs with a code shown on the base ([Pairing](#pairing), below): the code and the new token
 never cross the network. A code works once. Ten wrong codes in a row cancel every waiting code. `scopes` is what the
 device asks for: it gets those the code allows. Asking for nothing in particular gets everything the code allows
-**except `mirror`**, which only a device that names it gets: Settings › Home base › Add a Device makes codes that allow
-`mirror`, FindGood on a Mac asks for it, and an app like CutGood pairing with the same code doesn't (an `app` pairing
-never gets it). `baseId` is the base's own id: keep it, and trust no other base with the token.
+**except `mirror`**, which only a device that names it gets, and only with a code made for a Mac: Add a Device's code
+for a Mac allows `mirror` and FindGood on a Mac asks for it; a code for an app never gives it. `kind` in the request is
+what the device says it is: a request that says another kind than the code was made for is refused (`403 wrong_kind`,
+in plain words) without using the code up, and without it the token is the code's kind. `baseId` is the base's own id:
+keep it, and trust no other base with the token.
 
 A token speaks for one Mac and one mirror drive: the first journal it sends binds it to that batch's `deviceId`, and the
 first naming a drive binds it to that `locationId` (`findgood tokens list` shows both). `findgood tokens rebind` moves or
@@ -426,8 +431,9 @@ The code and the new token never cross the network (`VaultPairing`). With C = SH
 exactly that for a waiting code):
 
 1. The device sends `POST /v1/pair {nonce, codeProof, deviceName?, scopes?, kind?}`: `nonce` 64 hex from 32 random
-   bytes, `kind` `device` (default) or `app`, and `codeProof` = hex HMAC-SHA256(C, `findgood-pair-v2 request` `\n` nonce
-   `\n` kind `\n` scopes `\n` deviceName), where scopes is the sorted list joined by commas, or `*` when not given.
+   bytes, `kind` what the device is (`device` or `app`; left out, the code decides), and `codeProof` = hex
+   HMAC-SHA256(C, `findgood-pair-v2 request` `\n` nonce `\n` kind (`device` when left out) `\n` scopes `\n` deviceName),
+   where scopes is the sorted list joined by commas, or `*` when not given.
 2. The base finds the waiting code whose C makes that proof (a wrong one counts toward the ten that cancel every code:
    `403`, then `429`), makes the token, and answers `201 {tokenId, name, scopes, kind, base, baseId, nonce, sealedToken,
    proof}`. With the transcript T = `findgood-pair-v2` `\n` device nonce `\n` base nonce `\n` baseId `\n` tokenId `\n`

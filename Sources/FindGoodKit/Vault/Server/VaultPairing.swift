@@ -88,7 +88,10 @@ public struct VaultPairRequest: Codable, Equatable, Sendable {
     /// The scopes the device wants (`VaultTokens.granted`): nil takes what the code allows, but never `mirror`, which
     /// only a device that asks for it by name gets.
     public var scopes: [VaultScope]?
-    /// `device` (FindGood on a Mac: every request signed) or `app` (may also send its token as Bearer). Default `device`.
+    /// What the device says it is: `device` (FindGood on a Mac: every request signed) or `app` (may also send its token
+    /// as Bearer). The base never takes the kind from here: the token is the kind the code was made for, and a request
+    /// that says another is refused (`wrong_kind`). Nil: whatever the code was made for. (`codeProof` covers it as
+    /// `device` when nil.)
     public var kind: VaultTokens.Kind?
     public init(nonce: String, codeProof: String, deviceName: String? = nil, scopes: [VaultScope]? = nil, kind: VaultTokens.Kind? = nil) {
         self.nonce = nonce; self.codeProof = codeProof; self.deviceName = deviceName; self.scopes = scopes; self.kind = kind

@@ -202,10 +202,10 @@ final class VaultBaseSafetyTests: XCTestCase {
         XCTAssertEqual(app.scopes, [.read, .preview, .original, .intake, .suggest])
         XCTAssertFalse(app.allows(.mirror))
         // FindGood on a Mac asks for it by name.
-        let mac = try tokens.pair(code: try tokens.makePairCode(scopes: all), deviceName: "Laptop", asking: all).token
+        let mac = try tokens.pair(code: try tokens.makePairCode(scopes: all, kind: .device), deviceName: "Laptop", asking: all).token
         XCTAssertTrue(mac.allows(.mirror))
         // Never more than the code allows.
-        let narrow = try tokens.pair(code: try tokens.makePairCode(scopes: [.read, .preview]), deviceName: "iPad", asking: all).token
+        let narrow = try tokens.pair(code: try tokens.makePairCode(scopes: [.read, .preview], kind: .device), deviceName: "iPad", asking: all).token
         XCTAssertEqual(narrow.scopes, [.read, .preview])
         let code = try tokens.makePairCode(scopes: [.read])
         XCTAssertThrowsError(try tokens.pair(code: code, deviceName: "x", asking: [.mirror]))

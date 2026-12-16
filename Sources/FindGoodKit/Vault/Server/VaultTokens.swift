@@ -89,6 +89,10 @@ public final class VaultTokens: @unchecked Sendable {
         var name: String
         var scopes: [VaultScope]
         var expires: Date
+        /// Who the code is for, said when it was made: only a code made for a Mac (`device`) makes a device's token and
+        /// can give `mirror`. Nil (a code from before codes said) counts as an app's.
+        var kind: Kind?
+        var effectiveKind: Kind { kind ?? .app }
     }
 
     struct File: Codable, Equatable {
@@ -355,14 +359,19 @@ public final class VaultTokens: @unchecked Sendable {
     // MARK: Pairing
 
     /// A 6-digit code, shown on the base, that a device trades once (within 10 minutes) for a token with these scopes.
-    public func makePairCode(name: String = "Paired device", scopes: [VaultScope], now: Date = Date()) throws -> String {
+    /// `kind` says who it's for, and decides the token's kind: `device` (another Mac with FindGood: it signs every
+    /// request and may get `mirror`) or `app` (CutGood, PilotGood, an agent: never `mirror`). The base decides it here,
+    /// never from what the device says when it pairs.
+    public func makePairCode(name: String = "Paired device", scopes: [VaultScope], kind: Kind = .app, now: Date = Date()) throws -> String {
         guard !scopes.isEmpty else { throw VaultError.badRequest("Give the code at least one scope.") }
+        let scopes = kind == .app ? Array(Set(scopes).subtracting([.mirror])).sorted() : Array(Set(scopes)).sorted()
+        guard !scopes.isEmpty else { throw VaultError.badRequest("A code for an app can't give mirror alone: mirror is for FindGood on Simon's Macs.") }
         var code = ""
         try change { file in
             file.pairCodes.removeAll { $0.expires <= now }
             let taken = Set(file.pairCodes.map(\.hash))
             repeat { code = String(format: "%06d", Int.random(in: 0...999_999)) } while taken.contains(Self.hash(code))
-            file.pairCodes.append(PairCode(hash: Self.hash(code), name: name, scopes: Array(Set(scopes)).sorted(), expires: now.addingTimeInterval(Self.codeLifetime)))
+            file.pairCodes.append(PairCode(hash: Self.hash(code), name: name, scopes: scopes, expires: now.addingTimeInterval(Self.codeLifetime), kind: kind))
         }
         return code
     }
@@ -392,39 +401,50 @@ public final class VaultTokens: @unchecked Sendable {
 
     /// What a pairing grants: the scopes asked for (`asking`) that the code allows, or, when the device asks for nothing in
     /// particular, everything the code allows but `mirror`. A mirror's scope decides Simon's ratings and reviews, so only
-    /// FindGood on his own Macs, which asks for it by name, ever gets it; an app like CutGood pairing with the same code
-    /// doesn't.
-    /// An app's token (`kind: app`) never gets `mirror`.
-    public static func granted(code: [VaultScope], asking: [VaultScope]?, kind: Kind = .device) -> [VaultScope] {
+    /// FindGood on his own Macs, which asks for it by name with a code made for a Mac, ever gets it. `kind` is the code's
+    /// (`makePairCode`): an app's token (`kind: app`) never gets `mirror`.
+    public static func granted(code: [VaultScope], asking: [VaultScope]?, kind: Kind) -> [VaultScope] {
         let allowed = kind == .app ? Set(code).subtracting([.mirror]) : Set(code)
         let wanted = asking.map(Set.init) ?? allowed.subtracting([.mirror])
         return Array(allowed.intersection(wanted)).sorted()
     }
 
+    /// Plain words when a device says it is something other than what its code was made for (the code still works for
+    /// the right one, and this doesn't count as a wrong code).
+    static func wrongKind(code: Kind) -> VaultError {
+        VaultError(status: 403, code: "wrong_kind", message: code == .app
+            ? "That code was made for an app. To pair FindGood on a Mac, choose Add a Device › This is another Mac with FindGood on the base, and type that code."
+            : "That code was made for another Mac with FindGood. For an app, choose Add a Device › This is an app on the base, and use that code.")
+    }
+
     /// Trades a code for a new token, once, on the base itself (over the network a device proves the code instead:
     /// `pair(codeProof:…)`). Wrong codes count: after `maxWrongCodes` every waiting code is dropped. `asking`: the scopes
-    /// the device wants (`granted`).
-    public func pair(code: String, deviceName: String?, asking: [VaultScope]? = nil, kind: Kind = .device, now: Date = Date()) throws -> (secret: String, token: Token) {
+    /// the device wants (`granted`). The token's kind is the code's; `kind`, when given, is what the device says it is,
+    /// and must match.
+    public func pair(code: String, deviceName: String?, asking: [VaultScope]? = nil, kind: Kind? = nil, now: Date = Date()) throws -> (secret: String, token: Token) {
         let digits = code.filter(\.isNumber)
         let wanted = Self.hash(digits)
-        let made = try pair(deviceName: deviceName, asking: asking, kind: kind, now: now) { hash in digits.count == 6 && Self.same(hash, wanted) }
+        let made = try pair(deviceName: deviceName, asking: asking, says: kind, now: now) { hash in digits.count == 6 && Self.same(hash, wanted) }
         return (made.secret, made.token)
     }
 
     /// Trades a code the device proved it knows (`VaultPairing.codeProof` over `nonce` and what it asked for) for a new
-    /// token, once. Returns the code's key too (C, SHA-256 of its digits), which seals the token in the answer.
-    public func pair(codeProof: String, nonce: String, deviceName: String?, asking: [VaultScope]?, kind: Kind,
+    /// token, once. Returns the code's key too (C, SHA-256 of its digits), which seals the token in the answer. `kind` is
+    /// what the device said it is (nil: it didn't say); the token's kind is the code's, and a device that says otherwise
+    /// is refused (`wrong_kind`).
+    public func pair(codeProof: String, nonce: String, deviceName: String?, asking: [VaultScope]?, kind: Kind?,
                      now: Date = Date()) throws -> (secret: String, token: Token, codeKey: Data) {
-        let message = VaultPairing.requestMessage(nonce: nonce, kind: kind, scopes: asking, deviceName: deviceName)
+        let message = VaultPairing.requestMessage(nonce: nonce, kind: kind ?? .device, scopes: asking, deviceName: deviceName)
         let proof = codeProof.lowercased()
-        return try pair(deviceName: deviceName, asking: asking, kind: kind, now: now) { hash in
+        return try pair(deviceName: deviceName, asking: asking, says: kind, now: now) { hash in
             guard let key = VaultTrust.key(hash: hash) else { return false }
             return Self.same(VaultTrust.mac(key: key, message), proof)
         }
     }
 
-    /// The waiting code `matches` picks (by its hash: SHA-256 of the digits, hex), traded for a token once.
-    private func pair(deviceName: String?, asking: [VaultScope]?, kind: Kind, now: Date,
+    /// The waiting code `matches` picks (by its hash: SHA-256 of the digits, hex), traded for a token of the code's kind
+    /// once. `says`: the kind the device said it is, when it said.
+    private func pair(deviceName: String?, asking: [VaultScope]?, says: Kind?, now: Date,
                       matches: (String) -> Bool) throws -> (secret: String, token: Token, codeKey: Data) {
         var result: Result<(String, Token, Data), VaultError> = .failure(.forbidden("That code doesn't work. Make a new one on the base."))
         try change { file in
@@ -439,6 +459,12 @@ public final class VaultTokens: @unchecked Sendable {
                 return
             }
             let pairing = file.pairCodes[at]
+            let kind = pairing.effectiveKind
+            if let says, says != kind {
+                // The right code for the wrong thing: kept for the one it was made for.
+                result = .failure(Self.wrongKind(code: kind))
+                return
+            }
             let scopes = Self.granted(code: pairing.scopes, asking: asking, kind: kind)
             guard !scopes.isEmpty else {
                 result = .failure(.forbidden("That code doesn't let a device do what this one asked for. Make a new one on the base."))

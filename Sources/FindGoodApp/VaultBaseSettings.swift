@@ -184,13 +184,18 @@ struct VaultBaseSettings: View {
             if let pairing = model.pairing {
                 VaultPairingCode(pairing: pairing) { model.service.cancelPairing() }
             } else {
-                HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Add a device").font(.system(size: 13, weight: .semibold))
-                        Text("Shows a 6-digit code to type on the other Mac, in Settings › Home base.").font(.system(size: 11)).foregroundStyle(.secondary)
+                        Text("Shows a 6-digit code. Say what it's for: only another Mac with FindGood can sync its travel drive's ratings and reviews.")
+                            .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
-                    Spacer()
-                    Button("Show a Code") { model.service.startPairing() }
+                    HStack(spacing: 8) {
+                        Button("This is another Mac with FindGood") { model.service.startPairing(for: .device) }
+                            .help("A code to type on the other Mac, in Settings › Home base")
+                        Button("This is an app: CutGood, PilotGood, an agent") { model.service.startPairing(for: .app) }
+                            .help("A code for an app or agent. It never gets to change ratings, reviews or tags")
+                    }
                 }
             }
         }
@@ -350,7 +355,7 @@ struct VaultPairingCode: View {
             let left = max(0, pairing.expires.timeIntervalSince(context.date))
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
-                    Text("Add a device").font(.system(size: 13, weight: .semibold))
+                    Text(pairing.kind == .device ? "Add a Mac with FindGood" : "Add an app").font(.system(size: 13, weight: .semibold))
                     Spacer()
                     Button("Cancel", action: cancel).controlSize(.small)
                 }
@@ -375,7 +380,8 @@ struct VaultPairingCode: View {
                             .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                     HStack {
-                        Text("Type it on the other Mac, in Settings › Home base.").font(.system(size: 11)).foregroundStyle(.secondary)
+                        Text(pairing.kind == .device ? "Type it on the other Mac, in Settings › Home base." : "Type it where the app asks for the home base's code.")
+                            .font(.system(size: 11)).foregroundStyle(.secondary)
                         Spacer()
                         Text(left > 0 ? "Works for \(Int(left) / 60):\(String(format: "%02d", Int(left) % 60))" : "Ran out. Show a new one.")
                             .font(.system(size: 11, weight: .medium)).monospacedDigit()

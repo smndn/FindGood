@@ -268,10 +268,12 @@ master (`HomeBase.backupFolders`).
 
 `findgood serve` (and the app's home base mode, which runs the same `VaultServer`): HTTP on the Mac's LAN and
 Tailscale addresses, default port 7788. Tokens per device/app with scopes `read`, `preview`, `original`,
-`intake`, `suggest`, `mirror` (a FindGood Mac's journal; a pairing gives it only to a device that asks for it, never to
-an app), `admin`, and a kind: `device` (FindGood on a Mac: made by pairing; signs every request, never accepted as
-Bearer) or `app` (`findgood tokens add`: CutGood, PilotGood, an agent; may also be sent as Bearer until it signs). A
-token from before kinds counts as `device`. The open-source default listens only on 127.0.0.1.
+`intake`, `suggest`, `mirror` (a FindGood Mac's journal; only a code made for a Mac gives it, and only to a Mac that
+asks for it), `admin`, and a kind: `device` (FindGood on a Mac: signs every request, never accepted as Bearer) or `app`
+(CutGood, PilotGood, an agent; may also be sent as Bearer until it signs). A pairing code says which when it's made
+(Settings › Home base › Add a Device asks: "This is another Mac with FindGood" or "This is an app: CutGood, PilotGood, an
+agent"; `findgood pair-code --for mac|app`), and the base gives the token that kind, whatever the device says.
+`findgood tokens add` makes `app` tokens. A token from before kinds counts as `device`. The open-source default listens only on 127.0.0.1.
 
 State: the base's identity (`identity.json`) and its settings stay in the fixed folder,
 `Application Support/FindGood/HomeBase/`, beside the tokens. Settings › Home base › Base state folder moves only the
@@ -410,14 +412,15 @@ The vault pages run on the real kit; made-up data only with `--vault-fixture` an
   (`VaultIngestLive.resumeAtLaunch`) without Ingest being opened, when this Mac is the base (once it takes trips in) or
   is paired with one; the device id it is sent under is `VaultDevice.current()`.
 - **Settings › Home base** (`VaultBaseLive`): the switch saves `HomeBaseSettings` and starts or stops `HomeBase.shared`
-  (at launch only when left on); devices are its tokens; Add a Device makes a pairing code (one at a time: a new code, or
-  Cancel, stops the one shown from working, `VaultTokens.cancelPairCode`). Another Mac pairs with the
+  (at launch only when left on); devices are its tokens; Add a Device asks whether it's another Mac with FindGood or an
+  app and makes a pairing code for that (one at a time: a new code, or Cancel, stops the one shown from working,
+  `VaultTokens.cancelPairCode`). Another Mac pairs with the
   base's address and a code (`VaultLink`: address in the setting `vault.base`, token in the Keychain, service
   `org.cutgood.findgood.base`).
 - **Settings › Backup** (`VaultBackupLive`): `HomeBase.shared.backup()` on the base; the paired base's `GET /v1/backup`,
   read only, elsewhere. FindGood never runs `rclone config`: Open Terminal copies the command.
-- **Pairing** (`VaultLink`): FindGood asks for the `mirror` scope by name (`VaultLink.wantedScopes`) and a `device`
-  token; the base's id and the token's id come back and are kept with the address (`PairedBase.baseId`, `tokenId`), and
+- **Pairing** (`VaultLink`): FindGood asks for the `mirror` scope by name (`VaultLink.wantedScopes`) and says it is a
+  `device`, so a code made for an app is refused in plain words; the base's id and the token's id come back and are kept with the address (`PairedBase.baseId`, `tokenId`), and
   every client the app makes for the base (`VaultClient`, the trip uploads' `HTTPUploadEndpoint`, both from `VaultLink`)
   proves it before sending anything and signs every request. Pairing again with a base that has another id is refused
   (Forget first). A pairing from before base ids is pinned to the id the first good hello proves (`VaultLink.check`).

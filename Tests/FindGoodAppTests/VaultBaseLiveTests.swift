@@ -149,7 +149,7 @@ final class VaultBaseLiveTests: XCTestCase {
         let port = baseModel.port
         XCTAssertGreaterThan(port, 0)
 
-        baseModel.service.startPairing()
+        baseModel.service.startPairing(for: .device)
         let code = try XCTUnwrap(baseModel.pairing?.code)
 
         let client = link()
@@ -302,6 +302,39 @@ final class VaultBaseLiveTests: XCTestCase {
                        "a folder that isn't a library is left out; one whose drive is off is kept, so the base says so")
     }
 
+    // MARK: Round 4, H1: Add a Device asks who the code is for
+
+    /// A code made for an app never pairs a Mac (and never gives mirror); one made for a Mac does, with mirror.
+    func testAddADeviceAsksWhetherItsAMacOrAnApp() async throws {
+        let base = homeBase()
+        let (model, service, _) = try baseScreen(base)
+        model.service.setHomeBase(true)
+        await service.settled()
+        model.service.startPairing(for: .app)
+        let appCode = try XCTUnwrap(model.pairing)
+        XCTAssertEqual(appCode.kind, .app)
+        XCTAssertFalse(appCode.scopes.contains("mirror"), "\(appCode.scopes)")
+
+        let mac = link()
+        do {
+            _ = try await mac.pair(address: "127.0.0.1:\(model.port)", code: appCode.code, deviceName: "Travel Mac")
+            XCTFail("a code made for an app paired FindGood on a Mac")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("made for an app"), error.localizedDescription)
+        }
+        XCTAssertNil(mac.base)
+
+        model.service.startPairing(for: .device)
+        let macCode = try XCTUnwrap(model.pairing)
+        XCTAssertEqual(macCode.kind, .device)
+        XCTAssertTrue(macCode.scopes.contains("mirror"))
+        XCTAssertThrowsError(try base.tokens.pair(code: appCode.code, deviceName: "Old"), "the app's code still worked after a new one was shown")
+        _ = try await mac.pair(address: "127.0.0.1:\(model.port)", code: macCode.code, deviceName: "Travel Mac")
+        let token = try XCTUnwrap(base.tokens.list().first)
+        XCTAssertEqual(token.kind, .device)
+        XCTAssertTrue(token.allows(.mirror))
+    }
+
     // MARK: Item 4: a code hidden stops working
 
     func testHidingTheCodeCancelsIt() async throws {
@@ -309,10 +342,10 @@ final class VaultBaseLiveTests: XCTestCase {
         let (model, service, _) = try baseScreen(base)
         model.service.setHomeBase(true)
         await service.settled()
-        model.service.startPairing()
+        model.service.startPairing(for: .device)
         let first = try XCTUnwrap(model.pairing?.code)
         // A new code replaces the one shown.
-        model.service.startPairing()
+        model.service.startPairing(for: .device)
         let code = try XCTUnwrap(model.pairing?.code)
         XCTAssertThrowsError(try base.tokens.pair(code: first, deviceName: "Old"))
         model.service.cancelPairing()

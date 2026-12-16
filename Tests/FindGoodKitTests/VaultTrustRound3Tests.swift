@@ -67,7 +67,7 @@ final class VaultTrustRound3Tests: XCTestCase {
 
     /// A FindGood Mac's pass, the way the app gets one: a code made on the base, traded through the pairing call.
     func pairedMac(base: URL, tokens: VaultTokens) async throws -> VaultPairResult {
-        let code = try tokens.makePairCode(scopes: [.read, .preview, .original, .intake, .suggest, .mirror])
+        let code = try tokens.makePairCode(scopes: [.read, .preview, .original, .intake, .suggest, .mirror], kind: .device)
         return try await VaultClient.pair(base: base, code: code, deviceName: "Laptop",
                                           scopes: [.read, .preview, .original, .intake, .suggest, .mirror], session: session)
     }
@@ -278,7 +278,7 @@ final class VaultTrustRound3Tests: XCTestCase {
         let (_, realBase, tokens) = try await makeBase()
         let seen = Seen()
         let relay = try await impostor(seen) { request in try await Self.forward(request, to: realBase) }
-        let code = try tokens.makePairCode(scopes: [.read, .intake])
+        let code = try tokens.makePairCode(scopes: [.read, .intake], kind: .device)
         let paired = try await VaultClient.pair(base: relay, code: code, deviceName: "Laptop", session: session)
         XCTAssertEqual(paired.baseId, Self.baseId)
         let sent = try XCTUnwrap(seen.all.first { $0.path == "/v1/pair" })

@@ -150,9 +150,11 @@ public final class VaultServer: @unchecked Sendable {
             let body = try request.json(VaultPairRequest.self)
             guard VaultTrust.isNonce(body.nonce) else { throw VaultError.badRequest("nonce is 32 to 128 hex characters (lowercase).") }
             guard VaultHash.isHex(body.codeProof) else { throw VaultError.badRequest("codeProof is 64 hex characters.") }
-            let kind = body.kind ?? .device
+            // The token's kind is the code's (`makePairCode`), never what the request says; a request that says another is
+            // refused (`wrong_kind`).
             let (secret, token, codeKey) = try configuration.tokens.pair(codeProof: body.codeProof, nonce: body.nonce, deviceName: body.deviceName,
-                                                                          asking: body.scopes, kind: kind)
+                                                                          asking: body.scopes, kind: body.kind)
+            let kind = token.effectiveKind
             let baseNonce = VaultTrust.makeNonce()
             let transcript = VaultPairing.transcript(deviceNonce: body.nonce, baseNonce: baseNonce, baseId: configuration.baseLocationId,
                                                      tokenId: token.id, kind: kind, scopes: token.scopes, name: token.name, base: configuration.name)

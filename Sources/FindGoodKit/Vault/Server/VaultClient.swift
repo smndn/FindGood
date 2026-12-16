@@ -127,12 +127,14 @@ public final class VaultClient: VaultCalls, @unchecked Sendable {
     /// (`VaultPairing`): it sends a proof of the code, and opens the token the base sealed with a key only the code gives.
     /// An answer that doesn't prove the base knew the code is refused ("Couldn't confirm this is your home base…").
     /// `scopes`: what this device wants (nil: what the code allows, never `mirror`; FindGood on a Mac that keeps a mirror
-    /// asks for it). `kind`: `device` (FindGood: signs every request) or `app`.
-    public static func pair(base: URL, code: String, deviceName: String?, scopes: [VaultScope]? = nil, kind: VaultTokens.Kind = .device,
+    /// asks for it). The token's kind is the one the code was made for (`VaultTokens.makePairCode`); `kind`, when given,
+    /// is what this device is (`device`: FindGood, signs every request; `app`), and a code made for the other is refused.
+    public static func pair(base: URL, code: String, deviceName: String?, scopes: [VaultScope]? = nil, kind: VaultTokens.Kind? = nil,
                             session: URLSession = URLSession(configuration: .ephemeral)) async throws -> VaultPairResult {
         let codeKey = VaultPairing.codeKey(code)
         let nonce = VaultTrust.makeNonce()
-        let ask = VaultPairRequest(nonce: nonce, codeProof: VaultPairing.codeProof(codeKey: codeKey, nonce: nonce, kind: kind, scopes: scopes, deviceName: deviceName),
+        let ask = VaultPairRequest(nonce: nonce, codeProof: VaultPairing.codeProof(codeKey: codeKey, nonce: nonce, kind: kind ?? .device, scopes: scopes,
+                                                                                   deviceName: deviceName),
                                    deviceName: deviceName, scopes: scopes, kind: kind)
         let client = VaultClient(base: base, token: nil, session: session)
         var request = client.request("POST", "/v1/pair")
