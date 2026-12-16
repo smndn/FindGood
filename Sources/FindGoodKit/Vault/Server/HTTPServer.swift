@@ -200,7 +200,9 @@ final class HTTPConnection: @unchecked Sendable {
         var keepAlive: Bool
     }
 
-    private enum State { case head, body(Pending), busy, closed }
+    /// `draining`: a refused request's body, read and thrown away (up to `drainLimit`) so the client sees the answer.
+    private enum State { case head, body(Pending), draining(Int64), busy, closed }
+    static let drainLimit: Int64 = 16 << 20
 
     private let connection: NWConnection
     private weak var server: HTTPServer?
@@ -235,7 +237,7 @@ final class HTTPConnection: @unchecked Sendable {
     private func pump() {
         process()
         switch state {
-        case .head, .body:
+        case .head, .body, .draining:
             if peerDone {
                 closeNow()
             } else if !receiving {
@@ -263,6 +265,12 @@ final class HTTPConnection: @unchecked Sendable {
         while true {
             switch state {
             case .closed, .busy:
+                return
+            case .draining(let left):
+                let count = Int(min(Int64(buffer.count), left))
+                if count > 0 { _ = take(count) }
+                if left - Int64(count) <= 0 { closeNow(); return }
+                state = .draining(left - Int64(count))
                 return
             case .head:
                 guard let end = buffer.range(of: Data("\r\n\r\n".utf8)) else {
@@ -340,7 +348,7 @@ final class HTTPConnection: @unchecked Sendable {
             answerOrRefuse(.error(refusal), bodyLength: length, keepAlive: keepAlive); return
         }
         guard length <= route.bodyLimit else {
-            refuse(.error(VaultError.tooLarge("That's \(length) bytes; \(path) takes at most \(route.bodyLimit)."))); return
+            refuse(.error(VaultError.tooLarge("That's \(length) bytes; \(path) takes at most \(route.bodyLimit).")), drain: length); return
         }
         request.bodyBytes = length
         if length > 0, headers["expect"]?.lowercased() == "100-continue" {
@@ -365,15 +373,17 @@ final class HTTPConnection: @unchecked Sendable {
 
     /// An answer before the body was read: the connection stays open only when there was no body to skip.
     private func answerOrRefuse(_ response: HTTPResponse, bodyLength: Int64, keepAlive: Bool) {
-        if bodyLength > 0 || !keepAlive { refuse(response) } else { state = .busy; send(response, method: "GET", keepAlive: true, spooled: nil) }
+        if bodyLength > 0 || !keepAlive { refuse(response, drain: bodyLength) } else { state = .busy; send(response, method: "GET", keepAlive: true, spooled: nil) }
     }
 
-    /// Answers and closes.
-    private func refuse(_ response: HTTPResponse) {
+    /// Answers and closes, after reading and throwing away up to `drain` bytes of the body still coming (when that's no
+    /// more than `drainLimit`), so the client isn't cut off mid-send before it reads the answer.
+    private func refuse(_ response: HTTPResponse, drain: Int64 = 0) {
         var spooled: URL?
-        if case .body(let pending) = state { try? pending.file?.close(); spooled = pending.request.bodyFile }
+        var left = drain
+        if case .body(let pending) = state { try? pending.file?.close(); spooled = pending.request.bodyFile; left = pending.remaining }
         state = .busy
-        send(response, method: "GET", keepAlive: false, spooled: spooled)
+        send(response, method: "GET", keepAlive: false, spooled: spooled, drain: left <= Self.drainLimit ? left : 0)
     }
 
     private func dispatch(_ request: HTTPRequest, route: HTTPRoute, keepAlive: Bool) {
@@ -389,7 +399,7 @@ final class HTTPConnection: @unchecked Sendable {
 
     // MARK: Writing
 
-    private func send(_ response: HTTPResponse, method: String, keepAlive: Bool, spooled: URL?) {
+    private func send(_ response: HTTPResponse, method: String, keepAlive: Bool, spooled: URL?, drain: Int64 = 0) {
         var head = "HTTP/1.1 \(response.status) \(HTTPResponse.reason(response.status))\r\n"
         for (name, value) in response.headers where !["content-length", "connection"].contains(name.lowercased()) {
             head += "\(name): \(value)\r\n"
@@ -399,7 +409,7 @@ final class HTTPConnection: @unchecked Sendable {
         var first = Data(head.utf8)
         let headOnly = method == "HEAD"
         if !headOnly, case .data(let data) = response.body { first.append(data) }
-        let finish: @Sendable () -> Void = { [weak self] in self?.queue.async { self?.finished(keepAlive: keepAlive, spooled: spooled) } }
+        let finish: @Sendable () -> Void = { [weak self] in self?.queue.async { self?.finished(keepAlive: keepAlive, spooled: spooled, drain: drain) } }
         connection.send(content: first, completion: .contentProcessed { [weak self] error in
             guard let self else { return }
             self.queue.async {
@@ -432,8 +442,14 @@ final class HTTPConnection: @unchecked Sendable {
         })
     }
 
-    private func finished(keepAlive: Bool, spooled: URL?) {
+    private func finished(keepAlive: Bool, spooled: URL?, drain: Int64) {
         cleanUp(spooled)
+        if drain > 0, !peerDone {
+            state = .draining(drain)
+            armIdle()
+            pump()
+            return
+        }
         guard keepAlive, !peerDone else { closeNow(); return }
         state = .head
         armIdle()
@@ -449,7 +465,7 @@ final class HTTPConnection: @unchecked Sendable {
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             switch self.state {
-            case .head, .body: self.closeNow()
+            case .head, .body, .draining: self.closeNow()
             default: break
             }
         }

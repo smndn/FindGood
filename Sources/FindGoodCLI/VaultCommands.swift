@@ -1,0 +1,165 @@
+import Foundation
+import FindGoodKit
+
+/// `findgood serve`, `findgood mcp`, `findgood tokens` and `findgood pair-code`: the home base service (docs/API.md).
+enum VaultCommands {
+    static let names: Set<String> = ["serve", "mcp", "tokens", "pair-code"]
+
+    static let usage = """
+    The home base (docs/API.md):
+      findgood serve [--library <folder>]... [--port 7788] [--listen local|lan|all] [--name "Studio"] [--state <folder>]
+          Answer the vault's HTTP API and MCP (POST /mcp). Without --library: the B-roll and Overlay libraries chosen in
+          FindGood. --listen local (the default) is this Mac only; lan lets in the local network and Tailscale; all, anyone.
+      findgood mcp [--library <folder>]...
+          MCP over stdio for an agent: claude mcp add findgood -- findgood mcp
+          Talks to a base with FINDGOOD_URL and FINDGOOD_TOKEN set, else reads the libraries here (--library, or FindGood's).
+      findgood tokens add --name "CutGood on the Air" --scopes read,preview,original
+      findgood tokens list
+      findgood tokens revoke <id or name>
+          Scopes: read, preview, original, intake, suggest, admin. The token is shown once; only its hash is kept.
+      findgood pair-code [--scopes read,preview] [--name "iPad"]
+          A 6-digit code, good for 10 minutes and one use, that a device trades for a token (POST /v1/pair).
+    """
+
+    static func run(_ command: String, _ arguments: [String]) async -> Int32 {
+        var args = arguments
+        func option(_ name: String) -> String? {
+            guard let at = args.firstIndex(of: name), at + 1 < args.count else { return nil }
+            let value = args[at + 1]
+            args.removeSubrange(at...at + 1)
+            return value
+        }
+        func options(_ name: String) -> [String] {
+            var values: [String] = []
+            while let value = option(name) { values.append(value) }
+            return values
+        }
+        let tokens = VaultTokens(url: option("--tokens").map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) } ?? VaultTokens.defaultURL)
+        do {
+            switch command {
+            case "serve":
+                let libraries = try libraries(options("--library"))
+                guard let port = UInt16(option("--port") ?? "7788") else { return fail(command, "--port is a number from 1 to 65535.") }
+                guard let listen = VaultServer.Configuration.Listen(rawValue: option("--listen") ?? "local") else { return fail(command, "--listen is local, lan or all.") }
+                var configuration = VaultServer.Configuration(libraries: libraries, port: port, listen: listen, tokens: tokens)
+                if let name = option("--name") { configuration.name = name }
+                if let state = option("--state") { configuration.stateFolder = URL(fileURLWithPath: (state as NSString).expandingTildeInPath, isDirectory: true) }
+                let server = VaultServer(configuration: configuration)
+                let bound = try await server.start()
+                let host = listen == .local ? "127.0.0.1" : "every address" + (listen == .lan ? " (local network and Tailscale only)" : "")
+                print("FindGood base “\(configuration.name)” on \(host), port \(bound)")
+                for library in libraries { print("  \(library.info()?.kind.title ?? "?"): \(library.root.path)") }
+                if tokens.list().isEmpty { print("No tokens yet: findgood tokens add --name <device> --scopes read,preview") }
+                print("Ctrl-C stops it.")
+                await waitForStop { server.stop() }
+                return 0
+
+            case "mcp":
+                let mcp: VaultMCP
+                let paths = options("--library")
+                if paths.isEmpty, let client = VaultClient.fromEnvironment() {
+                    mcp = VaultMCP(calls: client, localFiles: true)
+                } else {
+                    let libraries = try libraries(paths)
+                    let state = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                        .appendingPathComponent("FindGood/MCP", isDirectory: true)
+                    let service = VaultService(configuration: VaultServer.Configuration(libraries: libraries, stateFolder: state, tokens: tokens))
+                    mcp = VaultMCP(calls: service, localFiles: true)
+                }
+                // stdout is the protocol: only answers go there.
+                await mcp.serve(input: .standardInput, output: .standardOutput)
+                return 0
+
+            case "tokens":
+                guard let action = args.first else { print(usage); return 1 }
+                args.removeFirst()
+                switch action {
+                case "add":
+                    guard let name = option("--name") else { return fail(command, "Give the token a name: --name \"CutGood on the Air\".") }
+                    guard let scopes = VaultScope.parse(option("--scopes") ?? "read") else {
+                        return fail(command, "Scopes are read, preview, original, intake, suggest and admin, with commas between.")
+                    }
+                    let (secret, token) = try tokens.add(name: name, scopes: scopes)
+                    print("\(token.id) “\(token.name)”: \(token.scopes.map(\.rawValue).joined(separator: ", "))")
+                    print(secret)
+                    print("Shown once: keep it in the app or device it's for.")
+                case "list":
+                    let list = tokens.list()
+                    if list.isEmpty { print("No tokens.") }
+                    let formatter = ISO8601DateFormatter()
+                    for token in list {
+                        print("\(token.id)  \(token.name)  [\(token.scopes.map(\.rawValue).joined(separator: ","))]  made \(formatter.string(from: token.created))"
+                              + (token.lastUsed.map { "  last used \(formatter.string(from: $0))" } ?? ""))
+                    }
+                case "revoke":
+                    guard let which = args.first else { return fail(command, "Say which token: its id or name.") }
+                    let removed = try tokens.revoke(which)
+                    print(removed == 0 ? "No token “\(which)”." : "Revoked \(removed) token\(removed == 1 ? "" : "s").")
+                    return removed == 0 ? 1 : 0
+                default:
+                    print(usage); return 1
+                }
+                return 0
+
+            case "pair-code":
+                guard let scopes = VaultScope.parse(option("--scopes") ?? "read,preview") else {
+                    return fail(command, "Scopes are read, preview, original, intake, suggest and admin, with commas between.")
+                }
+                let code = try tokens.makePairCode(name: option("--name") ?? "Paired device", scopes: scopes)
+                print("\(code.prefix(3)) \(code.suffix(3))")
+                print("Good for 10 minutes, once, for: \(scopes.map(\.rawValue).joined(separator: ", ")).")
+                return 0
+
+            default:
+                print(usage); return 1
+            }
+        } catch {
+            return fail(command, (error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+        }
+    }
+
+    /// The folders given, else the B-roll and Overlay libraries chosen in FindGood.
+    static func libraries(_ paths: [String]) throws -> [Library] {
+        var folders = paths
+        if folders.isEmpty {
+            let defaults = UserDefaults(suiteName: "org.cutgood.findgood")
+            folders = ["library", "overlay"].compactMap { defaults?.string(forKey: $0) }
+        }
+        guard !folders.isEmpty else { throw VaultError.badRequest("No libraries: give --library <folder> (as many as you like).") }
+        return try folders.map { path in
+            let library = Library(root: URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true))
+            guard library.info() != nil else { throw VaultError.notFound("\(library.root.path) is not a FindGood library. Is the drive connected?") }
+            return library
+        }
+    }
+
+    /// Until Ctrl-C or a kill; then `stop` and return.
+    static func waitForStop(_ stop: @escaping @Sendable () -> Void) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let once = StopOnce(continuation)
+            for signo in [SIGINT, SIGTERM] {
+                signal(signo, SIG_IGN)
+                let source = DispatchSource.makeSignalSource(signal: signo, queue: .main)
+                source.setEventHandler { stop(); once.fire() }
+                source.resume()
+                StopOnce.sources.append(source)
+            }
+        }
+    }
+
+    static func fail(_ command: String, _ words: String) -> Int32 {
+        FileHandle.standardError.write(Data("findgood \(command): \(words)\n".utf8))
+        return 1
+    }
+}
+
+final class StopOnce: @unchecked Sendable {
+    nonisolated(unsafe) static var sources: [DispatchSourceSignal] = []
+    private var continuation: CheckedContinuation<Void, Never>?
+    private let lock = NSLock()
+    init(_ continuation: CheckedContinuation<Void, Never>) { self.continuation = continuation }
+    func fire() {
+        let pending = lock.withLock { () -> CheckedContinuation<Void, Never>? in defer { continuation = nil }; return continuation }
+        pending?.resume()
+    }
+}
