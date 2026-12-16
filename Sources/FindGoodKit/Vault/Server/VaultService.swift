@@ -46,6 +46,8 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
     /// Intakes one at a time, so the same bytes sent twice at once are still one clip.
     private let intakeLock = NSLock()
     private let suggestLock = NSLock()
+    /// Tests: called with the staged file and the name it is about to be filed under.
+    nonisolated(unsafe) static var intakeWillFile: ((_ staged: URL, _ destination: URL) -> Void)?
 
     public init(configuration: VaultServer.Configuration) {
         self.configuration = configuration
@@ -475,11 +477,14 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
     func hashHere(_ record: inout ClipRecord, entry: Entry, file: URL?) throws -> String? {
         guard let file else { return nil }
         let registry = entry.registry
-        for attached in registry.attached(volumes: configuration.volumes) {
+        let all = registry.attached(volumes: configuration.volumes)
+        for attached in all {
             guard let url = try? attached.location.url(for: record, root: attached.root),
                   url.resolvingSymlinksInPath() == file.resolvingSymlinksInPath() else { continue }
-            let outcome = try LocationVerifier.verify(record, at: attached.location, root: attached.root)
+            let outcome = try LocationVerifier.verify(record, at: attached.location, root: attached.root, alongside: all)
             guard outcome.result != .missing else { break }
+            // Another location's file reached another way: that location speaks for it.
+            if outcome.result == .sameFile { continue }
             if outcome.record != record { record = try entry.library.write(outcome.record, sidecar: outcome.result == .firstHash) }
             return outcome.entry.sha256
         }
@@ -489,7 +494,7 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
         if record.sha256 == nil, let original = try? VaultPath.file(record.source.relativePath, under: source),
            original.resolvingSymlinksInPath() == file.resolvingSymlinksInPath() {
             let origin = VaultLocation(id: "loc_source", name: entry.name, kind: .volume, role: .master, root: source.path)
-            let outcome = try LocationVerifier.verify(record, at: origin, root: source)
+            let outcome = try LocationVerifier.verify(record, at: origin, root: source, alongside: all)
             if outcome.result == .firstHash, let hash = outcome.record.sha256 {
                 record.sha256 = hash
                 record = try entry.library.write(record)
@@ -676,6 +681,7 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
             let folder = entry.library.root.appendingPathComponent("Found/intake", isDirectory: true)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             let destination = Self.freeName(name, in: folder)
+            Self.intakeWillFile?(destination, destination)
             try FileManager.default.copyItem(at: file, to: destination)
             if let handle = try? FileHandle(forUpdating: destination) {
                 _ = fcntl(handle.fileDescriptor, F_FULLFSYNC)
