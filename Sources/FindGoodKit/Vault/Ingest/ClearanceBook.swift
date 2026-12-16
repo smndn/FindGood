@@ -34,10 +34,30 @@ public enum ClearanceStatus: Equatable, Sendable {
 /// drive at the size and date it had when that SHA-256 was worked out. A bundle is always asked about within its batch
 /// and dropped folder: two cards reuse the same names, and one card's receipt never speaks for another's files. It
 /// never deletes or moves anything: clearing is Finder's job, and `filesToReveal` gives the files to show there.
+///
+/// A receipt is kept on disk with the book's own seal (HMAC with `key`, which the app keeps in the Keychain) and read
+/// back at launch only when that seal checks: a file dropped into the folder by anything else on this Mac never counts.
 public final class ClearanceBook: @unchecked Sendable {
     public let folder: URL
+    private let key: Data
     private let lock = NSLock()
     private var byBatch: [String: ArrivalReceipt] = [:]
+
+    /// A receipt as the book keeps it: sealed with the book's key.
+    struct Kept: Codable {
+        var schema = "findgood.kept-receipt.v1"
+        var receipt: ArrivalReceipt
+        /// HMAC-SHA256(book key, `findgood-kept-receipt-v1 \n` + the receipt's canonical JSON), hex.
+        var seal: String
+    }
+
+    /// For a book whose caller has no lasting key (tests, tools): good for this run of the program only, so what it
+    /// keeps on disk is read back by another book in this run but never after a relaunch.
+    public static let runKey = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
+
+    static func seal(_ receipt: ArrivalReceipt, key: Data) -> String {
+        VaultTrust.mac(key: key, Data("findgood-kept-receipt-v1\n".utf8) + receipt.canonicalData())
+    }
 
     public static var defaultFolder: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -45,14 +65,23 @@ public final class ClearanceBook: @unchecked Sendable {
             .appendingPathComponent("receipts", isDirectory: true)
     }
 
-    /// Receipts are kept in `folder` (`<batchId>.json`) and read back at start: only signed ones (each was checked when
-    /// it was added).
-    public init(folder: URL = ClearanceBook.defaultFolder) {
+    /// Receipts are kept in `folder` (`<batchId>.json`) and read back at start only when the book's seal on each checks
+    /// with `key` (each was checked against the base's signature when it was added). A receipt file from before the
+    /// seal (the bare receipt) counts only when the base's signature checks with one of `adopting` (the pass's key,
+    /// `VaultTrust.key(token:)`), and is sealed then.
+    public init(folder: URL = ClearanceBook.defaultFolder, key: Data = ClearanceBook.runKey, adopting: [Data] = []) {
         self.folder = folder
+        self.key = key
         let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
         for name in names where name.hasSuffix(".json") && !name.hasPrefix(".") {
-            if let data = try? Data(contentsOf: folder.appendingPathComponent(name)),
-               let receipt = try? IngestWire.decoder.decode(ArrivalReceipt.self, from: data), receipt.signature != nil {
+            guard let data = try? Data(contentsOf: folder.appendingPathComponent(name)) else { continue }
+            if let kept = try? IngestWire.decoder.decode(Kept.self, from: data) {
+                if VaultTrust.same(kept.seal.lowercased(), Self.seal(kept.receipt, key: key)), "\(kept.receipt.batchId).json" == name {
+                    byBatch[kept.receipt.batchId] = kept.receipt
+                }
+            } else if let receipt = try? IngestWire.decoder.decode(ArrivalReceipt.self, from: data),
+                      adopting.contains(where: { receipt.signatureChecks(key: $0) }), "\(receipt.batchId).json" == name,
+                      (try? write(receipt)) != nil {
                 byBatch[receipt.batchId] = receipt
             }
         }
@@ -69,9 +98,15 @@ public final class ClearanceBook: @unchecked Sendable {
             throw FindGoodError.invalid("That receipt isn't signed by the home base this Mac is paired with, so it doesn't count.")
         }
         guard IngestReceiver.isSafeId(receipt.batchId) else { throw FindGoodError.invalid("That receipt has no proper batch id.") }
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try IngestWire.encoder.encode(receipt).write(to: folder.appendingPathComponent(receipt.batchId + ".json"), options: .atomic)
+        try write(receipt)
         lock.withLock { byBatch[receipt.batchId] = receipt }
+    }
+
+    /// Writes the receipt sealed with the book's key.
+    private func write(_ receipt: ArrivalReceipt) throws {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try IngestWire.encoder.encode(Kept(receipt: receipt, seal: Self.seal(receipt, key: key)))
+            .write(to: folder.appendingPathComponent(receipt.batchId + ".json"), options: .atomic)
     }
 
     /// Where `bundle` stands: the bundle as planned for batch `batchId` from the folder `sourceRoot` (`IngestPlan`, or the

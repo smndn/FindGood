@@ -1,0 +1,190 @@
+import Foundation
+import CryptoKit
+import Network
+
+// MARK: - Signed requests
+
+/// How FindGood's own clients authorize a call without the pass ever leaving the Mac (docs/API.md, "Signed requests").
+///
+/// The base keeps K = SHA-256(token) for every token, and the Mac can work K out from its token. Instead of sending the
+/// token, each request carries
+///
+///     Authorization: FindGood-HMAC id=<token id>, ts=<unix seconds>, nonce=<random hex>, sig=<hex>
+///
+/// where `sig` = HMAC-SHA256(K, METHOD \n path+query \n ts \n nonce \n SHA-256 of the body), the body's SHA-256 (hex)
+/// also going in `X-Content-SHA256` (a trip chunk's is its `X-Chunk-SHA256`), so the base checks the signature as soon
+/// as the head arrives and the body against it once it's read. The base refuses a `ts` more than five minutes off its
+/// clock and a nonce it has seen in the last ten minutes. Something that sees the request (a relay, hotel Wi-Fi) learns
+/// neither the token nor K, so it can't sign a request or a receipt of its own, and can't change or replay this one.
+public struct VaultRequestSignature: Equatable, Sendable {
+    public static let scheme = "FindGood-HMAC"
+    /// How far a request's `ts` may be from the base's clock.
+    public static let window: TimeInterval = 5 * 60
+    /// How long the base remembers a nonce (longer than a request can stay inside `window` either side).
+    public static let nonceMemory: TimeInterval = 10 * 60
+    /// The header naming a body's SHA-256 (hex).
+    public static let bodyHeader = "X-Content-SHA256"
+    /// SHA-256 of no bytes: a request without a body signs this.
+    public static let emptyBodySHA256 = VaultHash.data(Data())
+
+    public var tokenId: String
+    public var ts: Int64
+    public var nonce: String
+    public var sig: String
+
+    public init(tokenId: String, ts: Int64, nonce: String, sig: String) {
+        self.tokenId = tokenId; self.ts = ts; self.nonce = nonce; self.sig = sig
+    }
+
+    /// What `sig` covers: `METHOD \n path+query \n ts \n nonce \n body SHA-256`, UTF-8.
+    public static func message(method: String, target: String, ts: Int64, nonce: String, bodySHA256: String) -> Data {
+        Data("\(method.uppercased())\n\(target)\n\(ts)\n\(nonce)\n\(bodySHA256.lowercased())".utf8)
+    }
+
+    /// A fresh signature for a request.
+    public static func make(key: Data, tokenId: String, method: String, target: String, bodySHA256: String, now: Date = Date(),
+                            nonce: String = VaultTrust.makeNonce()) -> VaultRequestSignature {
+        let ts = Int64(now.timeIntervalSince1970.rounded(.down))
+        return VaultRequestSignature(tokenId: tokenId, ts: ts, nonce: nonce,
+                                     sig: VaultTrust.mac(key: key, message(method: method, target: target, ts: ts, nonce: nonce, bodySHA256: bodySHA256)))
+    }
+
+    /// Whether it was made with `key` for exactly this request.
+    public func checks(key: Data, method: String, target: String, bodySHA256: String) -> Bool {
+        VaultTrust.same(sig.lowercased(), VaultTrust.mac(key: key, Self.message(method: method, target: target, ts: ts, nonce: nonce, bodySHA256: bodySHA256)))
+    }
+
+    /// The `Authorization` header's value.
+    public var header: String { "\(Self.scheme) id=\(tokenId), ts=\(ts), nonce=\(nonce), sig=\(sig)" }
+
+    /// Whether an `Authorization` value is a signature (rather than `Bearer`).
+    public static func isSigned(_ header: String?) -> Bool {
+        header?.lowercased().hasPrefix(scheme.lowercased() + " ") == true
+    }
+
+    /// Reads `FindGood-HMAC id=…, ts=…, nonce=…, sig=…` (any order); nil when it isn't one or a part is missing or malformed.
+    public static func parse(_ header: String) -> VaultRequestSignature? {
+        guard isSigned(header) else { return nil }
+        var fields: [String: String] = [:]
+        for part in header.dropFirst(scheme.count + 1).split(separator: ",") {
+            let kv = part.trimmingCharacters(in: .whitespaces).split(separator: "=", maxSplits: 1)
+            guard kv.count == 2 else { return nil }
+            fields[kv[0].lowercased()] = String(kv[1]).trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
+        }
+        guard let id = fields["id"], VaultID.isValid(id, prefix: "tok"), let tsText = fields["ts"], let ts = Int64(tsText),
+              let nonce = fields["nonce"], VaultTrust.isNonce(nonce), let sig = fields["sig"], VaultHash.isHex(sig) else { return nil }
+        return VaultRequestSignature(tokenId: id, ts: ts, nonce: nonce, sig: sig.lowercased())
+    }
+
+    /// The request target as it goes on the wire: the percent-encoded path (`/` when empty) and `?query` when there is one.
+    public static func target(of url: URL) -> String {
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: true)
+        let path = components?.percentEncodedPath.vaultNonEmpty ?? "/"
+        guard let query = components?.percentEncodedQuery else { return path }
+        return path + "?" + query
+    }
+
+    /// Signs `request` (its method and URL as they stand) with `key`, and says the body's SHA-256 in `X-Content-SHA256`.
+    public static func sign(_ request: inout URLRequest, key: Data, tokenId: String, bodySHA256: String, now: Date = Date()) {
+        let signature = make(key: key, tokenId: tokenId, method: request.httpMethod ?? "GET", target: target(of: request.url!),
+                             bodySHA256: bodySHA256, now: now)
+        request.setValue(signature.header, forHTTPHeaderField: "Authorization")
+        request.setValue(bodySHA256.lowercased(), forHTTPHeaderField: bodyHeader)
+    }
+}
+
+// MARK: - No redirects
+
+/// Every URLSession call FindGood makes to a base goes through here: a redirect is never followed (the task's delegate
+/// answers nil), and an answer that is a redirect, or came from another address than asked, is an error in plain words.
+/// A redirect is how something at the typed address would pass a hello on to the real base and keep the rest for itself.
+public enum VaultHTTP {
+    /// Refuses every redirect, for any session (it's the task's own delegate).
+    final class NoRedirects: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
+    static let noRedirects = NoRedirects()
+
+    /// Sends `request` (with `body`, or a file's bytes streamed from disk) without following redirects. Throws what
+    /// URLSession throws; a redirect comes back as a `redirect` VaultError.
+    static func send(_ session: URLSession, _ request: URLRequest, body: Data? = nil, file: URL? = nil) async throws -> (Data, HTTPURLResponse) {
+        let result: (Data, URLResponse)
+        if let file {
+            result = try await session.upload(for: request, fromFile: file, delegate: noRedirects)
+        } else if let body {
+            result = try await session.upload(for: request, from: body, delegate: noRedirects)
+        } else {
+            result = try await session.data(for: request, delegate: noRedirects)
+        }
+        guard let http = result.1 as? HTTPURLResponse else { throw VaultError.unavailable("The base didn't answer in HTTP.") }
+        if let problem = redirectProblem(http, asked: request.url) { throw problem }
+        return (result.0, http)
+    }
+
+    /// Plain words when an answer is a redirect, or came from another address than `asked`; nil when it's fine.
+    static func redirectProblem(_ response: HTTPURLResponse, asked: URL?) -> VaultError? {
+        let host = asked?.host ?? response.url?.host ?? "that address"
+        let moved = (300..<400).contains(response.statusCode)
+        let elsewhere = asked.map { Self.sameAddress($0, response.url) == false } ?? false
+        guard moved || elsewhere else { return nil }
+        return redirected(host: host, status: response.statusCode)
+    }
+
+    static func redirected(host: String, status: Int) -> VaultError {
+        VaultError(status: 421, code: "not_your_base",
+                   message: "The Mac answering at \(host) tried to send FindGood somewhere else (HTTP \(status)). FindGood doesn't follow that, so "
+                       + "nothing more was sent. Check you're on your home network or Tailscale.")
+    }
+
+    /// The same scheme, host and port (a nil answer URL is taken as the one asked).
+    static func sameAddress(_ a: URL, _ b: URL?) -> Bool {
+        guard let b else { return true }
+        return a.scheme?.lowercased() == b.scheme?.lowercased() && a.host?.lowercased() == b.host?.lowercased() && a.port == b.port
+    }
+}
+
+// MARK: - The network this Mac is on
+
+/// Counts changes of this Mac's network path (`NWPathMonitor`): Wi-Fi joined or left, Ethernet, a VPN up or down. A
+/// proof that a base is this Mac's own (`VaultBaseProof`) holds only on the path it was made on.
+public final class VaultNetworkWatch: @unchecked Sendable {
+    public static let shared = VaultNetworkWatch()
+
+    private let lock = NSLock()
+    private var count = 0
+    private var monitor: NWPathMonitor?
+    private var sawFirst = false
+
+    /// Goes up whenever the path changes. Starts watching the first time it's asked.
+    public var generation: Int {
+        start()
+        return lock.withLock { count }
+    }
+
+    private func start() {
+        let monitor: NWPathMonitor? = lock.withLock {
+            guard self.monitor == nil else { return nil }
+            let made = NWPathMonitor()
+            self.monitor = made
+            return made
+        }
+        guard let monitor else { return }
+        monitor.pathUpdateHandler = { [weak self] _ in self?.changed() }
+        monitor.start(queue: DispatchQueue(label: "findgood.vault.network-watch"))
+    }
+
+    private func changed() {
+        lock.withLock {
+            // The first answer is the path as it is now, not a change.
+            if !sawFirst { sawFirst = true; return }
+            count += 1
+        }
+    }
+
+    /// As if the path changed (tests).
+    func noteChange() { lock.withLock { count += 1 } }
+}

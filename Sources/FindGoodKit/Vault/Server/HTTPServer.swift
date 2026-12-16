@@ -12,13 +12,18 @@ public struct HTTPRoute: @unchecked Sendable {
     public var tokenOptional: Bool
     public var bodyLimit: Int64
     public var streamsBody: Bool
+    /// The header (lowercased) that says the body's SHA-256 for a signed request: `x-content-sha256`, or a trip chunk's
+    /// `x-chunk-sha256` (which the chunk's handler checks against the bytes too).
+    public var bodyHashHeader: String
     public var handler: @Sendable (HTTPRequest) async throws -> HTTPResponse
 
     public init(_ method: String, _ pattern: String, scope: VaultScope?, tokenOptional: Bool = false, bodyLimit: Int64 = 1 << 20,
-                streamsBody: Bool = false, handler: @escaping @Sendable (HTTPRequest) async throws -> HTTPResponse) {
+                streamsBody: Bool = false, bodyHashHeader: String = "x-content-sha256",
+                handler: @escaping @Sendable (HTTPRequest) async throws -> HTTPResponse) {
         self.method = method
         self.pattern = pattern.split(separator: "/").map(String.init)
-        self.scope = scope; self.tokenOptional = tokenOptional; self.bodyLimit = bodyLimit; self.streamsBody = streamsBody; self.handler = handler
+        self.scope = scope; self.tokenOptional = tokenOptional; self.bodyLimit = bodyLimit; self.streamsBody = streamsBody
+        self.bodyHashHeader = bodyHashHeader.lowercased(); self.handler = handler
     }
 
     /// The `{name}` parts when `path` fits the pattern.
@@ -338,6 +343,7 @@ final class HTTPConnection: @unchecked Sendable {
         var keepAlive = requestLine[2] == "HTTP/1.1" ? !connectionHeader.contains("close") : connectionHeader.contains("keep-alive")
         let (path, query) = HTTPRequest.split(target: requestLine[1])
         var request = HTTPRequest(method: method, path: path, query: query, headers: headers, remote: remote)
+        request.target = requestLine[1]
 
         if headers["transfer-encoding"].map({ !$0.lowercased().contains("identity") }) == true {
             refuse(.error(VaultError(status: 411, code: "length_required", message: "Send the body with a Content-Length."))); return
@@ -357,13 +363,14 @@ final class HTTPConnection: @unchecked Sendable {
             route = found
             request.params = params
         }
+        // The gate knows how long the body will be (a signed request without one signs the empty body).
+        request.bodyBytes = length
         if let refusal = server.gate(&request, route) {
             answerOrRefuse(.error(refusal), bodyLength: length, keepAlive: keepAlive); return
         }
         guard length <= route.bodyLimit else {
             refuse(.error(VaultError.tooLarge("That's \(length) bytes; \(path) takes at most \(route.bodyLimit).")), drain: length); return
         }
-        request.bodyBytes = length
         if length > 0, headers["expect"]?.lowercased() == "100-continue" {
             connection.send(content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), completion: .contentProcessed { _ in })
         }
@@ -405,9 +412,22 @@ final class HTTPConnection: @unchecked Sendable {
         let handler = route.handler
         Task {
             let response: HTTPResponse
-            do { response = try await handler(request) } catch { response = .error(error) }
+            if let problem = Self.bodyProblem(request) {
+                response = .error(problem)
+            } else {
+                do { response = try await handler(request) } catch { response = .error(error) }
+            }
             self.queue.async { self.send(response, method: request.method, keepAlive: keepAlive && !self.peerDone, spooled: request.bodyFile) }
         }
+    }
+
+    /// A signed request's body that isn't the one its head declared (and its signature covers): 422, and the handler never
+    /// sees it. A streamed body's SHA-256 was worked out as it arrived; one in memory is hashed here.
+    static func bodyProblem(_ request: HTTPRequest) -> VaultError? {
+        guard let wanted = request.expectedBodySHA256?.lowercased() else { return nil }
+        let arrived = request.bodyFile != nil ? (request.bodySHA256 ?? "") : VaultHash.data(request.body)
+        guard !VaultTokens.same(arrived, wanted) else { return nil }
+        return .unprocessable("What arrived isn't what was signed (its SHA-256 doesn't match): send it again.")
     }
 
     // MARK: Writing

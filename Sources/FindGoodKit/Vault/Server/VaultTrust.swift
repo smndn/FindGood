@@ -3,16 +3,19 @@ import CryptoKit
 
 /// How a paired Mac knows the base it talks to is its own, and that a receipt came from it (docs/API.md, "Trust").
 ///
-/// The base keeps only the SHA-256 of each token (`VaultTokens.Token.hash`); the device keeps the token. That digest is
-/// a key both hold and nobody else does:
+/// The base keeps only the SHA-256 of each token (`VaultTokens.Token.hash`); the device keeps the token. That digest, K,
+/// is a key both hold and nobody else does, and the token itself never crosses the network after pairing:
 ///
-/// - **Hello.** Before a client sends its bearer token to a base it hasn't proved this session, it sends
-///   `POST /v1/hello {nonce, keyId}` with no token. The base answers `{baseId, proof}`, where `proof` is
-///   HMAC-SHA256(key: SHA-256(token), message: the nonce). A Mac that merely answers at the typed address (another
-///   device holding `studio.local` on hotel Wi-Fi) can't make it, so it never sees the token or the footage.
+/// - **Signed requests.** Every call is signed with K (`VaultRequestSignature`), never sent with the token, so
+///   something that sees a request learns nothing it can sign with.
+/// - **Hello.** Before a client sends anything to a base it hasn't proved on this network lately, it sends
+///   `POST /v1/hello {nonce, keyId}`. The base answers `{baseId, tokenId, proof}`, where `proof` is
+///   HMAC-SHA256(K, `findgood-hello-v2 \n nonce \n baseId \n tokenId`). A Mac that merely answers at the typed address
+///   (another device holding `studio.local` on hotel Wi-Fi) can't make it, so it never gets a request or footage.
+/// - **No redirects.** A redirect is never followed (`VaultHTTP`): that's how an impostor would pass a hello on.
 /// - **Pinning.** At pairing the base says its `baseId`; the client keeps it and refuses a base that says another.
 /// - **Signed receipts.** Each `ArrivalReceipt` the base sends is signed (HMAC-SHA256 over its canonical JSON) with the
-///   uploading token's key; `ClearanceBook` keeps only receipts whose signature checks, so nothing but the base can say
+///   uploading token's K; `ClearanceBook` keeps only receipts whose signature checks, so nothing but the base can say
 ///   footage arrived.
 public enum VaultTrust {
     /// The key a token gives: SHA-256 of the token's text (the 32 bytes the base keeps as `hash`).
@@ -30,8 +33,11 @@ public enum VaultTrust {
         hex(Data(HMAC<SHA256>.authenticationCode(for: message, using: SymmetricKey(data: key))))
     }
 
-    /// The hello's proof for `nonce`.
-    public static func proof(key: Data, nonce: String) -> String { mac(key: key, Data(nonce.utf8)) }
+    /// The hello's proof: HMAC(K, `findgood-hello-v2 \n nonce \n baseId \n tokenId`). It speaks for the base's id and the
+    /// token's id too, so neither can be swapped on the way.
+    public static func proof(key: Data, nonce: String, baseId: String, tokenId: String) -> String {
+        mac(key: key, Data("findgood-hello-v2\n\(nonce)\n\(baseId)\n\(tokenId)".utf8))
+    }
 
     /// 32 random bytes, hex.
     public static func makeNonce() -> String {
@@ -40,8 +46,8 @@ public enum VaultTrust {
         return hex(Data(bytes))
     }
 
-    /// A nonce is 32 to 128 lowercase hex characters: never JSON, so a hello's proof can never stand for a receipt's
-    /// signature (the same key signs both).
+    /// A nonce is 32 to 128 lowercase hex characters. What K signs never looks like anything else K signs: a hello's
+    /// proof starts `findgood-hello-v2`, a request's signature with its method, a receipt is JSON.
     public static func isNonce(_ text: String) -> Bool {
         (32...128).contains(text.count) && text.allSatisfy { "0123456789abcdef".contains($0) }
     }
@@ -154,36 +160,58 @@ public struct VaultHelloRequest: Codable, Equatable, Sendable {
 public struct VaultHelloResult: Codable, Equatable, Sendable {
     /// The base's own id (its location id, `identity.json`), as `VaultPairResult.baseId` said at pairing.
     public var baseId: String
-    /// HMAC-SHA256(key: SHA-256(token), message: nonce), hex.
+    /// The id of the token whose key was proved: what this device signs its requests with (`id=` in `FindGood-HMAC`).
+    public var tokenId: String?
+    /// `VaultTrust.proof(key:nonce:baseId:tokenId:)`, hex.
     public var proof: String
-    public init(baseId: String, proof: String) { self.baseId = baseId; self.proof = proof }
+    public init(baseId: String, tokenId: String?, proof: String) { self.baseId = baseId; self.tokenId = tokenId; self.proof = proof }
 }
 
-/// Proves, before a client sends its token, that the base at `base` holds this token's key (and is the base it was
-/// paired with, when `pinnedBaseId` is known). Remembered for `lifetime`, and forgotten after any call that couldn't
-/// reach the base, so a Mac that moves to another network proves the base again before it sends anything.
+/// Proves, before a client sends anything, that the base at `base` holds this token's key (and is the base it was paired
+/// with, when `pinnedBaseId` is known), and signs the client's requests with that key. A proof holds for `lifetime`, on
+/// the network path it was made on (`VaultNetworkWatch`), and is forgotten after any call that couldn't reach the base
+/// or was redirected, so a Mac that moves to another network proves the base again before it sends anything.
 public final class VaultBaseProof: @unchecked Sendable {
     public let base: URL
     public let pinnedBaseId: String?
     public let lifetime: TimeInterval
-    private let key: Data
+    /// K: SHA-256 of the token. Never sent.
+    let key: Data
+    private let givenTokenId: String?
+    private let network: VaultNetworkWatch
     private let lock = NSLock()
     private var provedAt: Date?
+    private var provedOn = 0
+    private var learnedTokenId: String?
+    private var learnedBaseId: String?
 
-    public init(base: URL, token: String, pinnedBaseId: String?, lifetime: TimeInterval = 120) {
+    public init(base: URL, token: String, tokenId: String? = nil, pinnedBaseId: String?, lifetime: TimeInterval = 120,
+                network: VaultNetworkWatch = .shared) {
         self.base = base
         self.key = VaultTrust.key(token: token)
+        self.givenTokenId = tokenId
         self.pinnedBaseId = pinnedBaseId
         self.lifetime = lifetime
+        self.network = network
     }
 
     /// Asks again next time.
     public func forget() { lock.withLock { provedAt = nil } }
 
-    /// Proves the base unless it was proved within `lifetime`. Throws `VaultError` code `not_your_base` (plain words) when
-    /// it can't or won't prove itself; nothing else was sent to it.
+    /// The token's id: as given, else as the base's hello said it.
+    public var tokenId: String? { lock.withLock { learnedTokenId ?? givenTokenId } }
+
+    /// The base id the last good hello proved (to pin a pairing from before ids, `VaultLink`).
+    public var provedBaseId: String? { lock.withLock { learnedBaseId } }
+
+    /// Whether a proof is held now (it may still have run out, or the network changed).
+    var isProved: Bool { lock.withLock { provedAt != nil } }
+
+    /// Proves the base unless it was proved within `lifetime` on this network. Throws `VaultError` code `not_your_base`
+    /// (plain words) when it can't or won't prove itself; nothing else was sent to it.
     public func ensure(session: URLSession) async throws {
-        if let at = lock.withLock({ provedAt }), Date().timeIntervalSince(at) < lifetime { return }
+        let generation = network.generation
+        if lock.withLock({ provedAt.map { Date().timeIntervalSince($0) < lifetime && provedOn == generation } ?? false }) { return }
         let host = base.host ?? base.absoluteString
         let nonce = VaultTrust.makeNonce()
         var components = URLComponents(url: base, resolvingAgainstBaseURL: false)!
@@ -193,33 +221,52 @@ public final class VaultBaseProof: @unchecked Sendable {
         request.timeoutInterval = 30
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let body = try VaultJSON.encoder.encode(VaultHelloRequest(nonce: nonce, keyId: VaultTrust.keyId(key: key)))
-        let data: Data, response: URLResponse
-        do { (data, response) = try await session.upload(for: request, from: body) } catch {
+        let data: Data, response: HTTPURLResponse
+        do { (data, response) = try await VaultHTTP.send(session, request, body: body) } catch let error as VaultError {
+            throw error
+        } catch {
             throw VaultError.unavailable("Couldn't reach the base at \(host): \(error.localizedDescription)")
         }
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard status == 200, let answer = try? VaultJSON.decoder.decode(VaultHelloResult.self, from: data) else {
-            switch status {
+        guard response.statusCode == 200, let answer = try? VaultJSON.decoder.decode(VaultHelloResult.self, from: data) else {
+            switch response.statusCode {
             case 404:
                 throw Self.notYourBase("The Mac answering at \(host) didn't prove it's your home base (its FindGood may be older than this Mac's: update it). FindGood sent it nothing.")
-            // The base doesn't know this key: most often this Mac's pass was taken back (or it paired again elsewhere).
-            // Still nothing is sent; only the words point at pairing again.
+            // A refusal nothing proves: whatever answered may not be the base at all, so the words never say to pair
+            // again (pairing through an impostor would pin it).
             case 401:
-                throw Self.notYourBase("The Mac answering at \(host) doesn't know this Mac's pass, so FindGood sent it nothing. If it is your home base, "
-                    + "this Mac's pass was taken back: Pair it again in Settings › Home base (at home, or over the base's Tailscale address).")
+                throw Self.unconfirmed
             default:
                 throw Self.notYourBase("The Mac answering at \(host) didn't prove it's your home base, so FindGood sent it nothing. Away from home? Use the base's Tailscale address.")
             }
         }
-        guard VaultTrust.same(answer.proof, VaultTrust.proof(key: key, nonce: nonce)) else {
+        // An older base says no token id; one this Mac was given stands in (the proof then can't check, and says so).
+        let tokenId = answer.tokenId ?? givenTokenId ?? ""
+        guard VaultTrust.same(answer.proof.lowercased(), VaultTrust.proof(key: key, nonce: nonce, baseId: answer.baseId, tokenId: tokenId)) else {
             throw Self.notYourBase("The Mac answering at \(host) isn't your home base: it doesn't hold this Mac's key. FindGood sent it nothing. "
                 + "Away from home? Use the base's Tailscale address.")
         }
         if let pinned = pinnedBaseId, answer.baseId != pinned {
-            throw Self.notYourBase("The base answering at \(host) isn't the one this Mac was paired with. FindGood sent it nothing. If you set up a new base, pair this Mac again.")
+            throw Self.notYourBase("The base answering at \(host) isn't the one this Mac was paired with. FindGood sent it nothing. If you set up a new base, choose Forget, then pair this Mac with it.")
         }
-        lock.withLock { provedAt = Date() }
+        lock.withLock {
+            provedAt = Date()
+            provedOn = generation
+            learnedTokenId = tokenId
+            learnedBaseId = answer.baseId
+        }
     }
+
+    /// Signs `request` (as it stands) for the proved base: `Authorization: FindGood-HMAC …` and `X-Content-SHA256`. Call
+    /// after `ensure`.
+    public func sign(_ request: inout URLRequest, bodySHA256: String = VaultRequestSignature.emptyBodySHA256) throws {
+        guard let tokenId, !tokenId.isEmpty else {
+            throw VaultError.unavailable("The home base didn't say which pass this is: update FindGood on the base.")
+        }
+        VaultRequestSignature.sign(&request, key: key, tokenId: tokenId, bodySHA256: bodySHA256)
+    }
+
+    /// When nothing proves the refusal came from the base.
+    static let unconfirmed = notYourBase("Couldn't confirm this is your home base. Check you're on your home network or Tailscale.")
 
     static func notYourBase(_ words: String) -> VaultError { VaultError(status: 421, code: "not_your_base", message: words) }
 }
