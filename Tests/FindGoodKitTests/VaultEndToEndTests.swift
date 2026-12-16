@@ -408,9 +408,19 @@ final class LocalRclone: RcloneRunning, @unchecked Sendable {
             }
             return RcloneRunResult(exitStatus: 0, stdout: String(decoding: try JSONEncoder().encode(items), as: UTF8.self))
         case "copy":
-            let source = URL(fileURLWithPath: arguments[1], isDirectory: true), destination = URL(fileURLWithPath: arguments[2], isDirectory: true)
-            guard let at = arguments.firstIndex(of: "--files-from") else { return RcloneRunResult(exitStatus: 1, stderr: "missing --files-from") }
-            let list = try String(contentsOfFile: arguments[at + 1], encoding: .utf8).split(whereSeparator: \.isNewline).map(String.init)
+            let source: URL
+            let destination: URL
+            if let dash = arguments.firstIndex(of: "--"), dash + 2 < arguments.count {
+                source = URL(fileURLWithPath: arguments[dash + 1], isDirectory: true)
+                destination = URL(fileURLWithPath: arguments[dash + 2], isDirectory: true)
+            } else {
+                source = URL(fileURLWithPath: arguments[1], isDirectory: true)
+                destination = URL(fileURLWithPath: arguments[2], isDirectory: true)
+            }
+            guard let at = arguments.firstIndex(of: "--files-from-raw"), at + 1 < arguments.count else {
+                return RcloneRunResult(exitStatus: 1, stderr: "missing --files-from-raw")
+            }
+            let list = try String(contentsOfFile: arguments[at + 1], encoding: .utf8).split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
             var total: Int64 = 0
             for path in list where !path.isEmpty {
                 let to = destination.appendingPathComponent(path)

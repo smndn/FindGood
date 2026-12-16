@@ -507,11 +507,16 @@ final class VaultBackupTests: XCTestCase {
     }
 
     func testRcloneRunnerCancelsProcessGroupCleanly() async throws {
-        // Use /bin/sh to verify posix_spawn process-group termination on Swift task cancellation.
-        let runner = RcloneRunner(executableURL: URL(fileURLWithPath: "/bin/sh"))
+        // Use a tiny executable script to verify posix_spawn process-group termination on Swift task cancellation
+        // while still passing an allowlisted rclone verb.
+        let fakeScript = tempRoot.appendingPathComponent("fake-rclone.sh")
+        try Data("#!/bin/sh\nsleep 30\n".utf8).write(to: fakeScript)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeScript.path)
+
+        let runner = RcloneRunner(executableURL: fakeScript)
         let started = Date()
         let task = Task {
-            try await runner.run(arguments: ["-c", "sleep 30"], onProgress: nil)
+            try await runner.run(arguments: ["version"], onProgress: nil)
         }
         try await Task.sleep(nanoseconds: 150_000_000)
         task.cancel()
@@ -564,6 +569,95 @@ final class VaultBackupTests: XCTestCase {
         )
         XCTAssertTrue(status.summaryText.hasPrefix("Backed up "))
         XCTAssertEqual(status.etaText, "About 3 hours left")
+    }
+
+    // MARK: - H5: --files-from-raw, `--` before positional args, strict verb allowlist
+
+    func testH5RcloneUsesFilesFromRawDoubleDashAndStrictVerbAllowlist() async throws {
+        // 1. Strict verb allowlist: reject leading flags (including value-taking flag bypasses), unlisted verbs, empty args.
+        for bad in [
+            [],
+            ["--config", "/tmp/c", "purge", "gdrive:dst"],
+            ["--config", "copy", "purge", "gdrive:dst"],
+            ["-v", "copy", "/src", "gdrive:dst"],
+            ["--", "copy", "/src", "gdrive:dst"],
+            ["bisync", "/src", "gdrive:dst"],
+            ["config"],
+            ["backend", "copyid", "gdrive:"],
+            ["mount", "gdrive:", "/tmp/m"],
+            ["check", "/src", "gdrive:dst"]
+        ] {
+            XCTAssertThrowsError(try RcloneRunner.validateSafeCommand(bad), "Expected refusal for \(bad)") { error in
+                guard case BackupError.forbiddenCommand = error else {
+                    XCTFail("Expected BackupError.forbiddenCommand for \(bad), got \(error)")
+                    return
+                }
+            }
+        }
+        // All 6 allowlisted verbs must be accepted when first argument.
+        for allowed in ["copy", "copyto", "lsjson", "version", "about", "listremotes"] {
+            XCTAssertNoThrow(try RcloneRunner.validateSafeCommand([allowed]), "Expected \(allowed) to be allowed")
+        }
+
+        // 2. Filenames starting with #, ;, leading/trailing spaces, and leading - (at column 0, as in HomeBase's folders: [""])
+        // must upload and verify verbatim.
+        let trickyNames = [
+            "#hash-clip.mov",
+            ";semi-clip.mov",
+            " leading-space.mov",
+            "trailing-space .mov",
+            "-dash-clip.mov"
+        ]
+        for (i, path) in trickyNames.enumerated() {
+            try writeFile(under: masterRoot, relativePath: path, content: "tricky-bytes-\(i)")
+        }
+
+        let runner = FakeRcloneRunner(remoteRoot: remoteRoot)
+        let config = BackupConfig(
+            masterRoot: masterRoot,
+            remote: remoteRoot.path,
+            folders: [""],
+            schedule: .anyTime
+        )
+        let backup = DriveBackup(config: config, runner: runner, stateFolder: stateFolder)
+        let result = try await backup.run()
+
+        XCTAssertEqual(result.stopReason, .completed, result.message)
+        XCTAssertEqual(Set(result.verifiedFiles), Set(trickyNames))
+
+        // 3. Copy call must use --files-from-raw (not --files-from) and `--` before positional src & dst.
+        let copyCall = try XCTUnwrap(runner.recordedCalls.first { $0.first == "copy" })
+        XCTAssertTrue(copyCall.contains("--files-from-raw"), "Expected --files-from-raw in \(copyCall)")
+        XCTAssertFalse(copyCall.contains("--files-from"), "Must not use --files-from in \(copyCall)")
+        let copyDashIdx = try XCTUnwrap(copyCall.firstIndex(of: "--"), "Expected `--` before positional args in \(copyCall)")
+        XCTAssertEqual(Array(copyCall[(copyDashIdx + 1)...]), [masterRoot.path, remoteRoot.path])
+
+        // 4. lsjson calls (both listRemote and listFile) must put `--` immediately before the positional target.
+        let lsjsonCalls = runner.recordedCalls.filter { $0.first == "lsjson" }
+        XCTAssertFalse(lsjsonCalls.isEmpty)
+        for call in lsjsonCalls {
+            let dashIdx = try XCTUnwrap(call.firstIndex(of: "--"), "Expected `--` before target in \(call)")
+            XCTAssertEqual(call.count - dashIdx, 2, "Expected exactly one positional target after `--` in \(call)")
+        }
+    }
+
+    func testH5NewlineFilenameIsRejectedCleanlyInsteadOfSplittingFileList() async throws {
+        try writeFile(under: masterRoot, relativePath: "RawFootage/MAY-26/good.mov", content: "good-bytes")
+        try writeFile(under: masterRoot, relativePath: "RawFootage/MAY-26/bad\nname.mov", content: "newline-bytes")
+
+        let runner = FakeRcloneRunner(remoteRoot: remoteRoot)
+        let config = BackupConfig(
+            masterRoot: masterRoot,
+            remote: remoteRoot.path,
+            folders: ["RawFootage"],
+            schedule: .anyTime
+        )
+        let backup = DriveBackup(config: config, runner: runner, stateFolder: stateFolder)
+        let result = try await backup.run()
+
+        XCTAssertEqual(result.stopReason, .completedWithProblems)
+        XCTAssertEqual(result.verifiedFiles, ["RawFootage/MAY-26/good.mov"])
+        XCTAssertEqual(result.failedFiles.map(\.path), ["RawFootage/MAY-26/bad\nname.mov"])
     }
 }
 
@@ -685,16 +779,32 @@ private final class FakeRcloneRunner: RcloneRunning, @unchecked Sendable {
         speed: Double,
         onProgress: (@Sendable (RcloneProgress) -> Void)?
     ) throws -> RcloneRunResult {
-        guard arguments.count >= 3 else {
+        let srcRoot: URL
+        let dstRoot: URL
+        if let dashIdx = arguments.firstIndex(of: "--"), dashIdx + 2 < arguments.count {
+            srcRoot = URL(fileURLWithPath: arguments[dashIdx + 1], isDirectory: true)
+            dstRoot = URL(fileURLWithPath: arguments[dashIdx + 2], isDirectory: true)
+        } else if arguments.count >= 3 {
+            srcRoot = URL(fileURLWithPath: arguments[1], isDirectory: true)
+            dstRoot = URL(fileURLWithPath: arguments[2], isDirectory: true)
+        } else {
             return RcloneRunResult(exitStatus: 1, stderr: "missing copy src/dst")
         }
-        let srcRoot = URL(fileURLWithPath: arguments[1], isDirectory: true)
-        let dstRoot = URL(fileURLWithPath: arguments[2], isDirectory: true)
-        guard let ffIdx = arguments.firstIndex(of: "--files-from"), ffIdx + 1 < arguments.count else {
-            return RcloneRunResult(exitStatus: 1, stderr: "missing --files-from")
+
+        let relPaths: [String]
+        if let rawIdx = arguments.firstIndex(of: "--files-from-raw"), rawIdx + 1 < arguments.count {
+            let listText = try String(contentsOfFile: arguments[rawIdx + 1], encoding: .utf8)
+            relPaths = listText.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+        } else if let ffIdx = arguments.firstIndex(of: "--files-from"), ffIdx + 1 < arguments.count {
+            // Simulate real rclone `--files-from`: strips leading/trailing spaces and drops `#`/`;` comment lines.
+            let listText = try String(contentsOfFile: arguments[ffIdx + 1], encoding: .utf8)
+            relPaths = listText
+                .split(whereSeparator: \.isNewline)
+                .map { String($0).trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty && !$0.hasPrefix("#") && !$0.hasPrefix(";") }
+        } else {
+            return RcloneRunResult(exitStatus: 1, stderr: "missing --files-from-raw")
         }
-        let listText = try String(contentsOfFile: arguments[ffIdx + 1], encoding: .utf8)
-        let relPaths = listText.split(whereSeparator: \.isNewline).map(String.init).filter { !$0.isEmpty }
 
         var totalBytes: Int64 = 0
         for rel in relPaths {

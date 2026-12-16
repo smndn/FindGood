@@ -472,6 +472,24 @@ public final class DriveBackup: @unchecked Sendable {
                 continue
             }
 
+            // Reject filenames containing line breaks that would split `--files-from-raw` entries.
+            if nextItem.relativePath.contains("\n") || nextItem.relativePath.contains("\r") {
+                let msg = "File name contains a line break and can't be sent in a batch list: \(nextItem.relativePath)"
+                failedFiles.append((nextItem.relativePath, msg))
+                ledger.lastProblem = msg
+                ledger.entries[nextItem.relativePath] = BackupLedgerEntry(
+                    relativePath: nextItem.relativePath,
+                    bytes: nextItem.bytes,
+                    state: .failed,
+                    problem: msg,
+                    updatedAt: now
+                )
+                try store.saveLedger(ledger)
+                onEvent?(.failed(relativePath: nextItem.relativePath, message: msg))
+                index += 1
+                continue
+            }
+
             if nextItem.bytes > remainingBudget {
                 if bytesToday == 0 && nextItem.bytes > config.dailyBudgetBytes {
                     let msg = "File is larger than the daily backup budget: \(nextItem.relativePath)"
@@ -514,6 +532,9 @@ public final class DriveBackup: @unchecked Sendable {
                    !candidate.requiresOverwriteApproval {
                     index += 1
                     continue
+                }
+                if candidate.relativePath.contains("\n") || candidate.relativePath.contains("\r") {
+                    break
                 }
                 if !batch.isEmpty && batchBytes + candidate.bytes > remainingBudget {
                     break
@@ -823,9 +844,7 @@ public final class DriveBackup: @unchecked Sendable {
     public func copyArguments(filesFromPath: String) -> [String] {
         var args = [
             "copy",
-            config.masterRoot.path,
-            config.remote,
-            "--files-from", filesFromPath,
+            "--files-from-raw", filesFromPath,
             "--drive-stop-on-upload-limit",
             "--transfers", "2",
             "--drive-chunk-size", "256M",
@@ -836,6 +855,7 @@ public final class DriveBackup: @unchecked Sendable {
         if let bwlimit = config.bandwidthLimit?.trimmingCharacters(in: .whitespacesAndNewlines), !bwlimit.isEmpty {
             args.append(contentsOf: ["--bwlimit", bwlimit])
         }
+        args.append(contentsOf: ["--", config.masterRoot.path, config.remote])
         return args
     }
 
@@ -843,6 +863,11 @@ public final class DriveBackup: @unchecked Sendable {
         _ batch: [BackupPlanItem],
         onEvent: (@Sendable (BackupEvent) -> Void)?
     ) async throws -> RcloneRunResult {
+        for item in batch {
+            if item.relativePath.contains("\n") || item.relativePath.contains("\r") {
+                throw BackupError.invalidPlan("File name contains a line break and can't be sent in a batch list: \(item.relativePath)")
+            }
+        }
         let scratchDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("findgood-backup-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: scratchDir, withIntermediateDirectories: true)
