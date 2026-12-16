@@ -80,6 +80,8 @@ struct VaultLibrarySummary: Identifiable, Equatable {
     var formerNames: [String] = []
     /// A library from before the vault: no permanent id or no list of drives yet (Set Up for the Vault).
     var needsSetUp = false
+    /// For a B-roll library waiting to be set up: the archive folder FindGood scans for footage, when known.
+    var setUpMasterPath: String? = nil
 
     var master: VaultLocationSummary? { locations.first { $0.location.role == .master } }
 }
@@ -206,6 +208,8 @@ protocol VaultLibrariesSource: AnyObject {
     func refresh()
     /// Gives a library from before the vault its permanent id and its list of drives.
     func setUp(_ libraryId: String) async throws
+    /// Gives a library from before the vault its permanent id and its list of drives, with an explicitly confirmed archive folder.
+    func setUp(_ libraryId: String, master: String?) async throws
     /// The organisation typed last, for a new library when there's no Good Junk list.
     var suggestedOrganisation: String? { get }
 }
@@ -214,6 +218,7 @@ extension VaultLibrariesSource {
     func attach(_ model: VaultLibrariesModel) {}
     func refresh() {}
     func setUp(_ libraryId: String) async throws {}
+    func setUp(_ libraryId: String, master: String?) async throws { try await setUp(libraryId) }
     var suggestedOrganisation: String? { nil }
 }
 
@@ -225,12 +230,14 @@ final class VaultLibrariesModel: ObservableObject {
         case rename(String)
         case brief(String)
         case locations(String)
+        case setUp(String)
         var id: String {
             switch self {
             case .newLibrary: "new"
             case .rename(let id): "rename-" + id
             case .brief(let id): "brief-" + id
             case .locations(let id): "locations-" + id
+            case .setUp(let id): "setup-" + id
             }
         }
     }
@@ -297,7 +304,13 @@ final class VaultLibrariesModel: ObservableObject {
 
     func setUp(_ id: String) async {
         confirmSetUp = nil
-        do { try await source.setUp(id); reload() }
+        do { try await source.setUp(id); reload(); sheet = nil }
+        catch { problem = "Couldn't set it up: \(error.localizedDescription)" }
+    }
+
+    func setUp(_ id: String, master: String?) async {
+        confirmSetUp = nil
+        do { try await source.setUp(id, master: master); reload(); sheet = nil }
         catch { problem = "Couldn't set it up: \(error.localizedDescription)" }
     }
 

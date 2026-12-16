@@ -277,6 +277,34 @@ final class VaultHomeBaseSettingsTests: XCTestCase {
         XCTAssertEqual(active, customState.standardizedFileURL)
         XCTAssertTrue(FileManager.default.fileExists(atPath: customState.appendingPathComponent("identity.json").path))
     }
+
+    func testVaultInitRefusesInvalidMasterFolders() throws {
+        let library = Library(root: scratch.appendingPathComponent("TravelSSD/B-Roll", isDirectory: true))
+        try library.label(.broll, name: "B-roll")
+
+        // Equal to the library folder: refused.
+        XCTAssertThrowsError(try VaultInit.plan(library, options: .init(master: library.root.path)))
+
+        // Inside the library folder: refused.
+        let inside = library.root.appendingPathComponent("RawFootage", isDirectory: true)
+        try FileManager.default.createDirectory(at: inside, withIntermediateDirectories: true)
+        XCTAssertThrowsError(try VaultInit.plan(library, options: .init(master: inside.path)),
+                             "Master inside library folder must be refused")
+
+        // Another folder that holds a .findgood of its own: refused.
+        let otherLib = Library(root: scratch.appendingPathComponent("OtherDrive/B-Roll", isDirectory: true))
+        try otherLib.label(.broll, name: "Other B-roll")
+        XCTAssertThrowsError(try VaultInit.plan(library, options: .init(master: otherLib.root.path)),
+                             "Master holding a .findgood of its own must be refused")
+
+        // A real archive folder (no .findgood, outside library): allowed.
+        let archive = scratch.appendingPathComponent("LocalRAID/RawFootage", isDirectory: true)
+        try FileManager.default.createDirectory(at: archive, withIntermediateDirectories: true)
+        let plan = try VaultInit.plan(library, options: .init(master: archive.path))
+        XCTAssertEqual(plan.master?.root, archive.standardizedFileURL.path)
+        XCTAssertEqual(plan.master?.addOnly, true)
+        XCTAssertEqual(plan.mirror.role, .mirror)
+    }
 }
 
 /// Pairing codes cancelled on the base, and a saved upload queue read without making one.

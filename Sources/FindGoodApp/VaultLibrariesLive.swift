@@ -200,6 +200,7 @@ struct VaultLibraryFolder: Sendable {
                 total: total, kept: kept, recordings360: r360, locations: locations,
                 brief: kind == .music || !exists ? nil : library.savedBrief(), formerNames: info?.formerNames ?? [])
             summary.needsSetUp = info != nil && (info?.id == nil || registry.locations.isEmpty)
+            summary.setUpMasterPath = kind == .broll ? folder.master?.standardizedFileURL.path : nil
             out.append(Built(summary: summary, place: Place(id: id, root: root, kind: kind, master: folder.master, registry: registry, attached: attached),
                              read: read))
         }
@@ -294,21 +295,29 @@ struct VaultLibraryFolder: Sendable {
         return id
     }
 
-    /// Gives a library from before the vault its permanent id and its list of drives (`VaultInit`): the library folder,
-    /// and the archive its clips came from as the add-only master when FindGood knows it. Writes only in `.findgood`.
+    /// Gives a library from before the vault its permanent id and its list of drives (`VaultInit`).
+    /// Never promotes a B-roll library folder into an add-only master: a B-roll master must be the confirmed
+    /// raw-footage archive folder (never equal to or inside the library folder, and never holding `.findgood`).
     func setUp(_ libraryId: String) async throws {
         let place = try place(libraryId)
+        try await setUp(libraryId, master: place.kind == .broll ? place.master?.path : nil)
+    }
+
+    func setUp(_ libraryId: String, master: String?) async throws {
+        let place = try place(libraryId)
+        let trimmed = master?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let chosenMaster: String? = (place.kind == .broll && trimmed?.isEmpty == false) ? trimmed : nil
         try await Task.detached {
             let library = Library(root: place.root)
-            let master = place.kind == .broll ? place.master?.path : nil
-            let plan = try VaultInit.plan(library, options: VaultInit.Options(master: master))
+            let plan = try VaultInit.plan(library, options: VaultInit.Options(master: chosenMaster))
             _ = try VaultInit.apply(plan, to: library)
-            // A library that holds its own originals (Overlay, Music, a new footage library) is its own master.
-            if master == nil {
+            // Only Overlay and Music hold their own originals and may become their own master.
+            // A B-roll library without a confirmed archive stays a mirror (never an add-only master).
+            if place.kind != .broll, chosenMaster == nil {
                 var registry = try library.locations()
                 if registry.master == nil, let at = registry.locations.firstIndex(where: { $0.kind == .volume && $0.root == place.root.path }) {
                     registry.locations[at].role = .master
-                    registry.locations[at].addOnly = place.kind == .broll
+                    registry.locations[at].addOnly = false
                     try library.saveLocations(registry)
                 }
             }

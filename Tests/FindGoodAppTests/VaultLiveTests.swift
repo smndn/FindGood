@@ -99,7 +99,8 @@ final class VaultLiveTests: XCTestCase {
         let set = try XCTUnwrap(model.libraries.first)
         XCTAssertEqual(set.id, info.id)
         XCTAssertFalse(set.needsSetUp)
-        XCTAssertEqual(try library.locations().master?.root, library.root.path, "A library without a known archive is its own master")
+        XCTAssertNil(try library.locations().master, "A B-roll library without a known archive stays a mirror, never an add-only master")
+        XCTAssertEqual(try library.locations().location(of: library)?.role, .mirror)
 
         await model.rename(set.id, to: "Flight Formula B-roll")
         await source.settle()
@@ -313,5 +314,66 @@ final class VaultLiveTests: XCTestCase {
         let brokenProgress = VaultBackupLive.progress(broken, schedule: .overnight, kitSchedule: .overnight, remote: "r", folders: ["RawFootage"], now: night)
         XCTAssertNotEqual(brokenProgress.phase, .running)
         XCTAssertEqual(brokenProgress.headline, "Google Drive didn't answer.")
+    }
+
+    func testSetUpForTheVaultNeverMakesTravelBrollCopyIntoAMaster() async throws {
+        let (library, _) = try oldLibrary()
+        // No archive folder (e.g. a travel SSD copy on a laptop): Set Up must leave it as a mirror, never an add-only master.
+        let (model, source) = live([VaultLibraryFolder(root: library.root, kind: .broll, records: nil, chosen: true, master: nil)])
+        await source.settle()
+        let card = try XCTUnwrap(model.libraries.first)
+
+        await model.setUp(card.id)
+        await source.settle()
+        XCTAssertNil(model.problem)
+        let registry = try library.locations()
+        XCTAssertNil(registry.master, "A B-roll copy without an archive folder must never become an add-only master")
+        let here = try XCTUnwrap(registry.location(of: library))
+        XCTAssertEqual(here.role, .mirror)
+        XCTAssertFalse(here.addOnly)
+
+        // Setting up B-roll with a confirmed archive registers the archive as add-only master and keeps library as mirror.
+        let broll2 = Library(root: temp.appendingPathComponent("B-Roll-2", isDirectory: true))
+        try broll2.label(.broll, name: "B-Roll 2")
+        let archive = temp.appendingPathComponent("LocalRAID/RawFootage", isDirectory: true)
+        try FileManager.default.createDirectory(at: archive, withIntermediateDirectories: true)
+        let (model2, source2) = live([VaultLibraryFolder(root: broll2.root, kind: .broll, records: nil, chosen: true, master: archive)])
+        await source2.settle()
+        let card2 = try XCTUnwrap(model2.libraries.first)
+        XCTAssertEqual(card2.setUpMasterPath, archive.standardizedFileURL.path)
+
+        // Refuses a master equal to library, inside library, or containing .findgood.
+        await model2.setUp(card2.id, master: broll2.root.path)
+        XCTAssertNotNil(model2.problem)
+        model2.problem = nil
+        let nested = broll2.root.appendingPathComponent("Nested", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        await model2.setUp(card2.id, master: nested.path)
+        XCTAssertNotNil(model2.problem)
+        model2.problem = nil
+        await model2.setUp(card2.id, master: library.root.path)
+        XCTAssertNotNil(model2.problem)
+        model2.problem = nil
+
+        // Valid archive succeeds.
+        await model2.setUp(card2.id, master: archive.path)
+        await source2.settle()
+        XCTAssertNil(model2.problem)
+        let reg2 = try broll2.locations()
+        XCTAssertEqual(reg2.master?.root, archive.standardizedFileURL.path)
+        XCTAssertEqual(reg2.master?.addOnly, true)
+        XCTAssertEqual(reg2.location(of: broll2)?.role, .mirror)
+
+        // Overlay library becomes its own master (not add-only).
+        let overlay = Library(root: temp.appendingPathComponent("Overlay", isDirectory: true))
+        try overlay.label(.overlay, name: "Overlay")
+        let (model3, source3) = live([VaultLibraryFolder(root: overlay.root, kind: .overlay, records: nil, chosen: true)])
+        await source3.settle()
+        let card3 = try XCTUnwrap(model3.libraries.first)
+        await model3.setUp(card3.id, master: nil)
+        await source3.settle()
+        XCTAssertNil(model3.problem)
+        XCTAssertEqual(try overlay.locations().master?.root, overlay.root.standardizedFileURL.path)
+        XCTAssertEqual(try overlay.locations().master?.addOnly, false)
     }
 }

@@ -38,6 +38,7 @@ struct VaultLibrariesPage: View {
                 case .rename(let id): if let library = model.library(id) { VaultLibrariesRenameSheet(model: model, library: library) }
                 case .brief(let id): if let library = model.library(id) { VaultLibrariesBriefSheet(model: model, library: library) }
                 case .locations(let id): if let library = model.library(id) { VaultLibrariesLocationsSheet(model: model, library: library) }
+                case .setUp(let id): if let library = model.library(id) { VaultLibrariesSetUpSheet(model: model, library: library) }
                 }
             }
             .alert("FindGood", isPresented: Binding(get: { model.problem != nil }, set: { if !$0 { model.problem = nil } })) {
@@ -260,7 +261,7 @@ struct VaultLibraryCard: View {
             Button("Locations…") { model.sheet = .locations(library.id) }.buttonStyle(.pill(tone.quiet, compact: true))
                 .accessibilityLabel("Where \(library.name)'s files are")
             if library.needsSetUp && !library.readOnly {
-                Button("Set Up for the Vault…") { model.confirmSetUp = library.id }.buttonStyle(.pill(tone.quiet, compact: true))
+                Button("Set Up for the Vault…") { model.sheet = .setUp(library.id) }.buttonStyle(.pill(tone.quiet, compact: true))
                     .help("Give it a permanent ID and a list of its drives, so every Mac and app finds it")
                     .accessibilityLabel("Set up \(library.name) for the vault")
             }

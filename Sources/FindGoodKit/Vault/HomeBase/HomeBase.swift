@@ -436,6 +436,7 @@ public actor HomeBase {
     /// The library's master location for `root`: the registered one when its folder is this, else a new add-only
     /// master. A library whose master is another folder is refused (it never gets a second one).
     static func registerMaster(_ root: URL, in library: Library) throws -> VaultLocation {
+        try VaultInit.validateMaster(root.path, for: library)
         var registry = try library.locations()
         if let existing = registry.master {
             guard VaultInit.samePath(existing.root, root.path) else {

@@ -301,3 +301,89 @@ struct VaultLibrariesRenameSheet: View {
         Task { await model.rename(library.id, to: trimmed) }
     }
 }
+
+// MARK: - Set Up for the Vault
+
+/// Confirms the archive folder (for B-roll) before giving a pre-vault library its permanent ID and locations registry.
+/// Never turns a travel copy into an add-only master.
+struct VaultLibrariesSetUpSheet: View {
+    @ObservedObject var model: VaultLibrariesModel
+    let library: VaultLibrarySummary
+    @State private var masterPath: String
+    @Environment(\.dismiss) private var dismiss
+
+    init(model: VaultLibrariesModel, library: VaultLibrarySummary) {
+        self.model = model
+        self.library = library
+        _masterPath = State(initialValue: library.setUpMasterPath ?? "")
+    }
+
+    private var trimmedMaster: String { masterPath.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        VaultSheet(eyebrow: "Set up for the vault", title: library.name, width: 540) {
+            VaultToneReader { tone in
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("FindGood gives this library a permanent ID and records its drives in .findgood. No footage is touched.")
+                        .font(.system(size: 13)).foregroundStyle(tone.ink.opacity(0.85))
+                        .fixedSize(horizontal: false, vertical: true)
+                    if library.kind == .ownFootage {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Eyebrow("Archive folder (add-only master)", tone: tone.muted)
+                            HStack(spacing: 8) {
+                                Text(trimmedMaster.isEmpty ? "No archive folder chosen" : trimmedMaster)
+                                    .font(trimmedMaster.isEmpty ? .system(size: 12) : Palette.mono(11))
+                                    .foregroundStyle(trimmedMaster.isEmpty ? tone.muted : tone.ink)
+                                    .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 10).padding(.vertical, 7)
+                                    .background(RoundedRectangle(cornerRadius: 6).fill(tone.field))
+                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(tone.rule))
+                                Button("Choose…") { chooseMaster() }.buttonStyle(.pill(tone.quiet, compact: true))
+                                if !trimmedMaster.isEmpty {
+                                    Button("Clear") { masterPath = "" }.buttonStyle(.pill(tone.quiet, compact: true))
+                                }
+                            }
+                            if trimmedMaster.isEmpty {
+                                VaultNote(symbol: "externaldrive", text: "Without an archive folder, this library folder is set up as a travel copy only — never as a master.", caution: false)
+                            } else {
+                                VaultNote(symbol: "checkmark.shield", text: "Confirm this is the raw footage archive FindGood scans (not this library folder or a travel copy). FindGood will mark it add-only.", caution: false)
+                            }
+                        }
+                    } else {
+                        VaultNote(symbol: "checkmark.shield", text: "This library holds its own files, so its folder becomes its master.", caution: false)
+                    }
+                }
+            }
+        } actions: {
+            VaultToneReader { tone in
+                Button("Cancel") { dismiss() }.buttonStyle(.pill(tone.quiet, compact: true)).keyboardShortcut(.cancelAction)
+                Spacer()
+                Button(actionTitle) {
+                    Task {
+                        let chosen = library.kind == .ownFootage ? (trimmedMaster.isEmpty ? nil : trimmedMaster) : nil
+                        await model.setUp(library.id, master: chosen)
+                    }
+                }
+                .buttonStyle(.pill(tone.primary, compact: true))
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+    }
+
+    private var actionTitle: String {
+        if library.kind == .ownFootage {
+            return trimmedMaster.isEmpty ? "Set Up as Travel Copy" : "Confirm Master & Set Up"
+        }
+        return "Set Up"
+    }
+
+    private func chooseMaster() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.message = "Choose the raw footage archive folder FindGood scans (never the library folder or a travel copy)."
+        panel.prompt = "Choose"
+        if panel.runModal() == .OK, let url = panel.url { masterPath = url.path }
+    }
+}
