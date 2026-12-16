@@ -9,6 +9,23 @@ struct SearchWindow: View {
     @EnvironmentObject private var model: ReviewModel
     @EnvironmentObject private var results: Results
     @Environment(\.openWindow) private var openWindow
+    /// The Libraries page (VaultLibrariesPage), the header's last tab.
+    @ObservedObject var libraries: VaultLibrariesModel
+
+    init(libraries: VaultLibrariesModel? = nil) { self.libraries = libraries ?? .shared }
+
+    /// A header tab: one of the searches, or Libraries.
+    private enum Place: Hashable { case scope(Results.Scope), libraries }
+
+    private var place: Binding<Place> {
+        Binding(get: { libraries.isShowing ? .libraries : .scope(results.scope) },
+                set: { place in
+                    switch place {
+                    case .libraries: libraries.isShowing = true
+                    case .scope(let scope): libraries.isShowing = false; results.scope = scope
+                    }
+                })
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -16,25 +33,30 @@ struct SearchWindow: View {
                 HStack(spacing: 14) {
                     Wordmark(height: 20)
                     Spacer()
-                    if results.scope == .memes { PasteLinkButton() }
+                    if results.scope == .memes && !libraries.isShowing { PasteLinkButton() }
                     GatherButton()
                 }
                 CapsuleSwitch(options: [
-                    .init(title: "B-roll", value: Results.Scope.broll, help: "Your own footage (⌘1)"),
-                    .init(title: "Overlay", value: .overlay, help: "Footage found online (⌘2)"),
-                    .init(title: "Memes", value: .memes, help: "Memes you saved, in the Overlay library's Memes folder (⌘3)"),
-                    .init(title: "Music", value: .music, help: "The music CutGood made, found by how it sounds (⌘4)"),
-                    .init(title: "Public Domain", value: .publicDomain, help: "The private Public Domain vault on Warehouse, searched by the shot (⌘5)")
-                ], selection: $results.scope)
+                    .init(title: "B-roll", value: Place.scope(.broll), help: "Your own footage (⌘1)"),
+                    .init(title: "Overlay", value: .scope(.overlay), help: "Footage found online (⌘2)"),
+                    .init(title: "Memes", value: .scope(.memes), help: "Memes you saved, in the Overlay library's Memes folder (⌘3)"),
+                    .init(title: "Music", value: .scope(.music), help: "The music CutGood made, found by how it sounds (⌘4)"),
+                    .init(title: "Public Domain", value: .scope(.publicDomain), help: "The private Public Domain vault on Warehouse, searched by the shot (⌘5)"),
+                    .init(title: "Libraries", value: .libraries, help: "Every library: where its files are and what FindGood looks for (⌘6)")
+                ], selection: place)
             }
             // Room for the window's buttons, which sit over the header.
             .padding(.leading, 84).padding(.trailing, 16)
             .frame(height: 50)
             Rule()
-            switch results.scope {
-            case .music: MusicTab()
-            case .publicDomain: PublicDomainTab()
-            default: SearchMode()
+            if libraries.isShowing {
+                VaultLibrariesPage(model: libraries) { library in place.wrappedValue = .scope(library.kind.scope) }
+            } else {
+                switch results.scope {
+                case .music: MusicTab()
+                case .publicDomain: PublicDomainTab()
+                default: SearchMode()
+                }
             }
         }
         .background(Palette.paper)
