@@ -7,6 +7,7 @@ import FindGoodKit
 /// `GET /v1/backup`, shown read only. FindGood never runs `rclone config` itself; Connect Google Drive opens Terminal
 /// with the command on the clipboard.
 @MainActor final class VaultBackupLive: VaultBackupService {
+    /// Where older builds kept the schedule (the app's own defaults); moved into `HomeBaseSettings` once.
     static let scheduleKey = "vault.backup.schedule"
 
     private weak var model: VaultBackupModel?
@@ -15,19 +16,38 @@ import FindGoodKit
     private var looked = false
     private var polling: Task<Void, Never>?
 
-    init(link: VaultLink = .shared) { self.link = link }
+    private let defaults: UserDefaults
+    private let settingsURL: URL
+    private let homeBase: HomeBase
 
-    /// The app's schedule choice. The base's `DriveBackup` takes its schedule when it's made (HomeBase), so a change
-    /// here is shown at once and used from the base's next start.
-    var schedule: BackupSchedule {
-        get { BackupSchedule(rawValue: UserDefaults.standard.string(forKey: Self.scheduleKey) ?? "") ?? .overnight }
-        set { UserDefaults.standard.set(newValue.rawValue, forKey: Self.scheduleKey) }
+    init(link: VaultLink = .shared, defaults: UserDefaults = .standard, settingsURL: URL = HomeBaseSettings.defaultURL, homeBase: HomeBase = .shared) {
+        self.link = link; self.defaults = defaults; self.settingsURL = settingsURL; self.homeBase = homeBase
+    }
+
+    /// The schedule, as the base's settings keep it (`HomeBaseSettings.backupSchedule`, which `HomeBase.start` gives
+    /// the `DriveBackup`).
+    var schedule: BackupSchedule { Self.schedule(HomeBaseSettings.load(from: settingsURL).backupSchedule) }
+
+    /// The page's two choices from the kit's: any time, or a window (overnight).
+    static func schedule(_ kit: FindGoodKit.BackupSchedule) -> BackupSchedule { kit == .anyTime ? .anyTime : .overnight }
+
+    static func kitSchedule(_ schedule: BackupSchedule) -> FindGoodKit.BackupSchedule { schedule == .anyTime ? .anyTime : .overnight }
+
+    /// A choice an older build kept in the app's defaults goes into the base's settings, once.
+    private func moveOldSchedule() {
+        guard let old = defaults.string(forKey: Self.scheduleKey) else { return }
+        defaults.removeObject(forKey: Self.scheduleKey)
+        guard let choice = BackupSchedule(rawValue: old), FileManager.default.fileExists(atPath: settingsURL.path) else { return }
+        var settings = HomeBaseSettings.load(from: settingsURL)
+        settings.backupSchedule = Self.kitSchedule(choice)
+        try? settings.save(to: settingsURL)
     }
 
     func attach(_ model: VaultBackupModel) {
         self.model = model
+        moveOldSchedule()
         model.setup = .notSetUp(rclone: nil, driveConnected: false)
-        model.remote = HomeBaseSettings.load().driveRemote ?? ""
+        model.remote = HomeBaseSettings.load(from: settingsURL).driveRemote ?? ""
         refresh()
         polling?.cancel()
         polling = Task { [weak self] in
@@ -41,10 +61,10 @@ import FindGoodKit
 
     func refresh() {
         Task {
-            let settings = HomeBaseSettings.load()
+            let settings = HomeBaseSettings.load(from: settingsURL)
             if settings.isOn {
                 model?.readOnlyFrom = nil
-                if let backup = await HomeBase.shared.backup() {
+                if let backup = await homeBase.backup() {
                     let status = await Task.detached { backup.status() }.value
                     model?.setup = .ready
                     model?.progress = Self.progress(status, schedule: schedule, kitSchedule: backup.config.schedule,
@@ -134,16 +154,23 @@ import FindGoodKit
     }
 
     func setRemote(_ remote: String) {
-        var settings = HomeBaseSettings.load()
+        var settings = HomeBaseSettings.load(from: settingsURL)
         let trimmed = remote.trimmingCharacters(in: .whitespacesAndNewlines)
         settings.driveRemote = trimmed.isEmpty ? nil : trimmed
-        do { try settings.save() } catch { model?.note = "Couldn't save it: \(error.localizedDescription)"; return }
+        do { try settings.save(to: settingsURL) } catch { model?.note = "Couldn't save it: \(error.localizedDescription)"; return }
         model?.remote = trimmed
-        refresh()
+        // A running base backs up to the new folder at once (or stops backing up when it's cleared).
+        Task {
+            if settings.isOn, await homeBase.status().running, await homeBase.backup()?.config.remote != settings.driveRemote {
+                do { _ = try await homeBase.start(settings) }
+                catch { model?.note = "The home base didn't start again with the new Drive folder: \(error.localizedDescription)" }
+            }
+            refresh()
+        }
     }
 
     func start() {
-        let settings = HomeBaseSettings.load()
+        let settings = HomeBaseSettings.load(from: settingsURL)
         guard settings.isOn else {
             model?.note = "The backup runs on the home base. Turn on This Mac is the home base in Settings › Home base, there."
             return
@@ -157,8 +184,8 @@ import FindGoodKit
             return
         }
         Task {
-            await HomeBase.shared.stop()
-            do { _ = try await HomeBase.shared.start(settings) }
+            await homeBase.stop()
+            do { _ = try await homeBase.start(settings) }
             catch { model?.note = "The home base didn't start: \(error.localizedDescription)" }
             refresh()
         }
@@ -167,7 +194,7 @@ import FindGoodKit
     func setPaused(_ paused: Bool) {
         guard model?.readOnlyFrom == nil else { return }
         Task {
-            guard let backup = await HomeBase.shared.backup() else { return }
+            guard let backup = await homeBase.backup() else { return }
             do {
                 try await Task.detached { if paused { try backup.pause() } else { try backup.resume() } }.value
             } catch {
@@ -177,9 +204,20 @@ import FindGoodKit
         }
     }
 
+    /// Saves the schedule in the base's settings. On a running base the backup takes it at once: `HomeBase` makes the
+    /// `DriveBackup` with its schedule, so the base restarts (uploads in flight carry on where they stopped).
     func setSchedule(_ schedule: BackupSchedule) {
-        self.schedule = schedule
+        guard model?.readOnlyFrom == nil else { return }
+        var settings = HomeBaseSettings.load(from: settingsURL)
+        settings.backupSchedule = Self.kitSchedule(schedule)
+        do { try settings.save(to: settingsURL) } catch { model?.note = "Couldn't save it: \(error.localizedDescription)"; return }
         model?.progress?.schedule = schedule
-        refresh()
+        Task {
+            if settings.isOn, await homeBase.status().running, await homeBase.backup()?.config.schedule != settings.backupSchedule {
+                do { _ = try await homeBase.start(settings) }
+                catch { model?.note = "The home base didn't start again with the new hours: \(error.localizedDescription)" }
+            }
+            refresh()
+        }
     }
 }
