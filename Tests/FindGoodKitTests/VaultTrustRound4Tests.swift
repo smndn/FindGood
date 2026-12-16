@@ -500,7 +500,10 @@ final class VaultTrustRound4Tests: XCTestCase {
         let (base, tokens) = try await makeBase(tokens: VaultTokens(url: tokensURL))
         XCTAssertEqual(tokens.list().map(\.isLegacy), [true])
         let legacy = VaultClient(base: base, token: old.secret, tokenId: old.token.id, pinnedBaseId: Self.baseId, session: session)
-        _ = try await legacy.libraries()   // still reads
+        // It doesn't read any more either (fix 6: a legacy pass does nothing but get replaced; VaultPairingChannelTests).
+        do { _ = try await legacy.libraries(); XCTFail("a legacy pass read the libraries") } catch let error as VaultError {
+            XCTAssertEqual(error.code, "legacy_pass")
+        }
 
         let endpoint = HTTPUploadEndpoint(base: base, token: old.secret, tokenId: old.token.id, pinnedBaseId: Self.baseId, session: session)
         let bytes = Data("a trip file".utf8)

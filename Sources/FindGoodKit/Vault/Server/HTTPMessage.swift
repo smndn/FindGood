@@ -24,6 +24,9 @@ public struct HTTPRequest: @unchecked Sendable {
     public var token: VaultTokens.Token?
     /// Where it came from (`192.168.1.20`), when known.
     public var remote: String?
+    /// The address of this Mac it arrived on (`192.168.1.5`, `100.101.102.103`, `127.0.0.1`), as the connection says,
+    /// when known: with `remote`, how a pairing came (`VaultPairingChannel`). Never from a header.
+    public var local: String?
     /// The path and query exactly as they came on the request line (what a signature covers).
     public var target: String = ""
     /// Set when the request was signed: the SHA-256 (hex) its head declared for the body, which the body must match

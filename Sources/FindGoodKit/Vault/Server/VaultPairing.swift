@@ -15,8 +15,10 @@ import CryptoKit
 ///    hands out its own pass and base id is refused ("Couldn't confirm this is your home base…").
 ///
 /// The weak point is the code itself: six digits are a million guesses, so whoever records an exchange can try them all
-/// in about a second and read the pass, and something sitting in the path while Simon pairs can answer as the base. Pair
-/// at home or over the base's Tailscale address. A Mac already paired refuses a base with another id (`VaultLink.pair`).
+/// in about two seconds and read the pass, and something sitting in the path while Simon pairs can answer as the base.
+/// So a pairing goes only over Tailscale (encrypted and authenticated by WireGuard: nothing in the path sees it) or on
+/// the base itself, and both ends check (`VaultPairingChannel` on the base, `VaultPairingRoute` on the Mac). A Mac
+/// already paired refuses a base with another id (`VaultLink.pair`).
 public enum VaultPairing {
     static let label = "findgood-pair-v2"
 
@@ -85,6 +87,8 @@ public enum VaultPairing {
         switch (status, code) {
         case (403, "wrong_kind"):
             return VaultTokens.wrongKind(code: asked == .app ? .device : .app)
+        case (403, "pair_over_tailscale"):
+            return VaultPairingChannel.refusal
         case (403, _):
             return .forbidden("That code doesn't work. Make a new one on the base.")
         case (429, _):

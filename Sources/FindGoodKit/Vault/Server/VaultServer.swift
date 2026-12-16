@@ -40,6 +40,9 @@ public final class VaultServer: @unchecked Sendable {
         /// How full the base's drives are, and the room kept free on each (`DiskSpace`): bodies spooled into the state
         /// folder and intakes filed into the Overlay library are refused (507) when they wouldn't fit.
         public var space: DiskSpace = .system
+        /// Which way a connection came (`VaultPairingChannel`): pairing, which hands out a pass, is taken only over
+        /// Tailscale or on this Mac itself. Tests stand in a LAN or Tailscale peer here.
+        public var pairingChannel: VaultPairingChannel = .system
 
         public init(libraries: [Library], name: String = Host.current().localizedName ?? "FindGood base", version: String = VaultServer.version,
                     port: UInt16 = 7788, listen: Listen = .local, stateFolder: URL = VaultServer.defaultStateFolder, tokens: VaultTokens = VaultTokens(url: VaultTokens.defaultURL),
@@ -107,10 +110,13 @@ public final class VaultServer: @unchecked Sendable {
             // The signature checked: every answer to it is signed (`HTTPConnection.signed`), a refusal too.
             request.answerKey = answerKey
             switch result {
-            case .success(let token) where token.isLegacy && scope == .intake:
-                // A pass from before signing may have been seen on the way: nothing goes in with it, so no receipt is
-                // ever signed with it, until the Mac is paired again. Signed, so the Mac shows these words.
-                return VaultError(status: 403, code: "legacy_pass", message: VaultTokens.legacyWords)
+            case .success(let token) where token.isLegacy:
+                // Never let through (`authenticate` refuses it first): a pass from before signing does nothing.
+                return VaultTokens.legacyRefusal
+            case .failure(let error) where error.code == VaultTokens.legacyRefusal.code:
+                // A pass from before signing may have been seen on the way: it can do nothing but be replaced, health
+                // included (not taken as no token), until the Mac is paired again. Signed, so the Mac shows these words.
+                return error
             case .success(let token):
                 request.token = token
                 // The body must then be the one signed (`HTTPConnection.bodyProblem`).
@@ -165,7 +171,14 @@ public final class VaultServer: @unchecked Sendable {
         }
         // Pairing (`VaultPairing`): the device proves it knows the code; the new token goes back sealed with a key only
         // the code gives, with a proof over the exchange. Neither the code nor the token crosses the network.
-        add("POST", "/v1/pair", nil, limit: 4096) { request in
+        // The code is short enough to try every one offline against a proof that was seen, so a pairing is taken only
+        // over Tailscale or on this Mac itself, judged by the connection's own addresses (`VaultPairingChannel`), before
+        // the body is read, and a refused one never counts as a wrong code.
+        let channel = configuration.pairingChannel
+        add("POST", "/v1/pair", nil, limit: 4096, beforeBody: { request in
+            channel.refusal(remote: request.remote, local: request.local)
+        }) { request in
+            if let refusal = channel.refusal(remote: request.remote, local: request.local) { throw refusal }
             if let fields = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any], fields["code"] != nil, fields["codeProof"] == nil {
                 throw VaultError.badRequest("This FindGood is older than the home base: update it, then pair again. (Pairing never sends the code itself now.)")
             }
