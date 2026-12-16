@@ -141,6 +141,29 @@ public final class VaultTokens: @unchecked Sendable {
         return code
     }
 
+    /// Stops a waiting code from working (Settings › Home base hides it). Returns whether it was waiting.
+    @discardableResult
+    public func cancelPairCode(_ code: String, now: Date = Date()) throws -> Bool {
+        let hash = Self.hash(code.filter(\.isNumber))
+        var removed = false
+        try change { file in
+            removed = file.pairCodes.contains { $0.expires > now && Self.same($0.hash, hash) }
+            file.pairCodes.removeAll { $0.expires <= now || Self.same($0.hash, hash) }
+        }
+        return removed
+    }
+
+    /// Stops every waiting code from working. Returns how many were waiting.
+    @discardableResult
+    public func cancelPairCodes(now: Date = Date()) throws -> Int {
+        var removed = 0
+        try change { file in
+            removed = file.pairCodes.filter { $0.expires > now }.count
+            file.pairCodes = []
+        }
+        return removed
+    }
+
     /// Trades a code for a new token, once. Wrong codes count: after `maxWrongCodes` every waiting code is dropped.
     public func pair(code: String, deviceName: String?, now: Date = Date()) throws -> (secret: String, token: Token) {
         let digits = code.filter(\.isNumber)
