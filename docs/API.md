@@ -35,8 +35,8 @@ two ways:
   token can sign; FindGood's own clients always do, and only to a base that has proved itself first (see
   [Trust](#trust-hello-signed-requests-pinning-signed-receipts)).
 - **`Authorization: Bearer <token>`**: only for a token made for an outside app (`kind: app`: CutGood, PilotGood, an
-  agent). A FindGood device's token (`kind: device`) is **never** taken as Bearer (401), because anyone who saw it on
-  the network could then sign receipts with it.
+  agent). A FindGood device's token (`kind: device`) is **never** taken as Bearer (401, and not noted as used), because
+  anyone who saw it on the network could then sign receipts with it. Answers to Bearer requests aren't signed.
 
 Each token has a kind. `findgood tokens add` makes `app` tokens (`--kind device` for one that must sign). A pairing
 makes the kind its code was made for: Settings › Home base › Add a Device asks ("This is another Mac with FindGood" makes

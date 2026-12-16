@@ -259,12 +259,16 @@ public final class VaultTokens: @unchecked Sendable {
         var answerKey: VaultAnswerKey?
         if header.lowercased().hasPrefix("bearer ") {
             let secret = header.dropFirst(7).trimmingCharacters(in: .whitespaces)
-            guard let found = check(secret) else { return (.failure(.unauthorized("That token doesn't work here: it was revoked, or is for another base.")), nil) }
+            // Looked up without noting a use: a pass refused here wasn't used, and `tokens list` mustn't say it was.
+            let hash = Self.hash(secret)
+            guard let found = lock.withLock({ load().tokens.first { Self.same($0.hash, hash) } }) else {
+                return (.failure(.unauthorized("That token doesn't work here: it was revoked, or is for another base.")), nil)
+            }
             guard found.mayUseBearer else {
                 return (.failure(.unauthorized("“\(found.name)” is FindGood on a Mac, which signs every request and never sends its pass as it is, "
                     + "so a Bearer token for it is refused. If it was sent like this, remove it on the base and pair that Mac again.")), nil)
             }
-            token = found
+            token = noteUsed(found)
         } else if let signature = VaultRequestSignature.parse(header) {
             guard let request else { return (.failure(.unauthorized("This base can't check a signed request here.")), nil) }
             let (result, key) = verify(signature, request)

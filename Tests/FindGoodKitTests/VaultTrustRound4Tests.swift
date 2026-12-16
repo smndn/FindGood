@@ -642,6 +642,32 @@ final class VaultTrustRound4Tests: XCTestCase {
         XCTAssertTrue(read.signatureChecks(key: key))
     }
 
+    // MARK: L6. No Bearer leftovers for a device's pass
+
+    /// A Mac's pass sent as Bearer is refused and isn't noted as used (`tokens list` would show activity that never
+    /// happened); an app's Bearer token is noted. (`RemoteTransport` no longer holds or hands out the raw token: no
+    /// `bearerToken`, and its stand-in closures get none.)
+    func testARefusedBearerPassIsNotNotedAsUsed() async throws {
+        let (base, tokens) = try await makeBase()
+        let mac = try await pairedMac(base, tokens)
+        XCTAssertNil(tokens.token(id: mac.tokenId)?.lastUsed)
+        var request = URLRequest(url: base.appendingPathComponent("v1/libraries"))
+        request.setValue("Bearer \(mac.token)", forHTTPHeaderField: "Authorization")
+        let (_, refused) = try await session.data(for: request)
+        XCTAssertEqual((refused as? HTTPURLResponse)?.statusCode, 401)
+        XCTAssertNil(VaultTokens(url: tokens.url).token(id: mac.tokenId)?.lastUsed, "a refused Bearer pass was noted as used")
+
+        let app = try tokens.add(name: "CutGood", scopes: [.read])
+        request.setValue("Bearer \(app.secret)", forHTTPHeaderField: "Authorization")
+        let (_, taken) = try await session.data(for: request)
+        XCTAssertEqual((taken as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertNotNil(VaultTokens(url: tokens.url).token(id: app.token.id)?.lastUsed)
+
+        let stub = RemoteTransport(baseURL: base, libraryId: "lib_x", getChanges: { _, _, _ in ChangeFeed(changes: [], latestRev: 0, locations: nil) })
+        let feed = try await stub.fetchChanges(since: 0)
+        XCTAssertEqual(feed.latestRev, 0)
+    }
+
     // MARK: L2. A relay's words never reach the page as the base's
 
     /// The reviewer's R6: after a proved hello, a relay answers 401 with its own "pair this Mac again now". FindGood shows

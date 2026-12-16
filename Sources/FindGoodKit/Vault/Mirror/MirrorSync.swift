@@ -102,18 +102,18 @@ public final class DirectTransport: MirrorTransport, @unchecked Sendable {
 }
 
 /// Syncing with the home base over HTTP: `POST /v1/journal` and `GET /v1/changes?library=…&detail=1` through
-/// `VaultClient` (the mirror's token needs `mirror` and `read`). A mirror on the road uses this; `DirectTransport` when
-/// the master library is attached to the same Mac. Tests can pass their own closures instead of a client.
+/// `VaultClient` (the mirror's token needs `mirror` and `read`; every call is signed and every answer checked, and the
+/// token itself never leaves the client). A mirror on the road uses this; `DirectTransport` when the master library is
+/// attached to the same Mac. Tests can pass their own closures instead of a client (they're given no token).
 public struct RemoteTransport: MirrorTransport, Sendable {
     public static let journalPath = "/v1/journal"
     public static let changesPath = "/v1/changes"
 
-    public typealias JournalSender = @Sendable (URL, String?, JournalPostRequest) async throws -> ApplyResult
-    public typealias ChangesFetcher = @Sendable (URL, String?, String, Int) async throws -> ChangeFeed
+    public typealias JournalSender = @Sendable (URL, JournalPostRequest) async throws -> ApplyResult
+    public typealias ChangesFetcher = @Sendable (URL, String, Int) async throws -> ChangeFeed
 
     public var baseURL: URL
     public var libraryId: String
-    public var bearerToken: String?
     /// This mirror's location, sent with each journal batch.
     public var locationId: String?
     private let client: VaultClient?
@@ -124,7 +124,6 @@ public struct RemoteTransport: MirrorTransport, Sendable {
     public init(client: VaultClient, libraryId: String, locationId: String? = nil) {
         self.baseURL = client.base
         self.libraryId = libraryId
-        self.bearerToken = client.token
         self.locationId = locationId
         self.client = client
         self.postJournal = nil
@@ -135,13 +134,11 @@ public struct RemoteTransport: MirrorTransport, Sendable {
     public init(
         baseURL: URL,
         libraryId: String,
-        bearerToken: String? = nil,
         postJournal: JournalSender? = nil,
         getChanges: ChangesFetcher? = nil
     ) {
         self.baseURL = baseURL
         self.libraryId = libraryId
-        self.bearerToken = bearerToken
         self.locationId = nil
         self.client = nil
         self.postJournal = postJournal
@@ -169,7 +166,7 @@ public struct RemoteTransport: MirrorTransport, Sendable {
         }
         let body = JournalPostRequest(deviceId: deviceId, libraryId: libraryId, entries: entries, journalId: journal?.id,
                                       continuesDevice: journal?.continuesDevice == true ? true : nil)
-        return try await postJournal(baseURL, bearerToken, body)
+        return try await postJournal(baseURL, body)
     }
 
     /// Every change after `rev`, a page at a time, with whole records, and the library's registry as the base has it.
@@ -198,7 +195,7 @@ public struct RemoteTransport: MirrorTransport, Sendable {
                 "RemoteTransport is not wired to an HTTP client yet (expected GET \(Self.changesPath)?since=\(rev) at \(baseURL.absoluteString))."
             )
         }
-        return try await getChanges(baseURL, bearerToken, libraryId, rev)
+        return try await getChanges(baseURL, libraryId, rev)
     }
 }
 
