@@ -81,6 +81,7 @@ public actor HomeBase {
     public nonisolated let name: String
     private let makeRclone: @Sendable () throws -> any RcloneRunning
     private let routeSpeeds: RouteSpeeds
+    private let backupSchedule: BackupSchedule
 
     private var server: VaultServer?
     private var ingest: IngestReceiver?
@@ -88,14 +89,16 @@ public actor HomeBase {
     private var current = HomeBaseStatus(running: false)
 
     /// `rclone` makes the Drive backup's runner (tests pass a fake; by default rclone is looked for where it's
-    /// usually installed). `routeSpeeds` orders routes (by default this Mac's measurements).
+    /// usually installed). `routeSpeeds` orders routes (by default this Mac's measurements). `backupSchedule` is when
+    /// Drive uploads may run (overnight unless told otherwise).
     public init(stateFolder: URL = VaultServer.defaultStateFolder, tokens: VaultTokens = VaultTokens(url: VaultTokens.defaultURL),
                 name: String = Host.current().localizedName ?? "FindGood base", routeSpeeds: RouteSpeeds = .shared,
-                rclone: (@Sendable () throws -> any RcloneRunning)? = nil) {
+                backupSchedule: BackupSchedule = .overnight, rclone: (@Sendable () throws -> any RcloneRunning)? = nil) {
         self.stateFolder = stateFolder
         self.tokens = tokens
         self.name = name
         self.routeSpeeds = routeSpeeds
+        self.backupSchedule = backupSchedule
         self.makeRclone = rclone ?? { try RcloneRunner.detect() }
     }
 
@@ -163,7 +166,8 @@ public actor HomeBase {
         if let remote = settings.driveRemote?.trimmingCharacters(in: .whitespacesAndNewlines), !remote.isEmpty {
             if let master, let root = master.root {
                 let known = footage.lazy.compactMap { (try? $0.locations())?.locations.first { $0.kind == .googleDrive && $0.root == remote } }.first
-                let config = BackupConfig(masterRoot: URL(fileURLWithPath: root, isDirectory: true), remote: remote, folders: [""], locationId: known?.id)
+                let config = BackupConfig(masterRoot: URL(fileURLWithPath: root, isDirectory: true), remote: remote, folders: [""], locationId: known?.id,
+                                          schedule: backupSchedule)
                 let runner: any RcloneRunning
                 do { runner = try makeRclone() } catch {
                     problems.append("rclone isn't installed, so the Drive backup can't run (brew install rclone).")
