@@ -422,4 +422,84 @@ final class VaultBaseLiveTests: XCTestCase {
         await baseService.settled()
         XCTAssertEqual(HomeBaseSettings.load(from: settingsURL).backupSchedule, .anyTime)
     }
+
+    func testStartTheBackupInSettingsRunsDriveBackup() async throws {
+        let drive = temp.appendingPathComponent("Drive/RawFootage", isDirectory: true)
+        try FileManager.default.createDirectory(at: drive, withIntermediateDirectories: true)
+        let clip = master.appendingPathComponent("MAY-26/SYD-MEL/from-settings.mov")
+        try FileManager.default.createDirectory(at: clip.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(repeating: 3, count: 1024).write(to: clip)
+
+        let state = temp.appendingPathComponent("BaseBackupRun", isDirectory: true)
+        let remote = drive
+        let base = HomeBase(stateFolder: state.appendingPathComponent("state", isDirectory: true),
+                            tokens: VaultTokens(url: state.appendingPathComponent("tokens.json")), name: "Test base",
+                            routeSpeeds: RouteSpeeds(url: state.appendingPathComponent("speeds.json")),
+                            rclone: { AppLocalRclone(remoteRoot: remote) },
+                            backupPollInterval: 0.05, backupRecheckInterval: 0.05)
+        bases.append(base)
+        let settingsURL = temp.appendingPathComponent("backup-run-settings.json")
+        let settings = HomeBaseSettings(isOn: true, port: 0, listen: "local", libraryFolders: [library.root.path],
+                                        masterRoot: master.path, driveRemote: drive.path, backupSchedule: .anyTime)
+        try settings.save(to: settingsURL)
+
+        let live = VaultBackupLive(link: link(), defaults: defaults(), settingsURL: settingsURL, homeBase: base)
+        let page = VaultBackupModel(service: live)
+        page.service.start()
+
+        let backedUp = drive.appendingPathComponent("MAY-26/SYD-MEL/from-settings.mov")
+        try await wait("backup from Settings", seconds: 10) { FileManager.default.fileExists(atPath: backedUp.path) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: backedUp.path))
+    }
+}
+
+private final class AppLocalRclone: RcloneRunning, @unchecked Sendable {
+    let remoteRoot: URL
+    init(remoteRoot: URL) { self.remoteRoot = remoteRoot.standardizedFileURL }
+
+    func run(arguments: [String], onProgress: (@Sendable (RcloneProgress) -> Void)?) async throws -> RcloneRunResult {
+        try Self.validateSafeCommand(arguments)
+        switch arguments.first {
+        case "lsjson":
+            let target = URL(fileURLWithPath: arguments.last ?? "").standardizedFileURL
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: target.path, isDirectory: &isDirectory) else { return RcloneRunResult(exitStatus: 3, stderr: "directory not found") }
+            var items: [RcloneListItem] = []
+            func item(_ url: URL, path: String) throws -> RcloneListItem {
+                let size = Int64((try url.resourceValues(forKeys: [.fileSizeKey])).fileSize ?? 0)
+                return RcloneListItem(path: path, name: url.lastPathComponent, size: size, isDir: false, id: "drive-\(path.hashValue)",
+                                      hashes: ["sha256": try ContentHash.sha256(of: url)])
+            }
+            if isDirectory.boolValue {
+                let walker = FileManager.default.enumerator(at: target, includingPropertiesForKeys: [.isRegularFileKey])
+                while let url = walker?.nextObject() as? URL {
+                    guard (try url.resourceValues(forKeys: [.isRegularFileKey])).isRegularFile == true else { continue }
+                    items.append(try item(url, path: RclonePath.normalize(String(url.standardizedFileURL.path.dropFirst(target.path.count)))))
+                }
+            } else {
+                items.append(try item(target, path: target.lastPathComponent))
+            }
+            return RcloneRunResult(exitStatus: 0, stdout: String(decoding: try JSONEncoder().encode(items), as: UTF8.self))
+        case "copy":
+            guard let dash = arguments.firstIndex(of: "--"), dash + 2 < arguments.count,
+                  let at = arguments.firstIndex(of: "--files-from-raw"), at + 1 < arguments.count else {
+                return RcloneRunResult(exitStatus: 1, stderr: "bad args")
+            }
+            let source = URL(fileURLWithPath: arguments[dash + 1], isDirectory: true)
+            let destination = URL(fileURLWithPath: arguments[dash + 2], isDirectory: true)
+            let list = try String(contentsOfFile: arguments[at + 1], encoding: .utf8).split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+            var total: Int64 = 0
+            for path in list where !path.isEmpty {
+                let to = destination.appendingPathComponent(path)
+                try FileManager.default.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let data = try Data(contentsOf: source.appendingPathComponent(path))
+                try data.write(to: to, options: .atomic)
+                total += Int64(data.count)
+            }
+            onProgress?(RcloneProgress(bytesTransferred: total, totalBytes: total, bytesPerSecond: 5_000_000, currentFile: nil))
+            return RcloneRunResult(exitStatus: 0)
+        default:
+            return RcloneRunResult(exitStatus: 1, stderr: "unsupported")
+        }
+    }
 }

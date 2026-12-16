@@ -92,10 +92,17 @@ public actor HomeBase {
     private let routeSpeeds: RouteSpeeds
     /// Overrides the settings' schedule when given (tests).
     private let backupSchedule: BackupSchedule?
+    private let calendar: Calendar
+    private let clock: @Sendable () -> Date
+    private let backupPollInterval: TimeInterval
+    private let backupRecheckInterval: TimeInterval
 
     private var server: VaultServer?
     private var ingest: IngestReceiver?
     private var drive: DriveBackup?
+    private var rcloneAvailable = false
+    private var backupLoop: Task<Void, Never>?
+    private var backupSleep: Task<Void, Never>?
     private var current = HomeBaseStatus(running: false)
 
     /// `rclone` makes the Drive backup's runner (tests pass a fake; by default rclone is looked for where it's
@@ -103,13 +110,19 @@ public actor HomeBase {
     /// given, is when Drive uploads may run whatever the settings say; nil (the default) takes the settings'.
     public init(stateFolder: URL = VaultServer.defaultStateFolder, tokens: VaultTokens = VaultTokens(url: VaultTokens.defaultURL),
                 name: String = Host.current().localizedName ?? "FindGood base", routeSpeeds: RouteSpeeds = .shared,
-                backupSchedule: BackupSchedule? = nil, rclone: (@Sendable () throws -> any RcloneRunning)? = nil) {
+                backupSchedule: BackupSchedule? = nil, rclone: (@Sendable () throws -> any RcloneRunning)? = nil,
+                calendar: Calendar = .current, clock: (@Sendable () -> Date)? = nil,
+                backupPollInterval: TimeInterval = 60, backupRecheckInterval: TimeInterval = 900) {
         self.stateFolder = stateFolder
         self.tokens = tokens
         self.name = name
         self.routeSpeeds = routeSpeeds
         self.backupSchedule = backupSchedule
         self.makeRclone = rclone ?? { try RcloneRunner.detect() }
+        self.calendar = calendar
+        self.clock = clock ?? { Date() }
+        self.backupPollInterval = max(0.02, backupPollInterval)
+        self.backupRecheckInterval = max(0.02, backupRecheckInterval)
     }
 
     /// Starts serving (stopping first if it was running). Settings that are off just stop it. Throws, in plain words,
@@ -160,8 +173,9 @@ public actor HomeBase {
                 let toIndex = ArrivalIndexList(stateFolder: stateFolder)
                 let filing = ArrivalFiling(library: library, libraryId: libraryId, masterRoot: masterRoot, masterLocationId: location.id,
                                            applier: appliers[libraryId], toIndex: toIndex)
-                let receiver = IngestReceiver(masterRoot: masterRoot, libraryId: libraryId, locationId: location.id) { filed in
+                let receiver = IngestReceiver(masterRoot: masterRoot, libraryId: libraryId, locationId: location.id) { [weak self] filed in
                     filing.handle(filed)
+                    Task { await self?.nudgeBackup() }
                 }
                 configuration.uploads = receiver
                 ingest = receiver
@@ -173,6 +187,7 @@ public actor HomeBase {
         }
 
         // The Google Drive mirror of the master.
+        var hasRclone = false
         if let remote = settings.driveRemote?.trimmingCharacters(in: .whitespacesAndNewlines), !remote.isEmpty {
             if let master, let root = master.root {
                 let known = footage.lazy.compactMap { (try? $0.locations())?.locations.first { $0.kind == .googleDrive && $0.root == remote } }.first
@@ -180,15 +195,20 @@ public actor HomeBase {
                 let config = BackupConfig(masterRoot: masterURL, remote: remote, folders: Self.backupFolders(settings.backupFolders, masterRoot: masterURL),
                                           locationId: known?.id, schedule: backupSchedule ?? settings.backupSchedule)
                 let runner: any RcloneRunning
-                do { runner = try makeRclone() } catch {
+                do {
+                    runner = try makeRclone()
+                    hasRclone = true
+                } catch {
                     problems.append("rclone isn't installed, so the Drive backup can't run (brew install rclone).")
                     runner = RcloneRunner(executableURL: URL(fileURLWithPath: "/usr/bin/false"))
                 }
                 let catalogue = BackupCatalogue(libraries: ingestLibrary.map { [$0] } ?? footage)
-                let backup = DriveBackup(config: config, runner: runner, stateFolder: stateFolder, catalogue: catalogue)
+                let backup = DriveBackup(config: config, runner: runner, stateFolder: stateFolder, catalogue: catalogue,
+                                         calendar: calendar, clock: clock)
                 try catalogue.register(backup)
                 configuration.backup = backup
                 drive = backup
+                rcloneAvailable = hasRclone
             } else {
                 problems.append("Choose the footage folder too: the Drive mirror is a copy of it.")
             }
@@ -199,6 +219,7 @@ public actor HomeBase {
         do { port = try await server.start() } catch {
             ingest = nil
             drive = nil
+            rcloneAvailable = false
             throw VaultError.unavailable("The home base couldn't start on port \(settings.port): \((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)")
         }
         self.server = server
@@ -215,17 +236,105 @@ public actor HomeBase {
                 try? library.saveLocations(registry)
             }
         }
+        if let backup = drive, rcloneAvailable {
+            startBackupLoop(backup)
+        }
         current = HomeBaseStatus(running: true, port: port, addresses: addresses, problem: problems.isEmpty ? nil : problems.joined(separator: " "))
         return current
     }
 
-    /// Stops serving. Uploads in flight pick up where they stopped next time.
+    /// Stops serving and cancels any running Drive backup cleanly. Uploads in flight pick up where they stopped next time.
     public func stop() async {
+        backupSleep?.cancel()
+        backupSleep = nil
+        let loop = backupLoop
+        backupLoop = nil
+        loop?.cancel()
+        await loop?.value
         server?.stop()
         server = nil
         ingest = nil
         drive = nil
+        rcloneAvailable = false
         current = HomeBaseStatus(running: false)
+    }
+
+    /// Wakes the background Drive backup scheduler immediately (e.g. after Resume, Start the Backup, or new arrivals).
+    public func nudgeBackup() {
+        backupSleep?.cancel()
+        backupSleep = nil
+    }
+
+    /// Runs one Drive backup pass immediately, honouring the configured schedule, pause flag, and cross-process run lock.
+    /// Returns `nil` if Drive backup is not set up or rclone is unavailable.
+    @discardableResult
+    public func runBackupNow() async throws -> BackupRunResult? {
+        guard let backup = drive, rcloneAvailable else { return nil }
+        return try await backup.run()
+    }
+
+    private func startBackupLoop(_ backup: DriveBackup) {
+        backupLoop?.cancel()
+        backupLoop = Task { [weak self] in
+            guard let self else { return }
+            await self.runBackupLoop(backup)
+        }
+    }
+
+    private func runBackupLoop(_ backup: DriveBackup) async {
+        while !Task.isCancelled {
+            let now = clock()
+            let status = backup.status()
+            if status.paused {
+                await sleepBackup(seconds: backupPollInterval)
+                continue
+            }
+            if let cooldown = backup.store.loadLedger()?.limitCooldownUntil, now < cooldown {
+                let wait = min(backupPollInterval, max(0.05, cooldown.timeIntervalSince(now)))
+                await sleepBackup(seconds: wait)
+                continue
+            }
+            if !backup.config.schedule.isAllowed(at: now, calendar: calendar) {
+                let next = backup.config.schedule.nextWindowStart(after: now, calendar: calendar)
+                let wait = min(backupPollInterval, max(0.05, next.timeIntervalSince(now)))
+                await sleepBackup(seconds: wait)
+                continue
+            }
+            do {
+                let result = try await backup.run()
+                if Task.isCancelled || result.stopReason == .cancelled { break }
+                switch result.stopReason {
+                case .completed, .completedWithProblems:
+                    await sleepBackup(seconds: backupRecheckInterval)
+                case .paused, .outsideSchedule, .budgetReached, .uploadLimitReached, .alreadyRunning, .dryRun:
+                    await sleepBackup(seconds: backupPollInterval)
+                case .cancelled:
+                    break
+                }
+            } catch is CancellationError {
+                break
+            } catch {
+                if Task.isCancelled { break }
+                let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                backup.recordProblem(msg)
+                await sleepBackup(seconds: backupPollInterval)
+            }
+        }
+    }
+
+    private func sleepBackup(seconds: TimeInterval) async {
+        guard !Task.isCancelled else { return }
+        let duration = max(0.02, seconds)
+        let sleeper = Task<Void, Never> {
+            _ = try? await Task.sleep(for: .seconds(duration))
+        }
+        backupSleep = sleeper
+        await withTaskCancellationHandler {
+            await sleeper.value
+        } onCancel: {
+            sleeper.cancel()
+        }
+        if backupSleep == sleeper { backupSleep = nil }
     }
 
     public func status() -> HomeBaseStatus { current }

@@ -73,6 +73,96 @@ final class VaultHomeBaseSettingsTests: XCTestCase {
         backup = try XCTUnwrap(laterBackup)
         XCTAssertEqual(backup.config.schedule, .anyTime)
     }
+
+    func testHomeBaseRunsDriveBackupInBackground() async throws {
+        let library = Library(root: scratch.appendingPathComponent("Library", isDirectory: true))
+        try library.label(.broll, name: "B-roll")
+        let master = scratch.appendingPathComponent("RAID/RawFootage", isDirectory: true)
+        let drive = scratch.appendingPathComponent("Drive/RawFootage", isDirectory: true)
+        let clip = master.appendingPathComponent("MAY-26/SYD-MEL/clip.mov")
+        try FileManager.default.createDirectory(at: clip.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: drive, withIntermediateDirectories: true)
+        try Data(repeating: 42, count: 2048).write(to: clip)
+
+        let remote = drive
+        let base = HomeBase(stateFolder: scratch.appendingPathComponent("HomeBase", isDirectory: true),
+                            tokens: VaultTokens(url: scratch.appendingPathComponent("tokens.json")), name: "Test base",
+                            routeSpeeds: RouteSpeeds(url: scratch.appendingPathComponent("speeds.json")),
+                            rclone: { LocalRclone(remoteRoot: remote) })
+        self.base = base
+        let settings = HomeBaseSettings(isOn: true, port: 0, listen: "local", libraryFolders: [library.root.path], masterRoot: master.path,
+                                        driveRemote: drive.path, backupSchedule: .anyTime)
+        try await base.start(settings)
+
+        let backedUpFile = drive.appendingPathComponent("MAY-26/SYD-MEL/clip.mov")
+        let deadline = Date().addingTimeInterval(3)
+        while !FileManager.default.fileExists(atPath: backedUpFile.path) && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: backedUpFile.path), "HomeBase must actually run DriveBackup in the background")
+    }
+
+    func testHomeBaseBackupHonoursSchedulePauseAndStopsCleanly() async throws {
+        let library = Library(root: scratch.appendingPathComponent("Library", isDirectory: true))
+        try library.label(.broll, name: "B-roll")
+        let master = scratch.appendingPathComponent("RAID/RawFootage", isDirectory: true)
+        let drive = scratch.appendingPathComponent("Drive/RawFootage", isDirectory: true)
+        let clip = master.appendingPathComponent("MAY-26/SYD-MEL/overnight.mov")
+        try FileManager.default.createDirectory(at: clip.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: drive, withIntermediateDirectories: true)
+        try Data(repeating: 9, count: 1024).write(to: clip)
+
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+        let daytime = utc.date(from: DateComponents(year: 2026, month: 5, day: 12, hour: 14, minute: 0))!
+        let nighttime = utc.date(from: DateComponents(year: 2026, month: 5, day: 13, hour: 1, minute: 0))!
+        final class ClockBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: Date
+            init(_ d: Date) { value = d }
+            var now: Date { get { lock.withLock { value } } set { lock.withLock { value = newValue } } }
+        }
+        let clock = ClockBox(daytime)
+
+        let remote = drive
+        let base = HomeBase(stateFolder: scratch.appendingPathComponent("HomeBase", isDirectory: true),
+                            tokens: VaultTokens(url: scratch.appendingPathComponent("tokens.json")), name: "Test base",
+                            routeSpeeds: RouteSpeeds(url: scratch.appendingPathComponent("speeds.json")),
+                            rclone: { LocalRclone(remoteRoot: remote) },
+                            calendar: utc, clock: { clock.now }, backupPollInterval: 0.05, backupRecheckInterval: 0.05)
+        self.base = base
+        let settings = HomeBaseSettings(isOn: true, port: 0, listen: "local", libraryFolders: [library.root.path], masterRoot: master.path,
+                                        driveRemote: drive.path, backupSchedule: .overnight)
+        try await base.start(settings)
+        let maybeBackup = await base.backup()
+        let backup = try XCTUnwrap(maybeBackup)
+
+        // Outside overnight window (14:00): must NOT upload.
+        try await Task.sleep(for: .milliseconds(250))
+        let backedUpFile = drive.appendingPathComponent("MAY-26/SYD-MEL/overnight.mov")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backedUpFile.path), "Must not upload outside overnight schedule")
+
+        // Pause before entering overnight window (01:00): must honour pause and still NOT upload.
+        try backup.pause()
+        clock.now = nighttime
+        await base.nudgeBackup()
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backedUpFile.path), "Must honour pause even inside schedule window")
+
+        // Resume: uploads right away.
+        try backup.resume()
+        await base.nudgeBackup()
+        let deadline = Date().addingTimeInterval(3)
+        while !FileManager.default.fileExists(atPath: backedUpFile.path) && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: backedUpFile.path), "Must upload once resumed inside window")
+
+        // stop() stops the scheduler cleanly and leaves no run lock held.
+        await base.stop()
+        XCTAssertFalse(backup.isRunning)
+        XCTAssertFalse(backup.store.isRunLockHeld())
+    }
 }
 
 /// Pairing codes cancelled on the base, and a saved upload queue read without making one.

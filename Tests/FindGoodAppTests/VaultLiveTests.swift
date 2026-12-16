@@ -286,12 +286,32 @@ final class VaultLiveTests: XCTestCase {
         let night = Calendar.current.date(bySettingHour: 2, minute: 0, second: 0, of: Date())!
         let noon = Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: Date())!
         let status = BackupStatus(locationId: "loc_x", filesTotal: 10, filesBackedUp: 3, bytesTotal: 1_000, bytesBackedUp: 300)
-        XCTAssertEqual(VaultBackupLive.progress(status, schedule: .overnight, kitSchedule: .overnight, remote: "r", folders: ["RawFootage"], now: night).phase, .running)
+        var active = status; active.running = true
+        XCTAssertEqual(VaultBackupLive.progress(active, schedule: .overnight, kitSchedule: .overnight, remote: "r", folders: ["RawFootage"], now: night).phase, .running)
+        XCTAssertEqual(VaultBackupLive.progress(status, schedule: .overnight, kitSchedule: .overnight, remote: "r", folders: ["RawFootage"], now: night).phase, .idle)
         XCTAssertEqual(VaultBackupLive.progress(status, schedule: .overnight, kitSchedule: .overnight, remote: "r", folders: ["RawFootage"], now: noon).phase,
                        .waitingForWindow("11 pm"))
         var paused = status; paused.paused = true
         XCTAssertEqual(VaultBackupLive.progress(paused, schedule: .anyTime, kitSchedule: nil, remote: "r", folders: [], now: noon).phase, .paused)
         var done = status; done.bytesBackedUp = 1_000
         XCTAssertEqual(VaultBackupLive.progress(done, schedule: .anyTime, kitSchedule: nil, remote: "r", folders: [], now: noon).phase, .caughtUp)
+    }
+
+    func testBackupPageShowsBackingUpOnlyWhileRunning() {
+        let night = Calendar.current.date(bySettingHour: 2, minute: 0, second: 0, of: Date())!
+        let idle = BackupStatus(locationId: "loc_x", filesTotal: 10, filesBackedUp: 3, bytesTotal: 1_000, bytesBackedUp: 300, running: false)
+        let idleProgress = VaultBackupLive.progress(idle, schedule: .overnight, kitSchedule: .overnight, remote: "r", folders: ["RawFootage"], now: night)
+        XCTAssertNotEqual(idleProgress.phase, .running, "Must not claim Backing up when no run is active")
+        XCTAssertFalse(idleProgress.headline.lowercased().contains("backing up"), "Headline must not say Backing up while idle: \(idleProgress.headline)")
+
+        var active = idle; active.running = true
+        let activeProgress = VaultBackupLive.progress(active, schedule: .overnight, kitSchedule: .overnight, remote: "r", folders: ["RawFootage"], now: night)
+        XCTAssertEqual(activeProgress.phase, .running)
+        XCTAssertTrue(activeProgress.headline.hasPrefix("Backing up"))
+
+        var broken = idle; broken.lastProblem = "Google Drive didn't answer."
+        let brokenProgress = VaultBackupLive.progress(broken, schedule: .overnight, kitSchedule: .overnight, remote: "r", folders: ["RawFootage"], now: night)
+        XCTAssertNotEqual(brokenProgress.phase, .running)
+        XCTAssertEqual(brokenProgress.headline, "Google Drive didn't answer.")
     }
 }

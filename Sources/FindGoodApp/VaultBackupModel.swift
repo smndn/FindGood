@@ -33,6 +33,10 @@ struct BackupProgress: Equatable {
         case dailyLimit
         /// Everything on the RAID is on Drive.
         case caughtUp
+        /// Not running right now, with the last problem.
+        case problem(String)
+        /// Configured and inside the window, but no run is going right now.
+        case idle
     }
     struct Folder: Equatable, Identifiable {
         var name: String
@@ -71,6 +75,8 @@ struct BackupProgress: Equatable {
         case .waitingForWindow(let at): "Waiting for \(at)"
         case .dailyLimit: "Google's daily limit reached, carrying on tomorrow"
         case .caughtUp: "Everything is backed up"
+        case .problem(let message): message
+        case .idle: "Ready to back up"
         }
     }
 }
@@ -131,7 +137,7 @@ enum BackupMath {
         BackupProgress(
             status: BackupStatus(locationId: "loc_googledrivebackup7k2m4q9xw", filesTotal: 948_112, filesBackedUp: 312_480,
                                  bytesTotal: 13_000_000_000_000, bytesBackedUp: 4_200_000_000_000, bytesToday: today,
-                                 paused: phase == .paused, lastProblem: problem),
+                                 paused: phase == .paused, running: phase == .running, lastProblem: problem),
             phase: phase, bitsPerSecond: 42e6, schedule: .anyTime,
             folders: [.init(name: "RawFootage", included: true, bytes: 13_000_000_000_000),
                       .init(name: "Final Cut libraries", included: false, bytes: 6_400_000_000_000, note: "Left off: big, and they change all the time"),
