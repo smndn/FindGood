@@ -92,3 +92,32 @@ The default AI is Claude Opus 5.5 at medium, through Claude Code on the Claude s
 `findgood compare` runs the same clips through several model:effort pairs side by side; see [docs/MODEL_COMPARISON.md](docs/MODEL_COMPARISON.md) for the September 2026 results.
 
 In the app, the **Ingest** screen lists the source's trips and how far each has got. From there you run the free pass, then Classify (with a token and cost estimate first), then review a trip. Clips are classified one per request, because batching several contact sheets scrambled which description went with which clip.
+
+## Home base and vault
+
+On the Mac that holds the master footage (the Studio), FindGood can be the **home base**: it takes trip uploads and
+files them into the RAID with an arrival receipt, applies changes made on travel drives (mirrors), backs the master up
+to Google Drive, and answers CutGood, PilotGood, PackGood and agents over HTTP and MCP. The design is
+[docs/VAULT.md](docs/VAULT.md); the API is [docs/API.md](docs/API.md); Drive backup is [docs/BACKUP.md](docs/BACKUP.md).
+
+```bash
+# Bring a library into the vault: its permanent id, its organisation, the RAID as its add-only master (dry run without --yes).
+findgood vault-init --library <folder> --org "Flight Formula" --name "Flight Formula B-roll" --master /Volumes/LocalRAID/FlightFormula/RawFootage --yes
+
+# Run the home base (the app's Settings › Home base does the same): trips filed into --master, Drive backup of it.
+findgood serve --library <folder> --listen lan --master /Volumes/LocalRAID/FlightFormula/RawFootage --drive gdrive:FlightFormula/RawFootage
+
+# MCP for an agent (on this Mac, or against a base with FINDGOOD_URL and FINDGOOD_TOKEN).
+claude mcp add findgood -- findgood mcp
+
+# Who may reach the base.
+findgood tokens add --name "CutGood on the Air" --scopes read,preview,original
+findgood tokens list
+findgood pair-code --scopes read,preview --name "iPad"
+
+# Google Drive backup (plain mirror, upload only; state in the base's folder, never on the master).
+findgood backup plan|run|status|pause|resume --master <root> --remote <remote:path> [--library <folder>]
+
+# The free pass over videos that arrived from trip uploads.
+findgood vault-index-arrivals --library <folder>
+```

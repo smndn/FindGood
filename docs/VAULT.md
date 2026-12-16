@@ -1,6 +1,7 @@
 # FindGood as a media vault
 
-Status: being built on branch `vault` (December 2026). This page is the contract every part is built against.
+Status: being built on branch `vault` (December 2026). This page is the contract every part is built against. The
+parts are connected (kit and CLI): see "As built" under each section and [How the parts connect](#how-the-parts-connect).
 The Swift shapes are in `Sources/FindGoodKit/Vault/VaultTypes.swift`. Change them here and there together.
 
 ## The idea in one paragraph
@@ -65,6 +66,13 @@ the right size and has the clip's `fg1-` fingerprint; any other copy read before
 link is never a copy. `findgood vault-init --library <folder> [--org …] [--name …] [--master <root>] [--master-uuid …]
 [--yes]` brings a library in (a dry run without `--yes`); see `docs/RECORD_FORMAT.md` for the fields.
 
+Revisions (`Vault/Identity/Revisions.swift`): the base counts in `.findgood/revision.json`, which names the folder
+it claimed (its real path and drive UUID). `Library.save`/`write` on that folder gives a record whose catalogue entry
+changed the library's next revision, under a `flock` on the catalog folder (the counter is written first, so a number
+can be skipped but never given twice). Anywhere else (a mirror, a copied folder) a save writes `rev` as the record
+has it: mirrors never count. `VaultServer.start` claims every library it serves (`ensureIdentity` + `claimRevisions`).
+A record from before the base counted has no `rev` and counts as 0.
+
 ## Routes
 
 `RouteChoice` lists every way to get a clip's bytes on this Mac right now, each with an estimate from recent measured
@@ -78,6 +86,12 @@ read anything until a verify pass otherwise). `base` needs the clip's master cop
 are ordered by assumed speeds (local 400, base 40, Drive 8 MB/s), which keeps them local, then base, then Drive; their
 `estimatedSeconds` stays nil. `RouteSpeeds` is a rolling average (each transfer moves it 30%; under 1 MB doesn't count)
 in `~/Library/Application Support/FindGood/route-speeds.json`.
+
+The base's `POST /v1/resolve` goes through `RoutePlanner` with the base's `RouteSpeeds`: the copies on drives
+attached to the base, the base itself (asked over HTTP: its `.base` location in `locations.json`, else a stand-in with
+`HomeBase`'s `identity.json` id), and Drive when the base backs up. Local addresses are real paths. With `sha256`, the
+record's own hash decides; a record without one has the copy here read (`LocationVerifier`, the result noted on the
+record; from the clip's own source file it becomes the record's hash). A mismatch is 409 and nothing is offered.
 
 ## Mirror sync (journal)
 
@@ -97,6 +111,20 @@ base applies them in order and answers with its changes since the mirror's last 
 What a mirror caches is a saved rule (`MirrorRule`): libraries, a search filter (e.g. no talking-to-camera, quality ≥ 3,
 time-lapses in), trips, and a size budget.
 
+As built (`Vault/Mirror/`): `VaultClipRecord` is a `ClipRecord` (its `rev`, `sha256`, `locations` are the record's)
+plus `onlyCopy` (worked out: no verified original matching the hash at a master or backup location, from
+`locations.json` and the applier's master ids) and `extraTags` (tags for a clip not classified yet, kept in
+`.findgood/mirror/tags-waiting.json` and merged into its tags once it is). `FileMirrorRecordStore` writes the catalogue
+through `Library`: `put` keeps the `rev` given (a mirror taking the base's records, catalogue only), `commit` is the
+base's save (next revision, sidecar updated). An older `.findgood/mirror/records-meta.json` is moved into the records the
+first time the store opens and renamed `.old`. `JournalApplier` saves only through `commit`, takes master ids from
+`locations.json`, and conforms to `JournalApplying`; `VaultJournals` routes a batch's entries to each library's
+applier (a library the base doesn't have: refused). A rename uses the batch's `locationId`. `RemoteTransport(client:)`
+sends `POST /v1/journal` and pages `GET /v1/changes?library=…&detail=1`, and brings the library's `locations` from
+`GET /v1/libraries`; `MirrorSync` keeps the mirror's `locations.json` as the base has it (its own entries kept). Sidecars
+a mirror writes use the sidecar encoder (no `rev`, no `locations`). A 360 recording (`facts.capture360`) is copied with
+every member beside it (all to `.partial`, all read back, then all moved), and evicted whole (every member to the Trash).
+
 ## Ingest and arrival receipts
 
 The Ingest page groups a dropped folder by trip (month / route, as `TripSummary`) and by **capture bundle**
@@ -109,6 +137,18 @@ pausable, with a speed limit. On the base: into `.incoming/<batchId>/` on the ma
 (`findgood.arrival.v1`) written beside it as `arrival.json` + `ARRIVAL.txt` and sent back. The app then shows
 **Safe to clear** for that bundle. Transcripts for clips with a voice share ≥ 3% are queued on the base.
 
+As built (`Vault/Ingest/`): the base's `/v1/uploads…` speak ingest's own shapes (`UploadCreateRequest`,
+`UploadFinishRequest`, `UploadStatus`; errors carry plain words in `message`). `IngestReceiver` is the server's
+`UploadReceiving`: each chunk, spooled to disk by the server and checked against `X-Chunk-SHA256`, is copied into the
+upload's copy (and hashed again) before the call returns. When a batch's receipt is written, `ArrivalFiling` (the
+receiver's `onFiled`): a clip the library already has (by the filed file's `fg1-` fingerprint) gets its verified master
+`ClipLocation` and, the first time, its `sha256` from the receipt (through `JournalApplier.markArrived`, so a clip a
+mirror added on the road stops being the only copy and takes the filed file as its source); a 360 bundle's other files
+give their hashes to `capture360.bundle.members`; every other filed video goes on the to-index list
+(`HomeBase/to-index.json`, `ArrivalIndexList`). `findgood vault-index-arrivals --library <lib>` (`ArrivalIndexing`)
+runs the free pass (no AI) over just those files (`Pipeline.run(source:within:)` walks only their folders) and gives
+each new clip the verified master copy and hash its receipt proved. Transcripts: not queued yet (see below).
+
 ## Google Drive backup
 
 `DriveBackup` plans what the master holds that the Drive mirror doesn't (by relative path + size, then SHA-256),
@@ -116,6 +156,15 @@ uploads with rclone (`copy`, never `sync`, never delete), `--drive-stop-on-uploa
 a schedule (overnight) and Pause. Each upload is verified against the SHA-256 Drive reports (`rclone lsjson --hash`)
 and recorded as a `ClipLocation` with role `original` at the Drive location. Leaves out FCP libraries and anything
 outside the folders chosen (default: RawFootage). Tests use rclone's local backend or a fake; no real account.
+
+As built (`Vault/Backup/`): the ledger, plan and status live in the base's state folder,
+`Application Support/FindGood/HomeBase/backup/<Drive location id>/` (`BackupLedgerStore.locate`), never on the master. A
+ledger an older build left in `<master>/.findgood/backup/` is copied over once and left as it was. `BackupCatalogue`
+registers the Drive location in `locations.json` (`googleDrive`, role `backup`, the rclone remote as its root) and, after
+every run, gives each clip whose file is verified on Drive a `ClipLocation` there (catalogue only; sidecars untouched).
+A clip is found by its master copy, else its source file; the first time, with its fingerprint checked, the master's hash
+from the ledger becomes the record's. A 360 recording counts only when every member is verified. `DriveBackup` is the
+server's `BackupReporting` (`GET /v1/backup`).
 
 ## The home base service
 
@@ -152,6 +201,32 @@ MCP tools (small results unless asked): `findgood_search`, `findgood_clip`, `fin
 PilotGood and other apps keep only `{clipId, sha256, rendition, startSec, endSec}` references, never their own
 catalogue; they search through the API and file clips in through `intake`, which returns the existing id for bytes
 it already has.
+
+As built (`Vault/HomeBase/HomeBase.swift`): `HomeBase` is the one switch. `HomeBaseSettings` (`isOn`, `port`, `listen`,
+`libraryFolders`, `masterRoot`, `driveRemote`) live in `Application Support/FindGood/HomeBase/settings.json`.
+`HomeBase.start` gives each library its id, registers the master (add-only) in the footage library's `locations.json`
+when it has none (a different master is refused), and starts `VaultServer` with `IngestReceiver` (+ `ArrivalFiling`),
+`VaultJournals` (a `JournalApplier` per library), `DriveBackup` (+ `BackupCatalogue`) and no preview maker. Its status
+lists the addresses: 127.0.0.1 for `local`; else the Mac's LAN addresses, Tailscale's 100.64/10 address and its MagicDNS
+name (`tailscale status --json`, when installed). Those addresses go into each library's `locations.json` as the base's
+`.base` location, so mirrors learn them with the next sync. `findgood serve` runs the same `HomeBase`
+(`--master`, `--drive`, `--settings`).
+
+## How the parts connect
+
+```
+trip SSD ─ UploadQueue ─HTTP─▶ VaultServer /v1/uploads ─▶ IngestReceiver ─▶ RAID (filed, receipt)
+                                                            └─ ArrivalFiling ─▶ records (master copy, sha256) / to-index list
+mirror ─ MirrorJournal ─ RemoteTransport ─HTTP─▶ /v1/journal ─▶ VaultJournals ─▶ JournalApplier ─▶ FileMirrorRecordStore.commit
+   ◀── MirrorSync ◀── /v1/changes?library&detail (records by rev) ◀── Library (revision.json on the base)
+DriveBackup (rclone copy + lsjson) ─▶ ledger in HomeBase/backup/<loc>/ ─▶ BackupCatalogue ─▶ records (Drive copy)
+/v1/resolve ─▶ RoutePlanner(locations.json, record.locations, RouteSpeeds)
+```
+
+Not wired yet: queuing transcripts for arrivals (the free pass can transcribe; no separate queue), previews
+(`PreviewMaking` is nil: originals are served), Good Junk accounts and base discovery, the app's screens (the app
+integrator codes against `HomeBase`), and syncing a mirror's own location into the base's registry (the base learns
+of a mirror's copies only through `addClip`).
 
 ## Accounts
 

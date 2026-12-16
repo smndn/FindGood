@@ -47,7 +47,7 @@ public struct BackupConfig: Codable, Equatable, Sendable {
     }
 }
 
-/// Verified `ClipLocation` returned for a FindGood clip so the integrator can save it to the catalog.
+/// Verified `ClipLocation` for a FindGood clip (`BackupCatalogue` saves it onto the record).
 public struct VerifiedClipBackup: Equatable, Sendable {
     public var clipId: String
     public var relativePath: String
@@ -79,7 +79,7 @@ public struct BackupRunResult: Equatable, Sendable {
     public var plan: BackupPlan
     /// Files newly verified during this run (clips and non-clips alike).
     public var verifiedFiles: [String]
-    /// Verified `ClipLocation` records for matched FindGood clips, ready for the integrator to persist.
+    /// Verified `ClipLocation` records for matched FindGood clips (the `catalogue` has already saved them when there is one).
     public var verifiedClipLocations: [VerifiedClipBackup]
     /// Files where the remote SHA-256 did not match the master copy (reported plainly, never deleted).
     public var mismatches: [BackupPlanItem]

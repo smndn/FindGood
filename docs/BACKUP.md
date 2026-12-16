@@ -60,7 +60,7 @@ FindGood never signs into Google Drive for you and never runs `rclone config`. Y
 
 ## Limits and scheduling
 
-- **Google's 750 GB daily cap:** Google Drive stops accepting uploads after 750 GB per 24 hours. FindGood defaults to a **700 GB rolling 24-hour budget** (`--budget-gb`) tracked in `.findgood/backup/ledger.json` and passes `--drive-stop-on-upload-limit`. If Google still returns an upload-limit or rate-limit error, FindGood stops cleanly with *"Google's daily limit reached, carrying on tomorrow"* and resumes automatically once the cooldown passes.
+- **Google's 750 GB daily cap:** Google Drive stops accepting uploads after 750 GB per 24 hours. FindGood defaults to a **700 GB rolling 24-hour budget** (`--budget-gb`) tracked in the backup's ledger (below) and passes `--drive-stop-on-upload-limit`. If Google still returns an upload-limit or rate-limit error, FindGood stops cleanly with *"Google's daily limit reached, carrying on tomorrow"* and resumes automatically once the cooldown passes.
 - **Home uplink speed:** On a 35–50 Mbit/s uplink, an initial 13 TB archive takes several weeks running quietly in the background. New trips (100–300 GB) catch up within a day because newest trips upload first. Pass `--bwlimit` (for example `--bwlimit 4M`) to leave headroom for the rest of the household.
 - **Overnight schedule:** By default, uploads run between **23:00 and 08:00** local time (`--hours 23-8`). Pass `--any-time` to run around the clock, or `--hours HH-HH` for a custom window.
 - **Pause and resume:** `findgood backup pause` stops cleanly after cancelling any in-flight rclone process group and keeps every file already verified. `findgood backup resume` clears the pause so the next run picks up where it left off.
@@ -98,13 +98,23 @@ findgood backup resume --master /Volumes/LocalRAID/FlightFormula
 
 ### Where state is kept
 
-FindGood stores all backup state under `<master>/.findgood/backup/` (which is itself excluded from upload):
+FindGood keeps all backup state in the home base's own folder, never on the master (the RAID is only ever added to):
+`~/Library/Application Support/FindGood/HomeBase/backup/<location id>/`, one folder per Drive mirror (its
+`VaultLocation` id, `loc_…`). Pass `--state <folder>` to use another state folder, `--location-id` to name the backup.
 
 | File | What it holds |
 |---|---|
-| `ledger.json` | Cached local SHA-256 hashes, every verified or mismatched file, rolling 24 h transfer log, measured speed, pause flag |
+| `ledger.json` | Cached local SHA-256 hashes, every verified or mismatched file, rolling 24 h transfer log, measured speed, pause flag, the master and remote it is for |
 | `plan.json` | The latest backup plan in upload order |
 | `status.json` | Current `BackupStatus` snapshot (totals, backed up, bytes today, paused, last problem, speed, ETA) |
+
+A ledger an older FindGood kept on the master (`<master>/.findgood/backup/`) is copied into the state folder the first
+time and left where it was; FindGood never writes there again.
+
+With `--library <folder>` (and always in the app's home base mode), the library's catalogue hears what each run
+verified: the Drive mirror is registered in `.findgood/locations.json` (kind `googleDrive`, role `backup`) and each clip
+whose file is verified on Drive gets a `ClipLocation` there. Catalogue only: the sidecars beside media are untouched. A
+360 recording counts only once every one of its files is verified.
 
 ### Checking or downloading a clip by hand
 

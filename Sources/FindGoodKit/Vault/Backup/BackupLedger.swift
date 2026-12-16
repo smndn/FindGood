@@ -37,7 +37,7 @@ public struct BackupLedgerEntry: Codable, Equatable, Sendable {
     public var state: State
     /// Set when this file matches a FindGood `ClipRecord`'s `source.relativePath`.
     public var clipId: String?
-    /// Verified `ClipLocation` ready for the integrator to save onto the `ClipRecord`.
+    /// Verified `ClipLocation` for the clip (`BackupCatalogue` saves it onto the `ClipRecord`).
     public var clipLocation: ClipLocation?
     /// Plain-English problem when `state` is `.hashMismatch` or `.failed`.
     public var problem: String?
