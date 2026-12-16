@@ -4,7 +4,7 @@ import FindGoodKit
 /// Ingest › Send home, for real: a dropped trip folder is grouped into recordings (`CaptureBundler`), planned
 /// (`IngestPlanner`) and sent by the `UploadQueue` to the home base: over HTTP to the paired base, or straight into
 /// `HomeBase.shared.receiver()` when this Mac is the base. Arrival receipts go into the `ClearanceBook`; each recording's
-/// state comes from `IngestBundleState.derive`. With no base, the folder is still listed and nothing is sent.
+/// state comes from `IngestBundleState.derive` over the kit's `ClearanceBook.status`. With no base, the folder is still listed and nothing is sent.
 @MainActor final class VaultIngestLive: VaultIngestService {
     /// Where trips go, and what to call it on the page.
     struct Destination {
@@ -178,7 +178,9 @@ import FindGoodKit
         let folder = URL(fileURLWithPath: batch.sourceRoot, isDirectory: true)
         let keepName = model.trip?.folder.standardizedFileURL.path == folder.standardizedFileURL.path ? model.trip?.name : nil
         var trip = IngestTrip(name: keepName ?? Self.words(batch.trip), suggestedName: Self.words(batch.trip), folder: folder,
-                              cameras: Self.cameras(bundles, trip: batch.trip) { IngestBundleState.derive($0, jobs: jobs, receipt: receipt) },
+                              cameras: Self.cameras(bundles, trip: batch.trip) {
+                                  IngestBundleState.derive($0, jobs: jobs, clearance: clearance.status(for: $0, batchId: batch.id, sourceRoot: batch.sourceRoot, jobs: jobs))
+                              },
                               filedOn: current.map { $0.route == "on this Mac" ? "this Mac" : $0.name })
         for c in trip.cameras.indices {
             for b in trip.cameras[c].bundles.indices {

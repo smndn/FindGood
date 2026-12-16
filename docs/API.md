@@ -236,7 +236,10 @@ wait on the to-index list for `findgood vault-index-arrivals`.
 
 `{deviceId, entries: [JournalEntry], locationId?}` → `{appliedThrough, needsALook, rev, applied, refused}`. Entries go to
 their library's applier (`libraryId`); one for a library the base doesn't have is refused. `locationId` is the mirror's
-own location (a rename changes only its path there). `rev` is the newest revision after applying them.
+own location (a rename changes only its path there). The first batch a token sends naming one binds the token to it;
+after that the token's renames, evictions and new copies count only there (a batch naming another location has those
+entries refused; naming none means the token's own). `findgood tokens rebind` moves it. `rev` is the newest revision
+after applying them.
 
 ### `GET /v1/backup` (`read`; `DriveBackup` behind `HomeBase` with a Drive remote)
 

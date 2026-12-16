@@ -213,6 +213,41 @@ final class VaultLiveTests: XCTestCase {
         try render("live-ingest-safe", width: 1440, height: 860) { VaultIngestPage(model: model, backup: backup) }
     }
 
+    /// The screen uses the kit's one rule (`ClearanceBook.status`): a recording whose card file changed or went after
+    /// it was hashed and sent is never shown Safe to clear, receipt or not.
+    func testCardFileChangedOrRemovedAfterSendingIsNotSafeToClear() async throws {
+        let folder = try trip()
+        let master = temp.appendingPathComponent("RAID/RawFootage", isDirectory: true)
+        try FileManager.default.createDirectory(at: master, withIntermediateDirectories: true)
+        let receiver = IngestReceiver(masterRoot: master, libraryId: "lib_test", locationId: "loc_test")
+        let service = VaultIngestLive(
+            destination: { .init(endpoint: LocalUploadEndpoint(receiver: receiver), name: "Studio", route: "on this network", client: nil) },
+            stateURL: temp.appendingPathComponent("queue/queue.json"),
+            clearance: ClearanceBook(folder: temp.appendingPathComponent("receipts", isDirectory: true)),
+            deviceId: { "dev_test" }, watchConnection: false)
+        let model = VaultIngestModel(service: service)
+        model.open(folder)
+        try await wait { (model.trip?.count ?? 0) == 2 && model.trip?.safe == 2 }
+
+        // The iPhone video rewritten in place (same size, new date); the Insta360 preview gone from the card.
+        let video = folder.appendingPathComponent("iPhone/IMG_7513.MOV")
+        try Data(repeating: 7, count: 250_000).write(to: video)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: video.path)
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("X4/LRV_20260512_101233_01_004.lrv"))
+
+        // Dropped again: the page asks again (the trip cleared first so the wait sees the new answer, not the old).
+        model.trip = nil
+        model.open(folder)
+        try await wait { (model.trip?.count ?? 0) == 2 && model.trip?.bundles.allSatisfy { $0.state != .waiting } == true }
+        let trip = try XCTUnwrap(model.trip)
+        XCTAssertEqual(trip.safe, 0, "\(trip.bundles.map { "\($0.id): \($0.state)" })")
+        let iphone = try XCTUnwrap(trip.bundles.first { $0.kind == .iphone })
+        XCTAssertTrue(iphone.state.isProblem, "changed since it was sent: \(iphone.state)")
+        let x4 = try XCTUnwrap(trip.bundles.first { $0.kind == .insta360 })
+        XCTAssertEqual(x4.state, .arrived, "a file gone from the card can't be compared")
+        XCTAssertNotEqual(model.transfer.phase, .done)
+    }
+
     func testNoBaseListsTheTripAndSendsNothing() async throws {
         let folder = try trip()
         let state = temp.appendingPathComponent("queue/queue.json")

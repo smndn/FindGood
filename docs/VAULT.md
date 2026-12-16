@@ -50,7 +50,7 @@ Decided with Simon (2026-12-16):
 | Library | `.findgood/library.json` gains `id` (`lib_` + 26 lowercase base32 chars, made once, never changed), `org` (`{id?, name}`), `formerNames` (so CutGood's `<kind>:<old name>` still resolves), `brief` stays in `brief.json` | `LibraryInfo` + `OrgRef` |
 | Location | `.findgood/locations.json` (`findgood.locations.v1`) | `VaultLocation` |
 | Clip | `id` (`fg1-…`, unchanged), plus `sha256` (full file, hex), `rev` (the base's revision counter for this record), `locations` (`[ClipLocation]`) | `ClipRecord` additions |
-| Device | `deviceId` (`dev_…`) in FindGood's Application Support, one per Mac | `VaultDevice` |
+| Device | `deviceId` (`dev_…`) in FindGood's Application Support (`device.json`), one per Mac, made once by `VaultDevice.current()` under a lock so two processes agree | `VaultDevice` |
 
 `locations` and `rev` live in the catalogue (`.findgood/catalog/<id>.json`), **not** in sidecars beside media: a
 verify pass must not rewrite files CutGood watches. Sidecars gain only `sha256`. Within `findgood.clip.v2` these are
@@ -141,6 +141,16 @@ The applier saves Needs a look and delete requests before the seqs it applied; t
 mirror's state (`state.json.lock`) are written under an `flock`, so the app and the CLI never lose each other's lines.
 Each copy has its own `.partial`, written and read back past the file cache, moved with `RENAME_EXCL`.
 
+A paired device keeps to its own drive (follow-up round): the base (`HomeBase` gives `VaultJournals` its tokens) binds
+each token to the mirror location the first journal batch from it names (`VaultTokens.claimLocation`, kept as the
+token's `locationId` in `vault-tokens.json`): one location per token, and never one another token already holds or a
+master, backup or base location. From then on that token's batches rename, evict and add only on its own location,
+whatever location or device id they name (a batch naming none speaks for the token's own); a batch naming another one
+has those entries refused, in words that say whose drive it is. Tags, review, rating and delete requests aren't tied to
+a drive. An admin moves a token to another drive, or frees it to take the next one it syncs with, with
+`VaultTokens.rebind` (`findgood tokens rebind <id or name> [--location loc_…]`); `findgood tokens list` shows each
+token's drive. Without tokens (`VaultJournals(appliers:)`, `DirectTransport`) the batch's `locationId` is taken as before.
+
 ## Ingest and arrival receipts
 
 The Ingest page groups a dropped folder by trip (month / route, as `TripSummary`) and by **capture bundle**
@@ -186,6 +196,13 @@ A clip is found by its master copy, else its source file; the first time, with i
 from the ledger becomes the record's. A 360 recording counts only when every member is verified. `DriveBackup` is the
 server's `BackupReporting` (`GET /v1/backup`).
 
+The schedule and the folders backed up live in the base's settings (`HomeBaseSettings.backupSchedule`, default
+overnight, and `backupFolders`, default `["RawFootage"]`), which `HomeBase.start` hands to `DriveBackup`. Settings ›
+Backup saves the schedule there (a running base restarts so the backup takes it); the folders have no control on the
+page yet and are changed in `HomeBase/settings.json`. A folder is relative to the master; one
+named like the master itself (the master *is* the RawFootage folder, with no RawFootage inside it) means the whole
+master (`HomeBase.backupFolders`).
+
 ## The home base service
 
 `findgood serve` (and the app's home base mode, which runs the same `VaultServer`): HTTP on the Mac's LAN and
@@ -223,10 +240,10 @@ catalogue; they search through the API and file clips in through `intake`, which
 it already has.
 
 As built (`Vault/HomeBase/HomeBase.swift`): `HomeBase` is the one switch. `HomeBaseSettings` (`isOn`, `port`, `listen`,
-`libraryFolders`, `masterRoot`, `driveRemote`) live in `Application Support/FindGood/HomeBase/settings.json`.
+`libraryFolders`, `masterRoot`, `driveRemote`, `backupSchedule`, `backupFolders`) live in `Application Support/FindGood/HomeBase/settings.json`.
 `HomeBase.start` gives each library its id, registers the master (add-only) in the footage library's `locations.json`
 when it has none (a different master is refused), and starts `VaultServer` with `IngestReceiver` (+ `ArrivalFiling`),
-`VaultJournals` (a `JournalApplier` per library), `DriveBackup` (+ `BackupCatalogue`) and no preview maker. Its status
+`VaultJournals` (a `JournalApplier` per library, and the base's tokens so each device keeps to its own drive), `DriveBackup` (+ `BackupCatalogue`) and no preview maker. Its status
 lists the addresses: 127.0.0.1 for `local`; else the Mac's LAN addresses, Tailscale's 100.64/10 address and its MagicDNS
 name (`tailscale status --json`, when installed). Those addresses go into each library's `locations.json` as the base's
 `.base` location, so mirrors learn them with the next sync. `findgood serve` runs the same `HomeBase`
@@ -269,9 +286,16 @@ The vault pages run on the real kit; made-up data only with `--vault-fixture` an
   `~/Movies/FindGood Fetched/`, checked by SHA-256, and records the speed; Drive is `rclone copyto` (copy only).
 - **Ingest › Send home** (`VaultIngestLive`): `CaptureBundler` → `IngestPlanner` → `UploadQueue` (HTTP to the paired
   base, or `LocalUploadEndpoint` into `HomeBase.shared.receiver()` on the base) → `ClearanceBook`; each recording's state
-  is `IngestBundleState.derive`. No base: the trip is listed and nothing is sent.
+  is `IngestBundleState.derive` over the kit's `ClearanceBook.status`, the one Safe to clear rule (same batch, exact
+  paths, every member's SHA-256 in the receipt, size and date on the card unchanged since hashing); the screen only adds
+  waiting, sending, paused, checking and problem from the jobs, and a card file changed or gone is never Safe to clear (asked
+  again whenever the queue changes or the trip is dropped again).
+  No base: the trip is listed and nothing is sent. A trip left sending when FindGood quit carries on at the next launch
+  (`VaultIngestLive.resumeAtLaunch`) without Ingest being opened, when this Mac is the base (once it takes trips in) or
+  is paired with one; the device id it is sent under is `VaultDevice.current()`.
 - **Settings › Home base** (`VaultBaseLive`): the switch saves `HomeBaseSettings` and starts or stops `HomeBase.shared`
-  (at launch only when left on); devices are its tokens; Add a Device makes a pairing code. Another Mac pairs with the
+  (at launch only when left on); devices are its tokens; Add a Device makes a pairing code (one at a time: a new code, or
+  Cancel, stops the one shown from working, `VaultTokens.cancelPairCode`). Another Mac pairs with the
   base's address and a code (`VaultLink`: address in the setting `vault.base`, token in the Keychain, service
   `org.cutgood.findgood.base`).
 - **Settings › Backup** (`VaultBackupLive`): `HomeBase.shared.backup()` on the base; the paired base's `GET /v1/backup`,

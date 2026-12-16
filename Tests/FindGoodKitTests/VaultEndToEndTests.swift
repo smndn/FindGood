@@ -260,6 +260,82 @@ final class VaultEndToEndTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: mirror.revisionURL.path))
     }
 
+    // MARK: (b2) Two paired devices: each acts only on its own mirror drive
+
+    /// A batch from `device`, seqs from `seq`, `stamp`ed after the base's time so nothing is older than what it has.
+    func batch(_ device: String, _ ops: [JournalEntry.Op], clip: String, from seq: Int, location: String?) -> VaultJournalBatch {
+        VaultJournalBatch(deviceId: device, entries: ops.enumerated().map { i, op in
+            JournalEntry(seq: seq + i, stamp: VaultStamp(ms: 1_000 + Int64(seq + i), counter: 0, device: device), libraryId: libraryId,
+                         clipId: clip, baseRev: nil, op: op)
+        }, locationId: location)
+    }
+
+    func testAPairedDeviceActsOnlyOnTheMirrorDriveItFirstSyncedWith() async throws {
+        let relative = "MAY-26/BOM-KUL-ADL/X4/WING.MOV"
+        let file = try bytes(library.root.appendingPathComponent(relative), count: 120_000, seed: 31)
+        let clip = try keptRecord(file, relativePath: relative)
+        let address = try await start(settings())
+        let masterId = try XCTUnwrap(try library.locations().master?.id)
+        let hash = try sha(file)
+        // A verified original at the master, so an eviction from a mirror would otherwise be allowed.
+        var record = try XCTUnwrap(try library.record(clip.id))
+        record.sha256 = hash
+        record.locations = [ClipLocation(at: masterId, path: relative, role: .original, sha256: hash, bytes: 120_000, verified: Date())]
+        try library.save(record)
+        func onBase() throws -> ClipRecord { try XCTUnwrap(try library.record(clip.id)) }
+        func copy(_ at: String, _ path: String = relative) -> ClipLocation {
+            ClipLocation(at: at, path: path, role: .original, sha256: hash, bytes: 120_000, verified: Date())
+        }
+
+        let a = try tokens.add(name: "Laptop A", scopes: [.read, .intake])
+        let b = try tokens.add(name: "Laptop B", scopes: [.read, .intake])
+        let laptopA = VaultClient(base: address, token: a.secret, session: session)
+        let laptopB = VaultClient(base: address, token: b.secret, session: session)
+
+        // A syncs first with its own SSD: that drive becomes A's.
+        let added = try await laptopA.sendJournal(batch("dev_laptopa", [.addClip(copy("loc_ssd_a"))], clip: clip.id, from: 1, location: "loc_ssd_a"))
+        XCTAssertEqual(added.applied, [1], "\(added.refused)")
+        XCTAssertEqual(try onBase().location(at: "loc_ssd_a")?.path, relative)
+        XCTAssertEqual(tokens.list().first { $0.id == a.token.id }?.locationId, "loc_ssd_a")
+
+        // B names A's drive: no rename, eviction or new copy there.
+        let renamed = "MAY-26/BOM-KUL-ADL/X4/WING-B.MOV"
+        let taken = try await laptopB.sendJournal(batch("dev_laptopb", [
+            .renameLocal(from: relative, to: renamed), .evictLocal(locationId: "loc_ssd_a"), .addClip(copy("loc_ssd_a", renamed)),
+        ], clip: clip.id, from: 1, location: "loc_ssd_a"))
+        XCTAssertEqual(taken.applied ?? [], [])
+        XCTAssertEqual(taken.refused?.map(\.seq), [1, 2, 3])
+        XCTAssertEqual(try onBase().location(at: "loc_ssd_a")?.path, relative)
+        XCTAssertNil(tokens.list().first { $0.id == b.token.id }?.locationId, "A's drive isn't B's to take")
+
+        // B syncs with its own SSD and gets it; a later batch naming A's drive (or none) still can't touch A's copy.
+        let own = try await laptopB.sendJournal(batch("dev_laptopb", [.addClip(copy("loc_ssd_b"))], clip: clip.id, from: 4, location: "loc_ssd_b"))
+        XCTAssertEqual(own.applied, [4], "\(own.refused)")
+        XCTAssertEqual(tokens.list().first { $0.id == b.token.id }?.locationId, "loc_ssd_b")
+        let later = try await laptopB.sendJournal(batch("dev_laptopb", [.evictLocal(locationId: "loc_ssd_a"), .renameLocal(from: relative, to: renamed)],
+                                                        clip: clip.id, from: 5, location: "loc_ssd_a"))
+        XCTAssertEqual(later.applied ?? [], [])
+        XCTAssertEqual(later.refused?.map(\.seq), [5, 6])
+        XCTAssertTrue((later.refused ?? []).allSatisfy { $0.reason.contains("Laptop B") || $0.reason.contains("tied") }, "\(later.refused)")
+        let unnamed = try await laptopB.sendJournal(batch("dev_laptopb", [.evictLocal(locationId: "loc_ssd_a")], clip: clip.id, from: 7, location: nil))
+        XCTAssertEqual(unnamed.refused?.map(\.seq), [7])
+        // Pretending to be A's device doesn't help either.
+        let spoof = try await laptopB.sendJournal(batch("dev_laptopa", [.evictLocal(locationId: "loc_ssd_a")], clip: clip.id, from: 100, location: "loc_ssd_a"))
+        XCTAssertEqual(spoof.applied ?? [], [])
+        XCTAssertNotNil(try onBase().location(at: "loc_ssd_a"))
+        XCTAssertEqual(try onBase().location(at: "loc_ssd_b")?.path, relative)
+
+        // A still acts on its own drive.
+        let mine = try await laptopA.sendJournal(batch("dev_laptopa", [.renameLocal(from: relative, to: renamed)], clip: clip.id, from: 2, location: "loc_ssd_a"))
+        XCTAssertEqual(mine.applied, [2], "\(mine.refused)")
+        XCTAssertEqual(try onBase().location(at: "loc_ssd_a")?.path, renamed)
+
+        // An admin moves B to another drive: then B's batches speak for that one.
+        XCTAssertEqual(try tokens.rebind("Laptop B", to: "loc_ssd_c"), 1)
+        let moved = try await laptopB.sendJournal(batch("dev_laptopb", [.addClip(copy("loc_ssd_c"))], clip: clip.id, from: 8, location: "loc_ssd_c"))
+        XCTAssertEqual(moved.applied, [8], "\(moved.refused)")
+    }
+
     // MARK: (c) Drive backup through a fake rclone: verified copies reach the records, nothing written on the master
 
     func testDriveBackupVerifiesFilesAndRecordsDriveCopies() async throws {

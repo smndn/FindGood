@@ -38,6 +38,9 @@ public final class VaultTokens: @unchecked Sendable {
         public var hash: String
         public var created: Date
         public var lastUsed: Date?
+        /// The mirror drive (`VaultLocation.id`) this token's device keeps: set the first time it syncs a journal naming
+        /// one, then the only drive its journals may rename, evict or add on, until an admin rebinds it (docs/VAULT.md).
+        public var locationId: String?
         public func allows(_ scope: VaultScope) -> Bool { scopes.contains(.admin) || scopes.contains(scope) }
     }
 
@@ -140,6 +143,61 @@ public final class VaultTokens: @unchecked Sendable {
             return .failure(.forbidden("The token “\(token.name)” can't do that: it needs the \(scope.rawValue) scope, and has \(token.scopes.map(\.rawValue).joined(separator: ", ")))."))
         }
         return .success(token)
+    }
+
+    // MARK: A device's own drive
+
+    /// What `claimLocation` decided.
+    public enum LocationClaim: Equatable, Sendable {
+        /// The token's drive is this one (just bound, or bound before).
+        case bound(String)
+        /// Not this token's to speak for; plain words.
+        case refused(String)
+    }
+
+    /// The first time a token's device syncs naming its mirror drive, the token is bound to it; after that only that
+    /// drive is its own. A drive another token holds is never taken (an admin can `rebind`).
+    public func claimLocation(_ locationId: String, for tokenId: String) throws -> LocationClaim {
+        // Already bound to it: nothing to write.
+        if let token = list().first(where: { $0.id == tokenId }), token.locationId == locationId { return .bound(locationId) }
+        var claim = LocationClaim.refused("That token was revoked.")
+        try change { file in
+            guard let at = file.tokens.firstIndex(where: { $0.id == tokenId }) else { return }
+            let token = file.tokens[at]
+            if let held = token.locationId {
+                claim = held == locationId ? .bound(held)
+                    : .refused("“\(token.name)” is tied to its own drive (\(held)), so it can't change \(locationId). Rebind it on the base if the drive changed.")
+                return
+            }
+            if let other = file.tokens.first(where: { $0.id != tokenId && $0.locationId == locationId }) {
+                claim = .refused("The drive \(locationId) belongs to “\(other.name)”, so “\(token.name)” can't change it.")
+                return
+            }
+            file.tokens[at].locationId = locationId
+            claim = .bound(locationId)
+        }
+        return claim
+    }
+
+    /// An admin's choice: ties the token (by id or name) to `locationId`, or frees it (nil) to take the next drive it
+    /// syncs with. Another token holding that drive lets it go. Returns how many tokens were rebound.
+    @discardableResult
+    public func rebind(_ idOrName: String, to locationId: String?) throws -> Int {
+        if let locationId, !IngestReceiver.isSafeId(locationId) { throw VaultError.badRequest("\(locationId) isn't a drive id (loc_…).") }
+        var changed = 0
+        try change { file in
+            let targets = Set(file.tokens.filter { $0.id == idOrName || $0.name == idOrName }.map(\.id))
+            guard !targets.isEmpty else { return }
+            for i in file.tokens.indices {
+                if targets.contains(file.tokens[i].id) {
+                    file.tokens[i].locationId = locationId
+                    changed += 1
+                } else if let locationId, file.tokens[i].locationId == locationId {
+                    file.tokens[i].locationId = nil
+                }
+            }
+        }
+        return changed
     }
 
     // MARK: Pairing

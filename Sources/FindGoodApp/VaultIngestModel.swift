@@ -56,29 +56,23 @@ enum IngestBundleState: Equatable, Sendable {
     var isProblem: Bool { if case .problem = self { true } else { false } }
     var isMoving: Bool { if case .sending = self { true } else { self == .checking } }
 
-    /// Works a bundle's state out from its transfer jobs and the base's receipt. Safe to clear only when the receipt
-    /// lists every member with the same size and the same SHA-256 as worked out here (the member's, else its job's);
-    /// a member whose fingerprint isn't known here can't be proved, so the bundle stays Arrived (docs/VAULT.md, rule 2).
-    static func derive(_ bundle: CaptureBundle, jobs: [TransferJob], receipt: ArrivalReceipt?) -> IngestBundleState {
+    /// Works a bundle's state out from its transfer jobs and the kit's word on it (`ClearanceBook.status`), the one
+    /// "Safe to clear" rule: every member in its own batch's receipt with the SHA-256 worked out here, and still on the
+    /// card at the size and date it had when that was worked out (docs/VAULT.md, rule 2). The screen never says Safe to
+    /// clear on its own; it only adds waiting, sending, paused and checking from the jobs.
+    static func derive(_ bundle: CaptureBundle, jobs: [TransferJob], clearance: ClearanceStatus) -> IngestBundleState {
         let mine = jobs.filter { $0.bundleId == bundle.id }
-        if let receipt {
-            var proved = true
-            for member in bundle.members {
-                let job = mine.first { $0.sourcePath == member.relativePath || $0.sourcePath.hasSuffix("/" + member.relativePath) }
-                guard let filed = receipt.files.first(where: { $0.sentPath == member.relativePath }) else { proved = false; continue }
-                let expected = member.sha256 ?? job?.sha256
-                if filed.bytes != member.bytes || (expected != nil && filed.sha256.lowercased() != expected!.lowercased()) {
-                    let name = (member.relativePath as NSString).lastPathComponent
-                    return .problem("\(name) arrived different from the one on the trip SSD. It will be sent again.")
-                }
-                if expected == nil { proved = false }
-            }
-            if proved { return .safeToClear }
+        switch clearance {
+        case .safeToClear: return .safeToClear
+        case .mismatch(let why): return .problem(why)
+        // Every file arrived, but the card's copies can't be compared now (gone, or changed date unknown).
+        case .arrived: return .arrived
+        case .notSent, .sending: break
         }
         if let failed = mine.first(where: { $0.state == .failed }) {
             return .problem(failed.problem ?? "It couldn't be sent. Try again.")
         }
-        if mine.isEmpty { return receipt == nil ? .waiting : .arrived }
+        if mine.isEmpty { return .waiting }
         if mine.allSatisfy({ $0.state == .arrived }) { return .arrived }
         let total = mine.reduce(Int64(0)) { $0 + $1.bytes }
         let sent = mine.reduce(Int64(0)) { sum, job in
