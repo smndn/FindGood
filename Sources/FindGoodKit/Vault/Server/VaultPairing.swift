@@ -76,6 +76,24 @@ public enum VaultPairing {
     /// When a pairing's answer can't be proved.
     static let unproved = VaultError(status: 421, code: "not_your_base",
                                      message: "Couldn't confirm this is your home base. Check you're on your home network or Tailscale.")
+
+    /// A pairing refused, in FindGood's own words. Nothing is shared with the base yet, so nothing proves who refused:
+    /// the words are chosen by the answer's status and code, never taken from it (a relay's text never reaches the page
+    /// as the base's). `asked`: the kind this device said it is.
+    static func refusal(status: Int, code: String?, asked: VaultTokens.Kind?) -> VaultError {
+        switch (status, code) {
+        case (403, "wrong_kind"):
+            return VaultTokens.wrongKind(code: asked == .app ? .device : .app)
+        case (403, _):
+            return .forbidden("That code doesn't work. Make a new one on the base.")
+        case (429, _):
+            return .tooMany("Too many wrong codes were tried from here. Wait a minute, check the code on the base, and try again.")
+        case (400, _):
+            return .badRequest("The home base didn't understand this Mac's pairing: update FindGood on both, then try again.")
+        default:
+            return VaultError(status: status, code: "pair_refused", message: "The home base didn't pair this Mac (HTTP \(status)). Make a new code on the base and try again.")
+        }
+    }
 }
 
 /// `POST /v1/pair`: the device's half (`VaultPairing`). The code itself is never sent.

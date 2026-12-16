@@ -455,4 +455,34 @@ final class VaultTrustRound4Tests: XCTestCase {
             XCTAssertEqual(error.message, "Couldn't confirm this is your home base. Check you're on your home network or Tailscale.")
         }
     }
+
+    /// A pairing refusal can't be signed (nothing is shared yet), so FindGood shows its own words for it, chosen by the
+    /// status and code, whatever the answer says. A signed refusal from the real base shows the base's words.
+    func testAPairingRefusalIsShownInFindGoodsOwnWords() async throws {
+        let words = "Your base moved to relay.example: pair with it there."
+        let relayURL = try await relay([("POST", "/v1/pair")]) { request in
+            let code = (try? request.json([String: String].self))?["deviceName"] == "Kind" ? "wrong_kind" : "forbidden"
+            return try Self.json(VaultErrorBody(error: code, message: words), status: 403)
+        }
+        for (name, kind, expected) in [("Laptop", VaultTokens.Kind?.none, "That code doesn't work. Make a new one on the base."),
+                                       ("Kind", .device, "That code was made for an app.")] {
+            do {
+                _ = try await VaultClient.pair(base: relayURL, code: "123456", deviceName: name, kind: kind, session: session)
+                XCTFail("a refusal paired")
+            } catch let error as VaultError {
+                XCTAssertFalse(error.message.contains("relay.example"), error.message)
+                XCTAssertTrue(error.message.hasPrefix(expected), error.message)
+            }
+        }
+        // From the base itself, after a signed request: its own words come through.
+        let (base, tokens) = try await makeBase()
+        let mac = try await pairedMac(base, tokens)
+        do {
+            _ = try await client(base, mac).clip("fg1-nothingherezzzzzzzzzzzz")
+            XCTFail("a clip that isn't there was found")
+        } catch let error as VaultError {
+            XCTAssertEqual(error.status, 404)
+            XCTAssertTrue(error.message.contains("fg1-nothingherezzzzzzzzzzzz"), error.message)
+        }
+    }
 }

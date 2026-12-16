@@ -480,6 +480,10 @@ exactly that for a waiting code):
 
 A request carrying `code` itself (an older FindGood) is refused (400) without using the code.
 
+A refused pairing can't be signed (the device and the base share nothing yet), so FindGood's client shows its own words
+for it, chosen by the status and `error` code (a wrong code, a code for the other kind, too many tries), never the
+answer's `message`.
+
 **The weak point is the code.** Six digits are a million guesses: whoever records a pairing can try them all against
 the proof in about a second and open the token, and something sitting in the path *while Simon pairs* can answer as the
 base. So pair at home or over the base's Tailscale address. A Mac already paired never switches to a base with another

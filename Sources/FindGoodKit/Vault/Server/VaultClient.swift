@@ -144,7 +144,11 @@ public final class VaultClient: VaultCalls, @unchecked Sendable {
         var request = client.request("POST", "/v1/pair")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let (data, response) = try await client.raw(request, body: try VaultJSON.encoder.encode(ask))
-        guard (200..<300).contains(response.statusCode) else { throw error(data, status: response.statusCode) }
+        guard (200..<300).contains(response.statusCode) else {
+            // Nothing proves who refused: FindGood's own words, never the answer's.
+            let code = (try? VaultJSON.decoder.decode(VaultErrorBody.self, from: data))?.error
+            throw VaultPairing.refusal(status: response.statusCode, code: code, asked: kind)
+        }
         guard let answer = try? VaultJSON.decoder.decode(VaultPairAnswer.self, from: data), VaultTrust.isNonce(answer.nonce) else {
             throw VaultPairing.unproved
         }
