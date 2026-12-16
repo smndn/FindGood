@@ -272,10 +272,12 @@ final class VaultMirrorTests: XCTestCase {
         let tagsOrderB = try storeB.get(clipId: "fg1-tag")?.effectiveTags ?? []
         XCTAssertEqual(Set(tagsOrderA), Set(tagsOrderB))
 
-        // Removal stamped AFTER add DOES remove the tag.
+        // Removal stamped AFTER add, by a mirror that has seen the add (synced since), DOES remove the tag. (One that
+        // hasn't seen it can't: a removal only removes what it saw, VaultMirrorSafetyTests.testH9….)
+        let seenRev = try XCTUnwrap(try storeA.get(clipId: "fg1-tag")).rev
         let removeAfter = JournalEntry(
             seq: 2, stamp: VaultStamp(ms: 300, counter: 0, device: "dev_b"),
-            libraryId: "lib_1", clipId: "fg1-tag", baseRev: 1, op: .removeTags(["sunset"])
+            libraryId: "lib_1", clipId: "fg1-tag", baseRev: seenRev, op: .removeTags(["sunset"])
         )
         _ = try applierA.apply(entries: [removeAfter], from: "dev_b")
         let tagsAfter = try storeA.get(clipId: "fg1-tag")?.effectiveTags ?? []
@@ -377,7 +379,7 @@ final class VaultMirrorTests: XCTestCase {
             JournalEntry(seq: 2, stamp: VaultStamp(ms: 101, counter: 0, device: "dev_m"), libraryId: "lib_1", clipId: "fg1-unverified", baseRev: 1, op: .evictLocal(locationId: "loc_mirror")),
             JournalEntry(seq: 3, stamp: VaultStamp(ms: 102, counter: 0, device: "dev_m"), libraryId: "lib_1", clipId: "fg1-mismatch", baseRev: 1, op: .evictLocal(locationId: "loc_mirror")),
             JournalEntry(seq: 4, stamp: VaultStamp(ms: 103, counter: 0, device: "dev_m"), libraryId: "lib_1", clipId: "fg1-safe", baseRev: 1, op: .evictLocal(locationId: "loc_mirror"))
-        ], from: "dev_m")
+        ], from: "dev_m", mirrorLocationId: "loc_mirror")
 
         XCTAssertEqual(res.refused.map(\.clipId), ["fg1-only", "fg1-unverified", "fg1-mismatch"])
         XCTAssertEqual(res.applied, [4])
@@ -395,7 +397,7 @@ final class VaultMirrorTests: XCTestCase {
         _ = try applier.apply(entries: [
             JournalEntry(seq: 5, stamp: VaultStamp(ms: 104, counter: 0, device: "dev_m"), libraryId: "lib_1", clipId: "fg1-road", baseRev: nil, op: .addClip(roadLoc)),
             JournalEntry(seq: 6, stamp: VaultStamp(ms: 105, counter: 0, device: "dev_m"), libraryId: "lib_1", clipId: "fg1-safe", baseRev: 1, op: .requestDelete(reason: "blurry"))
-        ], from: "dev_m")
+        ], from: "dev_m", mirrorLocationId: "loc_mirror")
 
         let road = try XCTUnwrap(try store.get(clipId: "fg1-road"))
         XCTAssertTrue(road.onlyCopy)

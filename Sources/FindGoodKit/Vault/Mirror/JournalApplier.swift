@@ -183,7 +183,32 @@ public final class JournalApplier: @unchecked Sendable {
         return masterLocationIds.union(registered)
     }
 
+    /// Locations no mirror's journal may add to, rename, evict from or claim as its own: the master locations, and every
+    /// place `locations.json` lists that isn't a mirror drive (a backup such as Google Drive, the base itself).
+    public var protectedLocationIds: Set<String> { protectedLocationIds(masters: effectiveMasterLocationIds) }
+
+    private func protectedLocationIds(masters: Set<String>) -> Set<String> {
+        let registry = (try? library?.locations())?.locations ?? []
+        return masters.union(registry.filter { $0.role != .mirror || $0.kind != .volume }.map(\.id))
+    }
+
+    /// The location a device's journal speaks for: the one the base maps it to, else the one its batch names, never a
+    /// protected one and never one the base maps to another device. Nil when there is none: then the device can rename,
+    /// evict or add nothing.
+    private func ownLocation(of deviceId: String, claimed: String?, protected: Set<String>) -> String? {
+        if let mapped = deviceLocations[deviceId] { return protected.contains(mapped) ? nil : mapped }
+        guard let claimed, !claimed.isEmpty, !protected.contains(claimed),
+              !deviceLocations.contains(where: { $0.key != deviceId && $0.value == claimed }) else { return nil }
+        return claimed
+    }
+
+    /// Who made a change the applier knows of: a mirror's device id (`dev_…`), or this for the base itself (Simon in
+    /// FindGood, a classifier run, anything not from a journal, including a change the applier only noticed).
+    static let baseWriter = "base"
+
     private let lock = NSLock()
+    /// Test hook: runs before each of the applier's files is written.
+    var beforeSave: ((URL) throws -> Void)?
 
     private struct ClipMergeMeta: Codable, Equatable {
         var tagAddedAt: [String: VaultStamp] = [:]
@@ -196,6 +221,43 @@ public final class JournalApplier: @unchecked Sendable {
         var ratingChangedAtRev: Int?
         var hasSeenRating: Bool = false
         var lastRating: Int?
+        /// The last revision each writer changed the review at (`baseWriter` or a device id). Absent in older state: then
+        /// `reviewChangedAtRev` counts as a change by someone else.
+        var reviewWriters: [String: Int]?
+        var ratingWriters: [String: Int]?
+        /// The tags as the applier last saw or left them (nil until it first does), so a tag the base added since is noticed.
+        var knownTags: [String]?
+        /// The revision each current tag was added at (0: there before any mirror's revision), and by whom.
+        var tagAddedRev: [String: Int]?
+        var tagAddedBy: [String: String]?
+
+        mutating func noteReview(changedAt rev: Int, by writer: String) {
+            var writers = reviewWriters ?? reviewChangedAtRev.map { [JournalApplier.baseWriter: $0] } ?? [:]
+            writers[writer] = max(writers[writer] ?? 0, rev)
+            reviewWriters = writers
+            reviewChangedAtRev = rev
+        }
+
+        mutating func noteRating(changedAt rev: Int, by writer: String) {
+            var writers = ratingWriters ?? ratingChangedAtRev.map { [JournalApplier.baseWriter: $0] } ?? [:]
+            writers[writer] = max(writers[writer] ?? 0, rev)
+            ratingWriters = writers
+            ratingChangedAtRev = rev
+        }
+
+        /// Someone other than `device` changed the review after `baseRev`: what the device saw is out of date.
+        func reviewChanged(after baseRev: Int, byOtherThan device: String) -> Bool {
+            guard let writers = reviewWriters else { return (reviewChangedAtRev ?? 0) > baseRev }
+            return writers.contains { $0.key != device && $0.value > baseRev }
+        }
+
+        func ratingChanged(after baseRev: Int, byOtherThan device: String) -> Bool {
+            guard let writers = ratingWriters else { return (ratingChangedAtRev ?? 0) > baseRev }
+            return writers.contains { $0.key != device && $0.value > baseRev }
+        }
+
+        /// Who set the review as it stands (the latest writer), when the applier knows.
+        var lastReviewWriter: String? { reviewWriters?.max { $0.value < $1.value }?.key }
     }
 
     private struct ApplierState: Codable, Equatable {
@@ -240,11 +302,17 @@ public final class JournalApplier: @unchecked Sendable {
     }
 
     /// Applies mirror journal entries in sequence order. Applying the same entries twice changes nothing.
-    /// `mirrorLocationId` is the sending mirror's own location (a rename changes only its path there).
+    /// `mirrorLocationId` is the sending mirror's own location (a rename changes only its path there; an eviction or a
+    /// new clip is only ever about its copy there). `deviceLocations`, when it maps the device, decides instead.
+    ///
+    /// The effects are saved before the record of what was applied: Needs a look and delete requests first, then
+    /// `applier-state.json`. A stop between them leaves entries to be applied again (Needs a look for one already
+    /// applied, at worst), never applied entries whose effects were lost.
     public func apply(entries: [JournalEntry], from deviceId: String, mirrorLocationId: String? = nil) throws -> ApplyResult {
         let masters = effectiveMasterLocationIds
         store.noteMasterLocations(masters)
-        let mirrorLocationId = mirrorLocationId.flatMap { masters.contains($0) ? nil : $0 }
+        let protected = protectedLocationIds(masters: masters)
+        let own = ownLocation(of: deviceId, claimed: mirrorLocationId, protected: protected)
         return try lock.withLock {
             var state = try loadStateLocked()
             var needsALookList = try loadNeedsALookLocked()
@@ -266,11 +334,20 @@ public final class JournalApplier: @unchecked Sendable {
                     continue
                 }
 
+                // A clip id names a catalogue file: one that could lead out of the catalogue is never used.
+                guard MirrorPaths.isClipId(entry.clipId) else {
+                    result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "\"\(entry.clipId)\" isn't a clip id."))
+                    seenSet.insert(entry.seq)
+                    ackSeq = max(ackSeq, entry.seq)
+                    stateDirty = true
+                    continue
+                }
+
                 switch entry.op {
                 case .addTags(let tags):
-                    try applyAddTags(tags, entry: entry, state: &state, result: &result)
+                    try applyAddTags(tags, entry: entry, from: deviceId, state: &state, result: &result)
                 case .removeTags(let tags):
-                    try applyRemoveTags(tags, entry: entry, state: &state, result: &result)
+                    try applyRemoveTags(tags, entry: entry, from: deviceId, state: &state, result: &result)
                 case .setReview(let decision):
                     try applySetReview(
                         decision,
@@ -292,10 +369,9 @@ public final class JournalApplier: @unchecked Sendable {
                         result: &result
                     )
                 case .renameLocal(let fromPath, let toPath):
-                    try applyRenameLocal(from: fromPath, to: toPath, entry: entry, deviceId: deviceId, mirrorLocationId: mirrorLocationId,
-                                         masters: masters, result: &result)
+                    try applyRenameLocal(from: fromPath, to: toPath, entry: entry, own: own, result: &result)
                 case .evictLocal(let locationId):
-                    try applyEvictLocal(locationId: locationId, entry: entry, masters: masters, result: &result)
+                    try applyEvictLocal(locationId: locationId, entry: entry, own: own, protected: protected, result: &result)
                 case .requestDelete(let reason):
                     let request = DeleteRequest(
                         libraryId: entry.libraryId,
@@ -311,7 +387,7 @@ public final class JournalApplier: @unchecked Sendable {
                     result.pendingDeletes.append(request)
                     result.applied.append(entry.seq)
                 case .addClip(let location):
-                    try applyAddClip(location, entry: entry, result: &result)
+                    try applyAddClip(location, entry: entry, own: own, result: &result)
                 }
 
                 seenSet.insert(entry.seq)
@@ -319,16 +395,17 @@ public final class JournalApplier: @unchecked Sendable {
                 stateDirty = true
             }
 
-            if stateDirty {
-                state.appliedSeqs[deviceId] = seenSet.sorted()
-                state.acknowledgedSeq[deviceId] = ackSeq
-                try saveStateLocked(state)
-            }
+            // Effects first; what counts as applied last.
             if needsALookDirty {
                 try saveNeedsALookLocked(needsALookList)
             }
             if pendingDeletesDirty {
                 try savePendingDeletesLocked(pendingDeletesList)
+            }
+            if stateDirty {
+                state.appliedSeqs[deviceId] = seenSet.sorted()
+                state.acknowledgedSeq[deviceId] = ackSeq
+                try saveStateLocked(state)
             }
 
             result.acknowledgedSeq = ackSeq
@@ -357,7 +434,7 @@ public final class JournalApplier: @unchecked Sendable {
             clip.record.review = decision.map { ClipRecord.Review(decision: $0, at: stampDate) }
             clip = try store.commit(clip)
             meta.reviewStamp = stamp
-            meta.reviewChangedAtRev = clip.rev
+            meta.noteReview(changedAt: clip.rev, by: Self.baseWriter)
             meta.hasSeenReview = true
             meta.lastReviewDecision = decision
             state.clips[clipId] = meta
@@ -386,7 +463,7 @@ public final class JournalApplier: @unchecked Sendable {
             clip.record.rating = rating
             clip = try store.commit(clip)
             meta.ratingStamp = stamp
-            meta.ratingChangedAtRev = clip.rev
+            meta.noteRating(changedAt: clip.rev, by: Self.baseWriter)
             meta.hasSeenRating = true
             meta.lastRating = rating
             state.clips[clipId] = meta
@@ -411,11 +488,12 @@ public final class JournalApplier: @unchecked Sendable {
             var meta = state.clips[clipId] ?? ClipMergeMeta()
             snapshotUnseenFields(from: clip, baseRev: nil, into: &meta)
             var tags = clip.effectiveTags
+            var newlyAdded: [String] = []
             for raw in added {
                 let tag = raw.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !tag.isEmpty else { continue }
                 meta.tagAddedAt[tag] = maxStamp(meta.tagAddedAt[tag], stamp)
-                if !tags.contains(tag) { tags.append(tag) }
+                if !tags.contains(tag) { tags.append(tag); newlyAdded.append(tag) }
             }
             for raw in removed {
                 let tag = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -425,6 +503,7 @@ public final class JournalApplier: @unchecked Sendable {
             }
             setTags(tags, on: &clip)
             clip = try store.commit(clip)
+            noteTags(newlyAdded, addedAt: clip.rev, by: Self.baseWriter, now: clip, into: &meta)
             state.clips[clipId] = meta
             try saveStateLocked(state)
             return clip
@@ -483,7 +562,7 @@ public final class JournalApplier: @unchecked Sendable {
                     clip.record.review = decision.map { ClipRecord.Review(decision: $0, at: date) }
                     clip = try store.commit(clip)
                     meta.reviewStamp = stamp
-                    meta.reviewChangedAtRev = clip.rev
+                    meta.noteReview(changedAt: clip.rev, by: Self.baseWriter)
                     meta.hasSeenReview = true
                     meta.lastReviewDecision = decision
                 case .rating:
@@ -491,7 +570,7 @@ public final class JournalApplier: @unchecked Sendable {
                     clip.record.rating = rating
                     clip = try store.commit(clip)
                     meta.ratingStamp = stamp
-                    meta.ratingChangedAtRev = clip.rev
+                    meta.noteRating(changedAt: clip.rev, by: Self.baseWriter)
                     meta.hasSeenRating = true
                     meta.lastRating = rating
                 }
@@ -507,6 +586,7 @@ public final class JournalApplier: @unchecked Sendable {
     private func applyAddTags(
         _ rawTags: [String],
         entry: JournalEntry,
+        from deviceId: String,
         state: inout ApplierState,
         result: inout ApplyResult
     ) throws {
@@ -517,7 +597,7 @@ public final class JournalApplier: @unchecked Sendable {
         var meta = state.clips[entry.clipId] ?? ClipMergeMeta()
         snapshotUnseenFields(from: clip, baseRev: entry.baseRev, into: &meta)
         var tags = clip.effectiveTags
-        var changed = false
+        var newlyAdded: [String] = []
 
         for raw in rawTags {
             let tag = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -529,21 +609,26 @@ public final class JournalApplier: @unchecked Sendable {
             meta.tagAddedAt[tag] = maxStamp(meta.tagAddedAt[tag], entry.stamp)
             if !tags.contains(tag) {
                 tags.append(tag)
-                changed = true
+                newlyAdded.append(tag)
             }
         }
 
-        state.clips[entry.clipId] = meta
-        if changed {
+        if !newlyAdded.isEmpty {
             setTags(tags, on: &clip)
             clip = try store.commit(clip)
         }
+        noteTags(newlyAdded, addedAt: clip.rev, by: deviceId, now: clip, into: &meta)
+        state.clips[entry.clipId] = meta
         result.applied.append(entry.seq)
     }
 
+    /// A removal only removes what the mirror saw: a tag added after the entry's `baseRev` by anyone else (the base, or
+    /// another mirror) stays, and so does one whose add is stamped after the removal. Tags kept for the first reason are
+    /// reported (`refused`, with the tags named), so the mirror can remove them again once it has synced.
     private func applyRemoveTags(
         _ rawTags: [String],
         entry: JournalEntry,
+        from deviceId: String,
         state: inout ApplierState,
         result: inout ApplyResult
     ) throws {
@@ -555,6 +640,7 @@ public final class JournalApplier: @unchecked Sendable {
         snapshotUnseenFields(from: clip, baseRev: entry.baseRev, into: &meta)
         var tags = clip.effectiveTags
         var changed = false
+        var unseen: [String] = []
         let epochStamp = VaultStamp(ms: 0, counter: 0, device: "")
 
         for raw in rawTags {
@@ -565,18 +651,31 @@ public final class JournalApplier: @unchecked Sendable {
             if addedAt > entry.stamp {
                 continue
             }
+            if tags.contains(tag), let addedRev = meta.tagAddedRev?[tag], meta.tagAddedBy?[tag] != deviceId, addedRev > (entry.baseRev ?? 0) {
+                unseen.append(tag)
+                continue
+            }
             meta.tagRemovedAt[tag] = maxStamp(meta.tagRemovedAt[tag], entry.stamp)
             let before = tags.count
             tags.removeAll { $0 == tag }
-            if tags.count != before { changed = true }
+            if tags.count != before {
+                changed = true
+                meta.tagAddedRev?[tag] = nil
+                meta.tagAddedBy?[tag] = nil
+            }
         }
 
-        state.clips[entry.clipId] = meta
         if changed {
             setTags(tags, on: &clip)
             clip = try store.commit(clip)
         }
+        meta.knownTags = clip.effectiveTags
+        state.clips[entry.clipId] = meta
         result.applied.append(entry.seq)
+        if !unseen.isEmpty {
+            result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason:
+                "Kept \(unseen.joined(separator: ", ")): added after this mirror last synced, so it never saw them. Sync, then remove them again."))
+        }
     }
 
     private func applySetReview(
@@ -607,7 +706,7 @@ public final class JournalApplier: @unchecked Sendable {
         var meta = state.clips[entry.clipId] ?? ClipMergeMeta()
         if !meta.hasSeenRating {
             if let baseRev = entry.baseRev, clip.rev > baseRev, clip.record.rating != nil {
-                meta.ratingChangedAtRev = clip.rev
+                meta.noteRating(changedAt: clip.rev, by: Self.baseWriter)
             }
             meta.hasSeenRating = true
             meta.lastRating = clip.record.rating
@@ -617,18 +716,19 @@ public final class JournalApplier: @unchecked Sendable {
         // Notice direct master changes made outside recordMasterReview.
         if meta.hasSeenReview {
             if currentDecision != meta.lastReviewDecision {
-                meta.reviewChangedAtRev = clip.rev
+                meta.noteReview(changedAt: clip.rev, by: Self.baseWriter)
                 meta.lastReviewDecision = currentDecision
             }
         } else if let baseRev = entry.baseRev, clip.rev > baseRev, currentDecision != nil {
-            meta.reviewChangedAtRev = clip.rev
+            meta.noteReview(changedAt: clip.rev, by: Self.baseWriter)
         }
 
-        let isKeepVsReject = (currentDecision == .keep && incoming == .reject)
-            || (currentDecision == .reject && incoming == .keep)
-        let masterChangedAfterBase = entry.baseRev.map { baseRev in
-            (meta.reviewChangedAtRev ?? 0) > baseRev
-        } ?? false
+        // The value standing is this mirror's own (its earlier entry): changing its mind is no disagreement.
+        let currentIsOwn = meta.hasSeenReview && meta.lastReviewWriter == deviceId
+        let isKeepVsReject = !currentIsOwn && ((currentDecision == .keep && incoming == .reject)
+            || (currentDecision == .reject && incoming == .keep))
+        // Only someone else's change since the mirror's revision counts against it, never its own earlier entries.
+        let masterChangedAfterBase = entry.baseRev.map { meta.reviewChanged(after: $0, byOtherThan: deviceId) } ?? false
 
         if isKeepVsReject || (masterChangedAfterBase && currentDecision != incoming) {
             let reason = isKeepVsReject
@@ -670,7 +770,7 @@ public final class JournalApplier: @unchecked Sendable {
 
         if currentDecision != incoming {
             clip = try store.commit(clip)
-            meta.reviewChangedAtRev = clip.rev
+            meta.noteReview(changedAt: clip.rev, by: deviceId)
         }
         state.clips[entry.clipId] = meta
         result.applied.append(entry.seq)
@@ -697,7 +797,7 @@ public final class JournalApplier: @unchecked Sendable {
         var meta = state.clips[entry.clipId] ?? ClipMergeMeta()
         if !meta.hasSeenReview {
             if let baseRev = entry.baseRev, clip.rev > baseRev, clip.record.review != nil {
-                meta.reviewChangedAtRev = clip.rev
+                meta.noteReview(changedAt: clip.rev, by: Self.baseWriter)
             }
             meta.hasSeenReview = true
             meta.lastReviewDecision = clip.record.review?.decision
@@ -706,16 +806,15 @@ public final class JournalApplier: @unchecked Sendable {
 
         if meta.hasSeenRating {
             if currentRating != meta.lastRating {
-                meta.ratingChangedAtRev = clip.rev
+                meta.noteRating(changedAt: clip.rev, by: Self.baseWriter)
                 meta.lastRating = currentRating
             }
         } else if let baseRev = entry.baseRev, clip.rev > baseRev, currentRating != nil {
-            meta.ratingChangedAtRev = clip.rev
+            meta.noteRating(changedAt: clip.rev, by: Self.baseWriter)
         }
 
-        let masterChangedAfterBase = entry.baseRev.map { baseRev in
-            (meta.ratingChangedAtRev ?? 0) > baseRev
-        } ?? false
+        // Only someone else's change since the mirror's revision counts against it, never its own earlier entries.
+        let masterChangedAfterBase = entry.baseRev.map { meta.ratingChanged(after: $0, byOtherThan: deviceId) } ?? false
 
         if masterChangedAfterBase && currentRating != incoming {
             let item = NeedsALookItem(
@@ -752,19 +851,18 @@ public final class JournalApplier: @unchecked Sendable {
 
         if currentRating != incoming {
             clip = try store.commit(clip)
-            meta.ratingChangedAtRev = clip.rev
+            meta.noteRating(changedAt: clip.rev, by: deviceId)
         }
         state.clips[entry.clipId] = meta
         result.applied.append(entry.seq)
     }
 
+    /// Renames the mirror's own copy only (`own`): the path must be a footage path inside its folder.
     private func applyRenameLocal(
         from oldPath: String,
         to newPath: String,
         entry: JournalEntry,
-        deviceId: String,
-        mirrorLocationId: String?,
-        masters: Set<String>,
+        own: String?,
         result: inout ApplyResult
     ) throws {
         guard var clip = try store.get(clipId: entry.clipId) else {
@@ -772,19 +870,16 @@ public final class JournalApplier: @unchecked Sendable {
             return
         }
 
-        guard VaultPath.isSafe(newPath) else {
-            result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "\(newPath) isn't a path inside the mirror's folder."))
+        guard MirrorPaths.isMediaPath(newPath) else {
+            result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "\(newPath) isn't a footage path inside the mirror's folder."))
             return
         }
-        let targetLocationId = deviceLocations[deviceId] ?? mirrorLocationId ?? deviceId
-        let index: Int? = clip.locations.firstIndex(where: {
-            $0.at == targetLocationId && !masters.contains($0.at)
-        }) ?? clip.locations.firstIndex(where: {
-            !masters.contains($0.at) && ($0.path ?? clip.record.source.relativePath) == oldPath
-        })
-
-        guard let idx = index else {
-            result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "No mirror location matched \(oldPath) for clip \(entry.clipId)."))
+        guard let own else {
+            result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "FindGood can't tell which drive this mirror is, so it renames nothing there."))
+            return
+        }
+        guard let idx = clip.locations.firstIndex(where: { $0.at == own && $0.role == .original }) else {
+            result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "This mirror has no copy of clip \(entry.clipId) at \(oldPath) to rename."))
             return
         }
 
@@ -796,18 +891,25 @@ public final class JournalApplier: @unchecked Sendable {
         result.applied.append(entry.seq)
     }
 
+    /// Removes the mirror's own copy (`own`) from the record, and only when a place that counts (the master or a backup)
+    /// holds a verified original with the same SHA-256.
     private func applyEvictLocal(
         locationId: String,
         entry: JournalEntry,
-        masters: Set<String>,
+        own: String?,
+        protected: Set<String>,
         result: inout ApplyResult
     ) throws {
         guard var clip = try store.get(clipId: entry.clipId) else {
             result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "Clip \(entry.clipId) was not found in the catalogue."))
             return
         }
-        if masters.contains(locationId) {
-            result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "Cannot evict from master location \(locationId)."))
+        if protected.contains(locationId) {
+            result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "Cannot evict from master location \(locationId) (the master, a backup or the base)."))
+            return
+        }
+        guard let own, locationId == own else {
+            result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "A mirror can only evict its own copy, and \(locationId) isn't this mirror's."))
             return
         }
 
@@ -820,34 +922,42 @@ public final class JournalApplier: @unchecked Sendable {
         let hasVerifiedBackup = clip.locations.contains { loc in
             loc.at != locationId && loc.isVerifiedOriginal && loc.sha256 == expectedHash
         }
-        guard hasVerifiedBackup else {
+        guard hasVerifiedBackup, !clip.onlyCopy else {
             result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "Refused eviction from \(locationId): no other location holds a verified original with matching SHA-256."))
             return
         }
 
         let before = clip.locations.count
         clip.locations.removeAll { $0.at == locationId }
-        clip.onlyCopy = false
         if clip.locations.count != before {
             clip = try store.commit(clip)
         }
         result.applied.append(entry.seq)
     }
 
+    /// A clip the mirror met on the road: only ever its own copy (`own`), never a master, backup or another mirror's.
+    /// It never ends "only copy" (only the base's arrival or verify does), and never gives an existing record its hash.
     private func applyAddClip(
         _ location: ClipLocation,
         entry: JournalEntry,
+        own: String?,
         result: inout ApplyResult
     ) throws {
-        let stampDate = Date(timeIntervalSince1970: Double(entry.stamp.ms) / 1000.0)
-        guard location.path.map(VaultPath.isSafe) ?? true else {
-            result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "\(location.path ?? "") isn't a path inside the mirror's folder."))
+        guard let own else {
+            result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "FindGood can't tell which drive this mirror is, so it takes no new clip from it."))
             return
         }
+        guard location.at == own else {
+            result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "A mirror can only add its own copy, and \(location.at) isn't this mirror's."))
+            return
+        }
+        guard location.path.map(MirrorPaths.isMediaPath) ?? true else {
+            result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "\(location.path ?? "") isn't a footage path inside the mirror's folder."))
+            return
+        }
+        let stampDate = Date(timeIntervalSince1970: Double(entry.stamp.ms) / 1000.0)
         if var existing = try store.get(clipId: entry.clipId) {
             upsertLocation(location, in: &existing.locations)
-            if existing.sha256 == nil { existing.sha256 = location.sha256 }
-            existing.onlyCopy = !existing.hasOtherVerifiedOriginal(excluding: location.at, matching: location.sha256)
             try store.commit(existing)
         } else {
             let source = ClipRecord.Source(
@@ -872,21 +982,61 @@ public final class JournalApplier: @unchecked Sendable {
 
     /// Captures the clip's current `review` and `rating` before another operation (like tagging) bumps `clip.rev`,
     /// so a later entry from the same batch against the same `baseRev` doesn't mistake that rev bump for a master edit.
+    /// Notices tags the base added since the applier last saw the clip too (`observeTags`).
     private func snapshotUnseenFields(from clip: VaultClipRecord, baseRev: Int?, into meta: inout ClipMergeMeta) {
         if !meta.hasSeenReview {
             if let baseRev, clip.rev > baseRev, clip.record.review != nil {
-                meta.reviewChangedAtRev = clip.rev
+                meta.noteReview(changedAt: clip.rev, by: Self.baseWriter)
             }
             meta.hasSeenReview = true
             meta.lastReviewDecision = clip.record.review?.decision
         }
         if !meta.hasSeenRating {
             if let baseRev, clip.rev > baseRev, clip.record.rating != nil {
-                meta.ratingChangedAtRev = clip.rev
+                meta.noteRating(changedAt: clip.rev, by: Self.baseWriter)
             }
             meta.hasSeenRating = true
             meta.lastRating = clip.record.rating
         }
+        observeTags(clip, baseRev: baseRev, into: &meta)
+    }
+
+    /// Notes when each current tag was added and by whom, for tags added outside the journal (the app, a classifier
+    /// run): a tag not there when the applier last saw the clip was added by the base, at the clip's revision now (or
+    /// earlier, which only makes FindGood keep it more often). The first time the applier sees a clip, a clip changed
+    /// after `baseRev` may have gained any of its tags since: they count as added now; otherwise they were all there.
+    private func observeTags(_ clip: VaultClipRecord, baseRev: Int?, into meta: inout ClipMergeMeta) {
+        let current = clip.effectiveTags
+        var addedRev = meta.tagAddedRev ?? [:], addedBy = meta.tagAddedBy ?? [:]
+        if let known = meta.knownTags {
+            for tag in current where !known.contains(tag) {
+                addedRev[tag] = clip.rev
+                addedBy[tag] = Self.baseWriter
+            }
+        } else {
+            let unseen = clip.rev > (baseRev ?? 0)
+            for tag in current where addedRev[tag] == nil {
+                addedRev[tag] = unseen ? clip.rev : 0
+                addedBy[tag] = Self.baseWriter
+            }
+        }
+        addedRev = addedRev.filter { current.contains($0.key) }
+        addedBy = addedBy.filter { current.contains($0.key) }
+        meta.tagAddedRev = addedRev
+        meta.tagAddedBy = addedBy
+        meta.knownTags = current
+    }
+
+    /// Records tags just added by `writer` at revision `rev`, and the clip's tags as now saved.
+    private func noteTags(_ added: [String], addedAt rev: Int, by writer: String, now clip: VaultClipRecord, into meta: inout ClipMergeMeta) {
+        var addedRev = meta.tagAddedRev ?? [:], addedBy = meta.tagAddedBy ?? [:]
+        for tag in added {
+            addedRev[tag] = rev
+            addedBy[tag] = writer
+        }
+        meta.tagAddedRev = addedRev
+        meta.tagAddedBy = addedBy
+        meta.knownTags = clip.effectiveTags
     }
 
     private func setTags(_ tags: [String], on clip: inout VaultClipRecord) {
@@ -918,6 +1068,7 @@ public final class JournalApplier: @unchecked Sendable {
 
     private func saveStateLocked(_ state: ApplierState) throws {
         let data = try FileIO.encoder.encode(state)
+        try beforeSave?(stateURL)
         try FileIO.writeIfChanged(data, to: stateURL)
     }
 
@@ -929,6 +1080,7 @@ public final class JournalApplier: @unchecked Sendable {
 
     private func saveNeedsALookLocked(_ list: NeedsALookList) throws {
         let data = try FileIO.encoder.encode(list)
+        try beforeSave?(needsALookURL)
         try FileIO.writeIfChanged(data, to: needsALookURL)
     }
 
@@ -940,6 +1092,7 @@ public final class JournalApplier: @unchecked Sendable {
 
     private func savePendingDeletesLocked(_ list: PendingDeleteList) throws {
         let data = try FileIO.encoder.encode(list)
+        try beforeSave?(pendingDeletesURL)
         try FileIO.writeIfChanged(data, to: pendingDeletesURL)
     }
 }

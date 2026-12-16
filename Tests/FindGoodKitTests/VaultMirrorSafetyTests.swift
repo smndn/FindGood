@@ -504,6 +504,27 @@ final class VaultMirrorSafetyTests: XCTestCase {
         XCTAssertEqual(try applier.loadNeedsALook().map(\.entrySeq), [1])
     }
 
+    func testM7DeleteRequestsAreSavedBeforeTheEntryCountsAsApplied() throws {
+        let base = try makeLibrary("base-m7-delete")
+        let store = FileMirrorRecordStore(library: base)
+        try store.put(clip("fg1-del", rev: 1))
+        let applier = JournalApplier(library: base, store: store)
+        let request = [entry(1, "fg1-del", baseRev: 1, .requestDelete(reason: "blurry"))]
+
+        // The write of pending-deletes.json fails (a full drive, a crash): nothing counts as applied.
+        applier.beforeSave = { url in
+            if url == applier.pendingDeletesURL { throw FindGoodError.invalid("disk full") }
+        }
+        XCTAssertThrowsError(try applier.apply(entries: request, from: "dev_m"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: applier.stateURL.path), "the applied seq must not be saved first")
+        applier.beforeSave = nil
+
+        let retried = try applier.apply(entries: request, from: "dev_m")
+        XCTAssertEqual(retried.applied, [1])
+        XCTAssertEqual(try applier.loadPendingDeletes().map(\.clipId), ["fg1-del"])
+        XCTAssertNotNil(try store.get(clipId: "fg1-del"), "a delete request never deletes")
+    }
+
     func testM7AMirrorEvictsOnlyItsOwnCopy() throws {
         let base = try makeLibrary("base-m7-evict")
         try registerMasterAndDrive(in: base)
