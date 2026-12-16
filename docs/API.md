@@ -86,7 +86,9 @@ library), `404 not_found`, `409 conflict` (the bytes aren't the ones asked for; 
 (resolve: the base hasn't read those bytes yet; ask again in a few minutes), `413 too_large`,
 `416 range_not_satisfiable`, `422 unprocessable` (a damaged chunk, something that isn't media, a signed request's body
 that isn't the one its `X-Content-SHA256` declared), `501 not_available`
-("This base can't do that yet.": a part this base doesn't have), `503 unavailable` (a drive isn't attached). FindGood's
+("This base can't do that yet.": a part this base doesn't have), `503 unavailable` (a drive isn't attached), `507 insufficient_storage` (a drive on the base
+hasn't room for it with 10 GB kept free; a body is refused before it is read, and an upload when it begins and at every
+chunk; the message names the drive and how much more it needs). FindGood's
 client adds `421 not_your_base` of its own: the Mac at that address didn't prove it's the paired base, or answered with
 a redirect, and nothing (more) was sent to it.
 

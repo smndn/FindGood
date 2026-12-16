@@ -161,6 +161,7 @@ public struct HTTPResponse: Sendable {
         case 431: "Request Header Fields Too Large"
         case 501: "Not Implemented"
         case 503: "Service Unavailable"
+        case 507: "Insufficient Storage"
         default: status < 400 ? "OK" : status < 500 ? "Bad Request" : "Internal Server Error"
         }
     }
@@ -224,6 +225,8 @@ public struct VaultError: Error, LocalizedError, Equatable, Sendable {
         VaultError(status: 501, code: "not_available", message: message)
     }
     public static func unavailable(_ message: String) -> VaultError { VaultError(status: 503, code: "unavailable", message: message) }
+    /// A drive on the base is too full to take it (`DiskSpace`).
+    public static func insufficientStorage(_ message: String) -> VaultError { VaultError(status: 507, code: "insufficient_storage", message: message) }
     public static func `internal`(_ message: String) -> VaultError { VaultError(status: 500, code: "internal", message: message) }
 
     /// Any error as one the base can answer with.

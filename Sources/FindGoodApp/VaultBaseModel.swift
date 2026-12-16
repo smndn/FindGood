@@ -112,6 +112,10 @@ enum BaseConnection: Equatable {
     @Published var stateFolder: String?
     /// Current size of the state folder in bytes, measured off the main thread.
     @Published var stateFolderBytes: Int64?
+    /// The drive the state folder is on, and the master's: their names and free space (nil until measured, or when
+    /// the drive isn't there).
+    @Published var stateVolume: DiskSpace.Volume?
+    @Published var masterVolume: DiskSpace.Volume?
     /// Something that went wrong, in plain words.
     @Published var problem: String?
     let service: VaultBaseService
@@ -164,6 +168,8 @@ enum VaultFixtures {
             model.addresses = [("On this network", "192.168.1.20"), ("Over Tailscale", "simons-mac-studio.tail2b4c.ts.net")]
             model.stateFolder = "/Volumes/SimonBotStudioSSD/FindGoodBase"
             model.stateFolderBytes = 148_000_000
+            model.stateVolume = DiskSpace.Volume(name: "SimonBotStudioSSD", available: 612_000_000_000, total: 1_000_000_000_000)
+            model.masterVolume = DiskSpace.Volume(name: "LocalRAID", available: 9_400_000_000_000, total: 48_000_000_000_000)
             model.mirrorDrives = Self.mirrorDrives
             model.clients = Self.clients
             if scenario == .base { model.pairing = PairingCode(code: "482913", expires: Date().addingTimeInterval(4 * 60 + 32), scopes: ["read", "preview", "original", "intake", "suggest"]) }

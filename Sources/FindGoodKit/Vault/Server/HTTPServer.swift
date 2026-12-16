@@ -15,15 +15,18 @@ public struct HTTPRoute: @unchecked Sendable {
     /// The header (lowercased) that says the body's SHA-256 for a signed request: `x-content-sha256`, or a trip chunk's
     /// `x-chunk-sha256` (which the chunk's handler checks against the bytes too).
     public var bodyHashHeader: String
+    /// Asked once the head is in and the token checked, before a byte of the body is read: a refusal here (an intake
+    /// the library's drive has no room for) is answered without taking the body.
+    public var beforeBody: (@Sendable (HTTPRequest) -> VaultError?)?
     public var handler: @Sendable (HTTPRequest) async throws -> HTTPResponse
 
     public init(_ method: String, _ pattern: String, scope: VaultScope?, tokenOptional: Bool = false, bodyLimit: Int64 = 1 << 20,
-                streamsBody: Bool = false, bodyHashHeader: String = "x-content-sha256",
+                streamsBody: Bool = false, bodyHashHeader: String = "x-content-sha256", beforeBody: (@Sendable (HTTPRequest) -> VaultError?)? = nil,
                 handler: @escaping @Sendable (HTTPRequest) async throws -> HTTPResponse) {
         self.method = method
         self.pattern = pattern.split(separator: "/").map(String.init)
         self.scope = scope; self.tokenOptional = tokenOptional; self.bodyLimit = bodyLimit; self.streamsBody = streamsBody
-        self.bodyHashHeader = bodyHashHeader.lowercased(); self.handler = handler
+        self.bodyHashHeader = bodyHashHeader.lowercased(); self.beforeBody = beforeBody; self.handler = handler
     }
 
     /// The `{name}` parts when `path` fits the pattern.
@@ -62,7 +65,8 @@ public struct HTTPRouter: Sendable {
 
 /// A small HTTP/1.1 server on Network.framework: keep-alive, bodies up to each route's limit (big ones streamed to a
 /// scratch file with their SHA-256 worked out on the way), file answers sent a megabyte at a time, `Expect: 100-continue`.
-/// A request is checked by `gate` (the token) as soon as its head arrives, so a refused upload is never read.
+/// A request is checked by `gate` (the token) as soon as its head arrives, so a refused upload is never read; so is a
+/// body the spool folder's drive has no room for (`Options.space`), and the route's own `beforeBody`.
 public final class HTTPServer: @unchecked Sendable {
     public struct Options: Sendable {
         /// Nil: every interface. `127.0.0.1` keeps it on this Mac.
@@ -75,6 +79,9 @@ public final class HTTPServer: @unchecked Sendable {
         public var maxHead = 64 << 10
         public var maxConnections = 64
         public var idleSeconds: Double = 60
+        /// How full the spool folder's drive is: a body that wouldn't fit there with the reserve kept free is refused
+        /// (507) before it is read.
+        public var space: DiskSpace = .system
         public init(host: String?, port: UInt16, spoolFolder: URL, accepts: @escaping @Sendable (String) -> Bool = { _ in true }) {
             self.host = host; self.port = port; self.spoolFolder = spoolFolder; self.accepts = accepts
         }
@@ -370,6 +377,13 @@ final class HTTPConnection: @unchecked Sendable {
         }
         guard length <= route.bodyLimit else {
             refuse(.error(VaultError.tooLarge("That's \(length) bytes; \(path) takes at most \(route.bodyLimit).")), drain: length); return
+        }
+        // Room for it: a streamed body on the spool folder's drive, then whatever the route needs (its own drive).
+        if route.streamsBody, length > 0, let full = options.space.refusal(length, at: options.spoolFolder) {
+            refuse(.error(full), drain: length); return
+        }
+        if let problem = route.beforeBody?(request) {
+            answerOrRefuse(.error(problem), bodyLength: length, keepAlive: keepAlive); return
         }
         if length > 0, headers["expect"]?.lowercased() == "100-continue" {
             connection.send(content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), completion: .contentProcessed { _ in })

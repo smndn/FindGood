@@ -778,6 +778,16 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
         }
     }
 
+    /// The 507 for an intake of `bytes` the library it goes to (`library`, else the Overlay library) has no room for,
+    /// with the reserve kept free (`Configuration.space`); nil when it fits, or when there's no such library (the intake
+    /// itself says so).
+    func intakeSpaceProblem(bytes: Int64, library key: String?) -> VaultError? {
+        let target: Entry?
+        if let key { target = try? entry(key) } else { target = entries.first { $0.kind == .overlay } }
+        guard let target, target.kind == .overlay else { return nil }
+        return configuration.space.refusal(bytes, at: target.library.root)
+    }
+
     /// Files found footage into the Overlay library under `Found/intake/`, never over anything (" 2" when a name is
     /// taken), with a minimal record so FindGood's own pipeline takes it in later. The copy is made as a hidden
     /// `.partial` in the library's real `Found/intake` (neither folder may be a link), flushed to the disk, read back past
@@ -795,6 +805,8 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
         let name = try Self.intakeName(provenance.fileName)
         let bytes = ((try? FileManager.default.attributesOfItem(atPath: file.path)[.size]) as? NSNumber)?.int64Value ?? 0
         guard bytes > 0 else { throw VaultError.badRequest("The file was empty.") }
+        // Room for the copy on the library's drive, with the reserve still free; asked before anything is read or made.
+        if let full = configuration.space.refusal(bytes, at: entry.library.root) { throw full }
         let hash = try known ?? VaultHash.file(file).hex
         try entry.library.prepare()
 

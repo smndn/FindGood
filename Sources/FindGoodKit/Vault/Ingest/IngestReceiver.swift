@@ -36,6 +36,9 @@ public actor IngestReceiver {
     private let now: @Sendable () -> Date
     /// The smallest piece taken (`minChunkSize`; tests send smaller).
     let smallestChunk: Int
+    /// How full the master's drive is (`DiskSpace`): a file it has no room for, with the reserve kept free, is refused
+    /// when it begins and at every piece (space can go while a trip is on its way).
+    public nonisolated let space: DiskSpace
 
     private var uploads: [String: UploadState] = [:]
     private var batches: [String: BatchState] = [:]
@@ -53,16 +56,17 @@ public actor IngestReceiver {
     static let videoExtensions: Set<String> = ["mov", "mp4", "m4v", "insv", "mxf", "mts", "m2ts", "avi", "mkv", "360", "braw", "crm", "r3d"]
 
     /// `masterRoot` is the folder destinations start from (the RAID's RawFootage).
-    public init(masterRoot: URL, libraryId: String, locationId: String, now: @escaping @Sendable () -> Date = { Date() },
+    public init(masterRoot: URL, libraryId: String, locationId: String, space: DiskSpace = .system, now: @escaping @Sendable () -> Date = { Date() },
                 onFiled: (@Sendable (Filed) -> Void)? = nil) {
-        self.init(masterRoot: masterRoot, libraryId: libraryId, locationId: locationId, smallestChunk: Self.minChunkSize, now: now, onFiled: onFiled)
+        self.init(masterRoot: masterRoot, libraryId: libraryId, locationId: locationId, smallestChunk: Self.minChunkSize, space: space, now: now, onFiled: onFiled)
     }
 
-    init(masterRoot: URL, libraryId: String, locationId: String, smallestChunk: Int, now: @escaping @Sendable () -> Date = { Date() },
-         onFiled: (@Sendable (Filed) -> Void)? = nil) {
+    init(masterRoot: URL, libraryId: String, locationId: String, smallestChunk: Int, space: DiskSpace = .system,
+         now: @escaping @Sendable () -> Date = { Date() }, onFiled: (@Sendable (Filed) -> Void)? = nil) {
         self.masterRoot = masterRoot.standardizedFileURL
         self.libraryId = libraryId; self.locationId = locationId; self.now = now; self.onFiled = onFiled
         self.smallestChunk = max(1, smallestChunk)
+        self.space = space
     }
 
     // MARK: - State in staging
@@ -120,6 +124,12 @@ public actor IngestReceiver {
         if var upload = try loadUpload(request.uploadId) {
             guard upload.owner == owner else { throw Self.notYours }
             guard upload.request.batchId == request.batchId else { throw UploadError.refused("That upload belongs to another batch.") }
+            // Room for what is still to come (all of it when it starts over; the old copy is kept aside).
+            if request.restart, upload.state != .filed, upload.state != .checking {
+                try checkRoom(request.bytes)
+            } else if upload.state == .receiving {
+                try checkRoom(Self.bytesStillToCome(upload))
+            }
             let sameFile = upload.request.bytes == request.bytes && upload.request.chunkSize == request.chunkSize
                 && upload.request.destinationPath == request.destinationPath
             if request.restart, upload.state != .filed, upload.state != .checking {
@@ -135,6 +145,10 @@ public actor IngestReceiver {
         // trip's receipt folder and staging.
         try checkFolders(Self.parent(of: request.destinationPath))
         try checkFolders(request.tripFolder)
+        // Room on the master for the whole file, before anything is made. The copy is staged in `.incoming` on the same
+        // drive and moved (renamed) into place, so it takes its size once. A file an earlier batch filed is read back
+        // instead of sent; it is asked about at its pieces if that copy doesn't match.
+        if request.alreadyFiledAt == nil || request.sha256 == nil { try checkRoom(request.bytes) }
         _ = try folder(".incoming/" + request.batchId)
         try noteBatch(request, owner: owner)
         // A recording's one number, chosen before any of its files is filed.
@@ -275,6 +289,7 @@ public actor IngestReceiver {
         guard data.count == expected else {
             throw UploadError.chunkRejected("Piece \(index) arrived the wrong size (\(data.count) bytes, not \(expected)); send it again.")
         }
+        try checkRoom(Self.bytesStillToCome(upload))
         guard IngestHash.sha256(data) == sha256.lowercased() else {
             throw UploadError.chunkRejected("Piece \(index) arrived damaged; send it again.")
         }
@@ -301,6 +316,7 @@ public actor IngestReceiver {
         guard size == expected else {
             throw UploadError.chunkRejected("Piece \(index) arrived the wrong size (\(size) bytes, not \(expected)); send it again.")
         }
+        try checkRoom(Self.bytesStillToCome(upload))
         guard let input = FileHandle(forReadingAtPath: file.path) else { throw UploadError.transient("The base couldn't read the piece it was sent.") }
         defer { try? input.close() }
         var hasher = ContentHash.Running()
@@ -413,6 +429,20 @@ public actor IngestReceiver {
     /// Beginning (or starting over) an upload or batch someone else began.
     static var notYours: UploadError {
         .notYours("That file was begun from another device (or before this Mac was paired again), so it can't be carried on from here.")
+    }
+
+    /// Refuses (`noSpace`, 507) when `bytes` more wouldn't fit on the master's drive with the reserve kept free.
+    private func checkRoom(_ bytes: Int64) throws {
+        if let short = space.shortfall(bytes, at: masterRoot) { throw UploadError.noSpace(short.words) }
+    }
+
+    /// The bytes of the pieces the base hasn't got yet: what the staged copy still grows by.
+    static func bytesStillToCome(_ upload: UploadState) -> Int64 {
+        let size = Int64(upload.request.chunkSize), bytes = upload.request.bytes
+        return upload.chunkHashes.indices.reduce(Int64(0)) { total, index in
+            guard upload.chunkHashes[index] == nil else { return total }
+            return total + min(size, max(0, bytes - Int64(index) * size))
+        }
     }
 
     private func owned(_ uploadId: String, by owner: String?) throws -> UploadState {
@@ -898,6 +928,7 @@ extension IngestReceiver: UploadReceiving {
         case .chunkRejected: "unprocessable"
         case .transient: "unavailable"
         case .notYours: "not_yours"
+        case .noSpace: "insufficient_storage"
         }
         return VaultError(status: upload.httpStatus, code: code, message: upload.errorDescription ?? "That didn't work.")
     }

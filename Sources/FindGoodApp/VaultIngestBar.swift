@@ -53,7 +53,8 @@ struct VaultTransferBar: View {
             }
             Meter(fraction: transfer.fraction, tint: meterTint, height: 6)
                 .accessibilityLabel("Sent")
-            Text(detail).font(.system(size: 11)).foregroundStyle(transfer.phase.isWaiting ? Tone.amber : Tone.muted).lineLimit(1)
+            Text(detail).font(.system(size: 11)).foregroundStyle(transfer.phase.isWaiting ? Tone.amber : Tone.muted)
+                .lineLimit(transfer.phase.isFull ? 2 : 1)
         }
         .frame(maxWidth: .infinity)
     }
@@ -62,7 +63,7 @@ struct VaultTransferBar: View {
         switch transfer.phase {
         case .sending: Tone.blue
         case .paused, .idle, .noBase: Tone.muted
-        case .waitingForConnection, .attention: Tone.amber
+        case .waitingForConnection, .attention, .baseFull: Tone.amber
         case .done: Tone.keep
         }
     }
@@ -71,7 +72,7 @@ struct VaultTransferBar: View {
         switch transfer.phase {
         case .done: Tone.keep
         case .paused, .noBase: Tone.muted.opacity(0.7)
-        case .waitingForConnection, .attention: Tone.amber
+        case .waitingForConnection, .attention, .baseFull: Tone.amber
         default: Tone.blue
         }
     }
@@ -86,6 +87,7 @@ struct VaultTransferBar: View {
         case .done: return "Every recording arrived" + (transfer.base.map { " at \($0)" } ?? "")
         case .attention: return "Not all safe to clear yet"
         case .noBase: return "Not connected to a home base"
+        case .baseFull: return (transfer.base.map { "\($0)'s drive" } ?? "The home base") + " is full"
         }
     }
 
@@ -106,6 +108,8 @@ struct VaultTransferBar: View {
             return "Matched file by file. " + IngestTrip.allSafeWords
         case .attention(let why):
             return why
+        case .baseFull(let why):
+            return why + " The trip is paused: make room there, then Resume."
         case .noBase:
             return "Pair this Mac with your home base in Settings › Home base, then it sends on its own."
         case .idle:
@@ -115,9 +119,11 @@ struct VaultTransferBar: View {
 }
 
 extension IngestTransfer.Phase {
+    var isFull: Bool { if case .baseFull = self { true } else { false } }
+
     var isWaiting: Bool {
         switch self {
-        case .waitingForConnection, .attention: true
+        case .waitingForConnection, .attention, .baseFull: true
         default: false
         }
     }

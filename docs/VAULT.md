@@ -284,6 +284,20 @@ that job and says done or failed, a day after they finished, and the server's ow
 `intake-<uuid>` spools after seven days (all of them at start). Symlinks are never followed; anything else in the
 folder is left alone.
 
+**Free space** (`DiskSpace`, `Vault/HomeBase/DiskSpace.swift`): the base never fills a drive. It keeps 10 GB free on
+each drive it writes to, or 2% of a smaller drive (`HomeBaseSettings.keepFreeBytes` changes the 10 GB; no control on the
+page). Free space is `volumeAvailableCapacityForImportantUsage`, else `statfs`. Before a streamed body is spooled into
+`incoming-bodies/` the server asks the spool folder's drive about its declared length (`HTTPServer.Options.space`), and
+an intake asks the Overlay library's drive (the route's `beforeBody`), so a body with no room is answered **507** without
+being read. `IngestReceiver` asks the master's drive when an upload begins (the whole file: it is staged in `.incoming/`
+on the same drive and renamed into place, so it takes its size once) and again at every piece (what is still to come),
+and `VaultService.intake` asks before it copies. The words name the drive: "The home base is out of space on LocalRAID:
+it needs 64 MB more and keeps 10 GB free." The sender takes a 507 as `UploadError.noSpace`: that trip is held
+(`Batch.full`, its files paused with the words, activity `baseFull`; the Ingest bar says "<base>'s drive is full" with
+the base's words) and nothing of it is sent or retried until Resume, which asks again. A drive that can't be asked is
+never refused (writing to it says so). Settings › Home base shows the free space on the state folder's drive and the
+master's.
+
 Trust (docs/API.md, "Trust"): the base keeps K = SHA-256 of each token, and FindGood's own clients never send the token
 after pairing:
 

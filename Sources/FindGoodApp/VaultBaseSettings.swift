@@ -10,6 +10,9 @@ struct VaultBaseSettings: View {
 
     @MainActor init(model: VaultBaseModel? = nil) { self.model = model ?? .shared }
 
+    /// "212 GB free on SimonBotStudioSSD".
+    static func free(_ volume: DiskSpace.Volume) -> String { "\(VaultWords.size(volume.available)) free on \(volume.name)" }
+
     static let duties: [(symbol: String, words: String)] = [
         ("tray.and.arrow.down", "Takes trip uploads and files them into the RAID"),
         ("text.magnifyingglass", "Indexes new footage, so every Mac can search it"),
@@ -73,9 +76,14 @@ struct VaultBaseSettings: View {
             }
             LabeledContent("Trips go to") {
                 HStack(spacing: 8) {
-                    Text(model.masterRoot ?? "Not chosen yet").font(.system(size: 12, design: model.masterRoot == nil ? .default : .monospaced))
-                        .foregroundStyle(model.masterRoot == nil ? .secondary : .primary)
-                        .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                    VStack(alignment: .trailing, spacing: 1) {
+                        Text(model.masterRoot ?? "Not chosen yet").font(.system(size: 12, design: model.masterRoot == nil ? .default : .monospaced))
+                            .foregroundStyle(model.masterRoot == nil ? .secondary : .primary)
+                            .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                        if model.masterRoot != nil, let volume = model.masterVolume {
+                            Text(Self.free(volume)).font(.system(size: 10.5)).foregroundStyle(.secondary)
+                        }
+                    }
                     Button("Choose…") { chooseMasterRoot() }.controlSize(.small)
                         .help("The RAID's RawFootage folder. Trips sent home are filed here; nothing in it is moved or deleted.")
                 }
@@ -88,7 +96,7 @@ struct VaultBaseSettings: View {
                             .foregroundStyle(model.stateFolder == nil ? .secondary : .primary)
                             .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
                         if let bytes = model.stateFolderBytes {
-                            Text(bytes == 0 ? "Empty" : VaultWords.size(bytes))
+                            Text((bytes == 0 ? "Empty" : VaultWords.size(bytes)) + (model.stateVolume.map { " · " + Self.free($0) } ?? ""))
                                 .font(.system(size: 10.5)).foregroundStyle(.secondary)
                         }
                     }
