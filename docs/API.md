@@ -44,9 +44,11 @@ a `device` code, "This is an app: CutGood, PilotGood, an agent" an `app` code), 
 mac|app`. The base takes the kind from the code, never from the request; an `app` token never gets `mirror`. A token made
 before kinds existed has none and counts as `device`: an outside tool that used such a token as Bearer needs a new `app`
 token. Such a token is also marked `legacy` (`findgood tokens list` says so): it was made before signed requests, when a
-Mac's pass crossed the network as it was, so `intake` calls with it (intake, trip uploads) are refused with
-`403 legacy_pass` ("Pair this Mac again: its pass is from before FindGood stopped sending it.") and the base signs no
-receipt with it, until that Mac is paired again.
+Mac's pass crossed the network as it was, so it can do nothing but be replaced. Every signed call with it, whatever the
+scope (health and reads included), is refused with `403 legacy_pass` ("Pair this Mac again: its pass is from before
+FindGood stopped sending it."; signed, so the Mac shows these words) and isn't noted as a use, and the base signs no
+receipt with it. Only `POST /v1/hello` (so the Mac can prove the base and show the words) and `POST /v1/pair` work,
+until that Mac is paired again (over Tailscale, [Pairing](#pairing)).
 
 **CutGood** (and PilotGood, agents) use an `app` token with Bearer until they adopt signing; send it only over Tailscale
 or on the base itself (it crosses the network in plain HTTP). Signing is a few lines (below) and then the token never
@@ -71,11 +73,11 @@ findgood tokens add --name "CutGood on the Air" --scopes read,preview,original [
 findgood tokens list
 findgood tokens revoke <id or name>
 findgood tokens rebind <id or name> [--location loc_…] [--device dev_…|any]
-findgood pair-code --for app --scopes read,preview --name "CutGood"   # 6 digits, 10 minutes, one use; --for mac|app
+findgood pair-code --for app --scopes read,preview --name "CutGood"   # 6 digits, 10 minutes, one use; --for mac|app; over Tailscale or on the base
 ```
 
-A device without a token pairs with a code shown on the base ([Pairing](#pairing), below): the code and the new token
-never cross the network. A code works once. Wrong codes never cancel a waiting code (a stranger on the LAN can't kill
+A device without a token pairs with a code shown on the base ([Pairing](#pairing), below), only over Tailscale or on
+the base itself: the code and the new token never cross the network. A code works once. Wrong codes never cancel a waiting code (a stranger on the LAN can't kill
 the one Simon just made): each address gets five, then waits longer after each (5 s, 10 s, 20 s … up to five minutes,
 `429`), right codes included, and past 30 wrong codes in a minute from everywhere every address waits out the minute.
 Only the base itself cancels codes (Settings › Home base, or `findgood` with the tokens file). `scopes` is what the
@@ -93,7 +95,8 @@ frees them (say, after a Mac was paired again).
 Errors are JSON, `{"error": "<code>", "message": "<plain words>"}`: `401 unauthorized` (no token, one that doesn't
 work, a signature that doesn't check, or a device's token sent as Bearer), `401 clock_skew` (a signed request's `ts` more
 than 5 minutes off the base's clock), `401 replayed` (a signed request's nonce was already used), `403 forbidden` (the token lacks the scope, speaks for another Mac or drive, or a path leads outside its
-library), `404 not_found`, `409 conflict` (the bytes aren't the ones asked for; a job isn't done), `409 not_checked_yet`
+library), `403 legacy_pass` (a pass from before signed requests: pair that Mac again), `403 pair_over_tailscale` (a
+pairing that didn't come over Tailscale or from the base itself), `404 not_found`, `409 conflict` (the bytes aren't the ones asked for; a job isn't done), `409 not_checked_yet`
 (resolve: the base hasn't read those bytes yet; ask again in a few minutes), `413 too_large`,
 `416 range_not_satisfiable`, `422 unprocessable` (a damaged chunk, something that isn't media, a signed request's body
 that isn't the one its `X-Content-SHA256` declared), `501 not_available`
@@ -468,8 +471,36 @@ X-FindGood-Answer: ts=<unix seconds>, sig=<64 hex>
 
 ## Pairing
 
-The code and the new token never cross the network (`VaultPairing`). With C = SHA-256 of the six digits (the base keeps
-exactly that for a waiting code):
+**Only over Tailscale, or on the base itself.** The code is six digits, so whoever sees a pairing's `codeProof` can try
+all million codes offline in about two seconds and open the token (review round 4, C1), and something in the path *while
+Simon pairs* could answer as the base. Tailscale's WireGuard link is encrypted and authenticated end to end, so nothing
+in the path sees the proof, and loopback never leaves the Mac. That's why the code can stay short. Both ends check:
+
+- **The base** (`VaultPairingChannel`) takes `POST /v1/pair` only when the connection came from 127.0.0.0/8 or ::1 to a
+  loopback address, or from Tailscale's ranges (100.64.0.0/10, `fd7a:115c:a1e0::/48`) to one of the base's own Tailscale
+  addresses (read from its Tailscale interface, `utun…`, never from a header: a LAN peer whose `X-Forwarded-For` says
+  100.x is still a LAN peer, and a 100.x peer arriving on the LAN interface is refused). An IPv4 address carried in IPv6
+  (`::ffff:a.b.c.d`) is judged as itself. Anything else is `403 pair_over_tailscale` ("Pair over Tailscale: open FindGood
+  on this Mac with Tailscale on and use the Studio's Tailscale address."), answered before the body is read: it never
+  uses the code up and never counts as a wrong code. Nothing else on the base hands out a pass over the network.
+- **The device** (`VaultPairingRoute`, inside `VaultClient.pair`) sends a pairing only to a `*.ts.net` name or a
+  Tailscale literal, or to `localhost` / 127.0.0.0/8 / ::1. Anything else is refused before a byte is sent. A `*.ts.net`
+  name is looked up first and the pairing goes to the Tailscale address it gives (so a hostile DNS answer pointing it at
+  the LAN is refused, not followed), and the route is checked: a UDP socket connected toward that address (nothing is
+  sent) must pick one of this Mac's own Tailscale addresses as its source, so with Tailscale off on the Mac nothing goes.
+
+After pairing, the Mac keeps the Tailscale address it paired at (its `….ts.net` name when that's what was typed), which
+works at home and away. Traffic after pairing may use a home network address too (a Mac paired earlier at one keeps it):
+every request and answer is signed ([Trust](#trust-hello-signed-requests-pinning-signed-receipts)), so the short code is
+the only part that needs Tailscale's encryption.
+
+Settings › Home base › Add a device shows the base's Tailscale address beside the code (`HomeBase.pairingHost`: its
+MagicDNS name, else its Tailscale address), or, with Tailscale off on the base, "Turn on Tailscale on this Mac to pair
+another device." and no code. `findgood pair-code` prints the address too. An app on the base itself pairs at
+`127.0.0.1`.
+
+The exchange itself: the code and the new token never cross the network (`VaultPairing`). With C = SHA-256 of the six
+digits (the base keeps exactly that for a waiting code):
 
 1. The device sends `POST /v1/pair {nonce, codeProof, deviceName?, scopes?, kind?}`: `nonce` 64 hex from 32 random
    bytes, `kind` what the device is (`device` or `app`; left out, the code decides), and `codeProof` = hex
@@ -489,13 +520,11 @@ exactly that for a waiting code):
 A request carrying `code` itself (an older FindGood) is refused (400) without using the code.
 
 A refused pairing can't be signed (the device and the base share nothing yet), so FindGood's client shows its own words
-for it, chosen by the status and `error` code (a wrong code, a code for the other kind, too many tries), never the
-answer's `message`.
+for it, chosen by the status and `error` code (a wrong code, a code for the other kind, too many tries, not over
+Tailscale), never the answer's `message`.
 
-**The weak point is the code.** Six digits are a million guesses: whoever records a pairing can try them all against
-the proof in about a second and open the token, and something sitting in the path *while Simon pairs* can answer as the
-base. So pair at home or over the base's Tailscale address. A Mac already paired never switches to a base with another
-id by pairing (Forget first), so an impostor can't take over a paired Mac this way.
+A Mac already paired never switches to a base with another id by pairing (Forget first). The long-term fix for the short
+code is a PAKE (CPace or SPAKE2+) or a ≥100-bit code; until then, Tailscale is what keeps the proof out of sight.
 
 ## The client
 
@@ -503,5 +532,6 @@ id by pairing (Forget first), so an impostor can't take over a paired Mac this w
 signed, above), `download(clip:rendition:to:range:resume:expectedSHA256:progress:)` (Range downloads into a file that
 pick up where they stopped, with bytes per second reported as they go, for route speeds), `downloadJobResult`,
 `intake(file:provenance:)` (streamed from disk, hashed first for its signature), `sendChunk` (with its SHA-256) and
-`VaultClient.pair(base:code:deviceName:scopes:kind:)` (→ the token, `tokenId` and `baseId` to pin). Errors come back as
+`VaultClient.pair(base:code:deviceName:scopes:kind:)` (→ the token, `tokenId` and `baseId` to pin; only to a Tailscale
+address or this Mac, else `pair_over_tailscale` with nothing sent). Errors come back as
 `VaultError` with the base's status, code and words.

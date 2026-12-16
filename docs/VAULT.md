@@ -279,9 +279,18 @@ asks for it), `admin`, and a kind: `device` (FindGood on a Mac: signs every requ
 (Settings › Home base › Add a Device asks: "This is another Mac with FindGood" or "This is an app: CutGood, PilotGood, an
 agent"; `findgood pair-code --for mac|app`), and the base gives the token that kind, whatever the device says.
 `findgood tokens add` makes `app` tokens. A token from before kinds counts as `device` and is marked `legacy`: it was
-made before signed requests, when a Mac's pass crossed the network as it was, so it can't send trips or footage in and
-the base signs no receipt with it ("Pair this Mac again: its pass is from before FindGood stopped sending it.") until
-that Mac is paired again. The open-source default listens only on 127.0.0.1.
+made before signed requests, when a Mac's pass crossed the network as it was, so it can do nothing but be replaced:
+every call with it but the hello is refused ("Pair this Mac again: its pass is from before FindGood stopped sending
+it.") and the base signs no receipt with it, until that Mac is paired again. The open-source default listens only on
+127.0.0.1.
+
+**Pairing goes only over Tailscale, or on the base itself** (docs/API.md, "Pairing"). The code is six digits, short
+enough to try every one offline in about two seconds against a pairing's proof that was seen on the way (review round 4,
+C1). Tailscale's WireGuard link is encrypted and authenticated, so nothing in the path sees the proof; that's why the
+code can stay short. The base takes `POST /v1/pair` only from loopback to loopback, or from a Tailscale address to one of
+its own Tailscale addresses (the connection's own addresses, never a header: `VaultPairingChannel`); the Mac sends one
+only to a `….ts.net` name or Tailscale address it reaches through Tailscale, or to itself (`VaultPairingRoute`). After
+pairing, requests may go over the home network too: they and their answers are signed.
 
 State: the base's identity (`identity.json`) and its settings stay in the fixed folder,
 `Application Support/FindGood/HomeBase/`, beside the tokens. Settings › Home base › Base state folder moves only the
@@ -324,9 +333,10 @@ after pairing:
   was made on (`VaultNetworkWatch`), and not after a call that couldn't get through, was redirected or refused.
 - **Pairing** sends a proof of the code, never the code, and gets the new token sealed (AES-GCM, a key from the code and
   both sides' nonces) with a proof over the exchange; neither the code nor the token crosses the network. The six-digit
-  code is the weak point (a recorded exchange can be broken by trying a million codes), so pair at home or over Tailscale.
-  A Mac already paired refuses a base with another id (Forget first to set up a new base). A refusal nothing proves says
-  "Couldn't confirm this is your home base. Check you're on your home network or Tailscale." and never "pair again".
+  code is the weak point (a seen exchange can be broken by trying a million codes), so pairing goes only over Tailscale
+  or on the base itself, and both ends check (above). A Mac already paired refuses a base with another id (Forget first
+  to set up a new base). A refusal nothing proves says "Couldn't confirm this is your home base. Check you're on your
+  home network or Tailscale." and never "pair again".
 - **Signed answers.** The base signs every answer to a signed request (`X-FindGood-Answer`: HMAC under K over the
   request's nonce, the status, the body's SHA-256 and `Content-Range`), and FindGood's clients take no answer it didn't
   sign for that request: a forged change feed, export job, upload status or download is refused in FindGood's own words
@@ -337,7 +347,7 @@ after pairing:
 | Endpoint | Purpose |
 |---|---|
 | `GET /v1/health` | Base name, version, libraries, locations online, queue sizes |
-| `POST /v1/pair` | `{nonce, codeProof, deviceName, scopes, kind}` → `{tokenId, …, baseId, nonce, sealedToken, proof}`: a code traded for a token, neither in the clear |
+| `POST /v1/pair` | `{nonce, codeProof, deviceName, scopes, kind}` → `{tokenId, …, baseId, nonce, sealedToken, proof}`: a code traded for a token, neither in the clear; only over Tailscale or loopback |
 | `POST /v1/hello` | `{nonce, keyId}` → `{baseId, tokenId, proof}`: the base proves it holds the token's key before anything is sent |
 | `GET /v1/libraries` | Libraries with id, kind, name, org, counts, sizes, locations |
 | `POST /v1/search` | `{text, mode: hybrid\|visual\|spoken\|facets, filters, libraries, limit, cursor}` → shot-level hits `{clipId, shotId, startSec, endSec, score, why, thumbUrl, sheetUrl, previewUrl}` |
@@ -372,8 +382,9 @@ As built (`Vault/HomeBase/HomeBase.swift`): `HomeBase` is the one switch. `HomeB
 `HomeBase.start` gives each library its id, registers the master (add-only) in the footage library's `locations.json`
 when it has none (a different master is refused), and starts `VaultServer` with `IngestReceiver` (+ `ArrivalFiling`),
 `VaultJournals` (a `JournalApplier` per library, and the base's tokens so each device keeps to its own Mac id and drive), `DriveBackup` (+ `BackupCatalogue`) and no preview maker. Its status
-lists the addresses: 127.0.0.1 for `local`; else the Mac's LAN addresses, Tailscale's 100.64/10 address and its MagicDNS
-name (`tailscale status --json`, when installed). Those addresses go into each library's `locations.json` as the base's
+lists the addresses: 127.0.0.1 for `local`; else the Mac's LAN addresses, its own Tailscale address (on its Tailscale
+interface) and its MagicDNS name (`tailscale status --json`, when installed). `HomeBase.pairingHost` picks the one Add a
+device shows with the code: the MagicDNS name, else the Tailscale address, nil when Tailscale isn't running. Those addresses go into each library's `locations.json` as the base's
 `.base` location, so mirrors learn them with the next sync. `findgood serve` runs the same `HomeBase`
 (`--master`, `--drive`, `--settings`).
 
@@ -397,7 +408,7 @@ of a mirror's copies only through `addClip`).
 
 Signed in to Good Junk (the existing Clerk sign-in), the org list comes from the account and a mirror can find its
 base. Without an account everything works on one Mac; a device is paired to a base with a code shown in Settings ›
-Home base.
+Home base, over Tailscale.
 
 ## The app's pages (as built)
 
@@ -426,10 +437,11 @@ The vault pages run on the real kit; made-up data only with `--vault-fixture` an
   is paired with one; the device id it is sent under is `VaultDevice.current()`.
 - **Settings › Home base** (`VaultBaseLive`): the switch saves `HomeBaseSettings` and starts or stops `HomeBase.shared`
   (at launch only when left on); devices are its tokens; Add a Device asks whether it's another Mac with FindGood or an
-  app and makes a pairing code for that (one at a time: a new code, or Cancel, stops the one shown from working,
-  `VaultTokens.cancelPairCode`). Another Mac pairs with the
-  base's address and a code (`VaultLink`: address in the setting `vault.base`, token in the Keychain, service
-  `org.cutgood.findgood.base`).
+  app and makes a pairing code for that, shown with the base's Tailscale address (one at a time: a new code, or Cancel,
+  stops the one shown from working, `VaultTokens.cancelPairCode`). With Tailscale off on the base it says "Turn on
+  Tailscale on this Mac to pair another device." and makes no code. Another Mac pairs with the base's Tailscale address
+  and a code (the field asks for it, placeholder `simons-mac-studio.tail2b4c.ts.net`, and keeps Connect off for anything
+  else; `VaultLink`: address in the setting `vault.base`, token in the Keychain, service `org.cutgood.findgood.base`).
 - **Settings › Backup** (`VaultBackupLive`): `HomeBase.shared.backup()` on the base; the paired base's `GET /v1/backup`,
   read only, elsewhere. FindGood never runs `rclone config`: Open Terminal copies the command.
 - **Pairing** (`VaultLink`): FindGood asks for the `mirror` scope by name (`VaultLink.wantedScopes`) and says it is a

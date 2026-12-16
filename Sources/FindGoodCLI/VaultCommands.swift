@@ -33,6 +33,7 @@ enum VaultCommands {
           A 6-digit code, good for 10 minutes and one use, that a device trades for a token (POST /v1/pair). The code
           decides the token's kind: --for mac (another Mac with FindGood: a device token that signs, and mirror when
           the scopes include it and the Mac asks) or --for app (CutGood, PilotGood, an agent: an app token, never mirror).
+          Pairing goes only over Tailscale (this Mac's Tailscale address, printed with the code) or on this Mac itself.
     """
 
     static func run(_ command: String, _ arguments: [String]) async -> Int32 {
@@ -146,7 +147,7 @@ enum VaultCommands {
                               + (token.lastUsed.map { "  last used \(formatter.string(from: $0))" } ?? "")
                               + (token.locationId.map { "  drive \($0)" } ?? "")
                               + (token.deviceId.map { "  Mac \($0)" } ?? "")
-                              + (token.isLegacy ? "  legacy: from before signing, can't send trips in; pair that Mac again" : ""))
+                              + (token.isLegacy ? "  legacy: from before signing, refused on every call; pair that Mac again (over Tailscale)" : ""))
                     }
                 case "revoke":
                     guard let which = args.first else { return fail(command, "Say which token: its id or name.") }
@@ -184,6 +185,12 @@ enum VaultCommands {
                 let given = kind == .app ? scopes.filter { $0 != .mirror } : scopes
                 print("\(code.prefix(3)) \(code.suffix(3))")
                 print("Good for 10 minutes, once, for \(kind == .app ? "an app" : "a Mac with FindGood"): \(given.map(\.rawValue).joined(separator: ", ")).")
+                // Pairing is taken only over Tailscale or on this Mac itself (VaultPairingChannel).
+                if let address = HomeBase.pairingHost(addresses: []) {
+                    print("Pair over Tailscale at \(address) (or on this Mac at 127.0.0.1).")
+                } else {
+                    print("Tailscale isn't running on this Mac, so only an app on this Mac can use it (at 127.0.0.1). Turn on Tailscale to pair another device.")
+                }
                 return 0
 
             default:

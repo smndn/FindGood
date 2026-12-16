@@ -106,9 +106,14 @@ to Google Drive, and answers CutGood, PilotGood, PackGood and agents over HTTP a
    Libraries page). The home base serves those.
 2. **Set where trips go.** On the Studio, in Settings › Home base, set **Trips go to** to the RAID's RawFootage folder.
 3. **Turn on the home base** on the Studio: Settings › Home base › **This Mac is the home base**. Leave the Studio on.
-4. **Pair the laptop.** On the Studio, click **Show a Code**. On the laptop, in Settings › Home base, type the
-   Studio's address and the 6 digits. The code works once, for 10 minutes. The laptop keeps to its own travel drive.
-5. **Optional, Google Drive backup.** Install rclone (`brew install rclone`), run `rclone config` once to connect
+4. **Install Tailscale on both Macs** (the Studio and the laptop), signed in to the same tailnet, and leave it on.
+   Pairing only works over Tailscale (or on the Studio itself): the 6-digit code is short, and Tailscale's encrypted
+   link keeps it away from anyone else on the network.
+5. **Pair the laptop.** On the Studio, in Settings › Home base, choose **Add a device** › **This is another Mac with
+   FindGood**: it shows a code and the Studio's Tailscale address (like `simons-mac-studio.tail2b4c.ts.net`). On the
+   laptop, in Settings › Home base, type that Tailscale address and the 6 digits. The code works once, for 10 minutes.
+   The laptop keeps to its own travel drive. Once paired it reaches the Studio at home or away.
+6. **Optional, Google Drive backup.** Install rclone (`brew install rclone`), run `rclone config` once to connect
    Google Drive, then in Settings › Backup type the Drive folder (like `gdrive:FlightFormula/RawFootage`) and start it.
    It copies a little each night and never deletes anything.
 
@@ -125,7 +130,7 @@ claude mcp add findgood -- findgood mcp
 # Who may reach the base.
 findgood tokens add --name "CutGood on the Air" --scopes read,preview,original
 findgood tokens list
-findgood pair-code --scopes read,preview --name "iPad"
+findgood pair-code --for app --scopes read,preview --name "iPad"   # pair over Tailscale, or on the base itself
 
 # Google Drive backup (plain mirror, upload only; state in the base's folder, never on the master).
 findgood backup plan|run|status|pause|resume --master <root> --remote <remote:path> [--library <folder>]
