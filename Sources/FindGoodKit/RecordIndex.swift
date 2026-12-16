@@ -21,7 +21,9 @@ public final class RecordIndex: @unchecked Sendable {
 
     /// Bumped whenever a row's meaning changes (the record format, how a row is made): an older cache is rebuilt.
     /// 2: the transcript and shot index kept apart from the rest, and the shot index's spans beside them.
-    public static let version = 2
+    /// 3: records carry the vault's `sha256`, `rev` and `locations`. A cache an older FindGood made (or rebuilt) holds
+    /// rows read without them; trusting such a row and saving it would drop them, so it is never shared.
+    public static let version = 3
     /// Off in tests that want the old way; on otherwise.
     public var enabled = ProcessInfo.processInfo.environment["FINDGOOD_RECORD_INDEX"] != "0"
     /// Where caches go when the drive can't hold one (and every cache in tests).

@@ -22,6 +22,12 @@ findgood: distil a footage archive into a portable B-roll library.
   findgood label  --library <folder> --kind broll|overlay|music [--name "Overlay SSD"]
       Mark a folder as your B-roll library, the Overlay library (footage found online) or the Music library
       (the music CutGood makes). They never mix.
+  findgood vault-init --library <folder> [--org "Flight Formula"] [--name "Flight Formula B-roll"]
+                      [--master <root>] [--master-uuid <uuid>] [--yes]
+      Bring a library into the vault: its permanent id, its organisation and name (the old name still works),
+      the library folder as a mirror location, --master (the RAID's footage folder) as the add-only master, and
+      on each clip the locations that hold it (not verified until read in full). Without --yes it only says
+      what it would do and writes nothing.
   findgood music  --library <music> [--take-in] [--used | --unused] [words…]
       The tracks in the Music library, newest first, or those whose description, mood, instruments, vibe,
       prompt, good-for or videos hold every word. --take-in first takes in what CutGood filed in Made/ since.
@@ -353,6 +359,24 @@ case "label":
     guard let kind = option("--kind").flatMap(LibraryInfo.Kind.init(rawValue:)) else { print(usage); exit(1) }
     let info = try library.label(kind, name: option("--name"))
     print("\(library.root.path) is the \(info.kind.title) library \"\(info.name)\".")
+
+case "vault-init":
+    let options = VaultInit.Options(org: option("--org"), name: option("--name"), master: option("--master"), masterUUID: option("--master-uuid"))
+    let apply = flag("--yes")
+    // A dry run writes nothing, not even the run lock.
+    if apply { try RunLock.take(library, what: "setting up the vault") }
+    defer { if apply { RunLock.release(library) } }
+    let plan = try VaultInit.plan(library, options: options)
+    plan.lines.forEach { print($0) }
+    guard apply else {
+        print("Dry run: nothing was written. Run again with --yes to do it.")
+        break
+    }
+    let done = try VaultInit.apply(plan, to: library)
+    print("Done: " + [done.infoWritten ? "library.json written" : "library.json unchanged",
+                      done.locationsWritten ? "locations.json written" : "locations.json unchanged",
+                      "\(done.recordsWritten) records given locations"].joined(separator: ", ")
+          + (done.recordsSkipped > 0 ? ", \(done.recordsSkipped) couldn't be read and were left alone." : "."))
 
 case "brief":
     try RunLock.take(library, what: "preparing the brief")
