@@ -55,9 +55,9 @@ done
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/FindGood.icns"
 rm -rf "$iconset"
 # Version: VERSION. Build: this repo's commit count plus BUILD_OFFSET, so it only goes up. FindGood moved out of the
-# CutGood monorepo at build 3383 (the last findgood-<build> on the live feed); the offset keeps every new build above it.
+# CutGood monorepo after live build 3389 (monorepo HEAD 3411); the offset keeps every new build strictly above both.
 version=$(cat VERSION)
-BUILD_OFFSET=3400
+BUILD_OFFSET=3500
 build=$(( $(git rev-list --count HEAD 2>/dev/null || echo 1) + BUILD_OFFSET ))
 feed=""
 if [[ -n "${FINDGOOD_FEED:-}" ]]; then

@@ -12,12 +12,13 @@ Release from a clean checkout of `main`, with `VERSION` bumped and pushed first.
 `findgood-<build>`. See what's unshipped with
 `git log $(git describe --tags --match 'findgood-*' --abbrev=0)..HEAD`.
 
-### Build numbers: commit count + 3400
+### Build numbers: commit count + 3500
 
-The build number (`CFBundleVersion`, `sparkle:version`) is `git rev-list --count HEAD` **plus `BUILD_OFFSET=3400`**,
+The build number (`CFBundleVersion`, `sparkle:version`) is `git rev-list --count HEAD` **plus `BUILD_OFFSET=3500`**,
 set in both `scripts/make-app.sh` and `scripts/release.sh`. FindGood used to live in the CutGood monorepo, where the
-build was the monorepo's commit count; the last release published from there was `findgood-3383`. This repo starts
-counting from 1, so the offset keeps every new build above 3383 and still only going up, which Sparkle needs to offer
+build was the monorepo's commit count; the last release published from there was build `3389` (and monorepo HEAD at
+extraction was `3411`). This repo starts
+counting from 1, so the offset keeps every new build strictly above 3411 and still only going up, which Sparkle needs to offer
 an update. Never lower or remove the offset; if it ever has to change, only raise it. The monorepo's older
 `findgood-*` tags stay in the CutGood repo.
 

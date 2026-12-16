@@ -56,8 +56,8 @@ if ! xcrun notarytool history --keychain-profile "$notary_profile" >/dev/null 2>
 fi
 
 version="$(cat "$FG_DIR/VERSION")"
-# Same rule as make-app.sh: commit count + BUILD_OFFSET, above the monorepo's last published build (3383).
-BUILD_OFFSET=3400
+# Same rule as make-app.sh: commit count + BUILD_OFFSET, above the monorepo's live feed (3389) and HEAD (3411).
+BUILD_OFFSET=3500
 build=$(( $(git rev-list --count HEAD 2>/dev/null || echo 1) + BUILD_OFFSET ))
 name="FindGood-$version-$build"
 # On the build drive, as CutGood's releases are: never in the repo or on the internal disk.

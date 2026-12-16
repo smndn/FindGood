@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerates Sources/FindGoodKit/Generated/PlaceData.swift: every airport with an IATA code and
+"""Regenerates Packages/CutGoodShots/Sources/CutGoodShots/PlaceData.swift: every airport with an IATA code and
 scheduled service, and every country with the travel region FindGood files it under.
 
 Sources (download first):
@@ -11,7 +11,7 @@ usage: scripts/make-places.py <folder with the three csv files>
 import csv, os, sys
 
 src = sys.argv[1]
-out = os.path.join(os.path.dirname(__file__), "..", "Sources", "FindGoodKit", "Generated", "PlaceData.swift")
+out = os.path.join(os.path.dirname(__file__), "..", "Packages", "CutGoodShots", "Sources", "CutGoodShots", "PlaceData.swift")
 
 # UN sub-regions, renamed to how a travel channel talks about the world.
 SUBREGION = {
