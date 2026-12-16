@@ -55,7 +55,7 @@ final class VaultLibrariesSnapshotTests: XCTestCase {
 
     func testLibrariesPage() throws {
         // LocalRAID switched off: its pills say so and the B-roll card says what still works.
-        try render(VaultLibrariesPage(model: model(raidOnline: false)), width: 1400, height: 1240, "libraries-raid-off")
+        try render(VaultLibrariesPage(model: model(raidOnline: false)), width: 1400, height: 1720, "libraries-raid-off")
         try render(VaultLibrariesPage(model: model()), width: 1100, height: 1500, "libraries-narrow", darkToo: false)
         try render(VaultLibrariesPage(model: model(empty: true)), width: 1100, height: 560, "libraries-empty")
     }

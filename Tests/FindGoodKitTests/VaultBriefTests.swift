@@ -82,6 +82,14 @@ final class VaultBriefTests: XCTestCase {
         XCTAssertEqual(draft.brief.facets.first { $0.key == "harbour" }?.title, "Harbour", "no leading “the”")
     }
 
+    func testAPartMatchNeverBorrowsFromAnotherPreset() {
+        let draft = BriefDrafter.draft(words: "airline, lounge brand", preset: .aviation)
+        XCTAssertEqual(draft.brief.facets.map(\.key), ["airlines", "lounge_brand"])
+        XCTAssertTrue(draft.brief.facets[1].hint.hasPrefix("lounge brand shown or named"))
+        // Inside its own preset a part-match still counts.
+        XCTAssertEqual(BriefDrafter.draft(words: "the airline's livery", preset: .aviation).brief.facets.map(\.key), ["airlines"])
+    }
+
     func testTheSameWordsTwiceMakeOneFacet() {
         XCTAssertEqual(keys("signs, signage, screens", .aviation), ["visible_text"])
         XCTAssertEqual(keys("Ferries, ferries", .general), ["ferries"])

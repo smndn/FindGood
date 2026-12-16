@@ -85,7 +85,7 @@ public enum BriefDrafter {
         let plain = normalise(phrase)
         let bare = stripFillers(plain)
         let forms = Array(Set([plain, bare])).filter { !$0.isEmpty }
-        // 1. Exactly a name the preset knows, 2. a basic, 3. a name another preset knows.
+        // 1. Exactly a name the preset knows, 2. a basic, 3. exactly a name another preset knows.
         if let key = exact(forms, in: preset) { return .facet(key) }
         if let basic = BriefBasic.all.first(where: { b in forms.contains { basicNames(b).contains($0) } }) {
             return .basic(basic.title)
@@ -98,11 +98,7 @@ public enum BriefDrafter {
         // 4. Contains a name the preset knows as whole words ("the airline's livery" → Airline), the longest first.
         if let key = containing(bare, in: preset) { return .facet(key) }
         if let basic = BriefBasic.all.first(where: { b in basicNames(b).contains { contains(bare, $0) } }) { return .basic(basic.title) }
-        for other in BriefPresets.all where other.id != preset.id {
-            if let key = containing(bare, in: other), let facet = other.facets.first(where: { $0.key == key }) {
-                return preset.facets.contains(where: { $0.key == key }) ? .facet(key) : .borrowed(facet)
-            }
-        }
+        // Never a part-match into another preset: "lounge brand" in aviation is its own thing, not tech's Brand.
         return .new(newFacet(phrase))
     }
 

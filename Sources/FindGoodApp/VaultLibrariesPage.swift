@@ -47,7 +47,7 @@ struct VaultLibrariesPage: View {
     }
 
     private func header(_ tone: VaultTone) -> some View {
-        HStack(alignment: .lastTextBaseline, spacing: 16) {
+        HStack(alignment: .center, spacing: 16) {
             VStack(alignment: .leading, spacing: 3) {
                 Text("Libraries").font(Palette.display(34)).accessibilityAddTraits(.isHeader)
                 Text(summary).font(.system(size: 13)).foregroundStyle(tone.muted)
@@ -66,6 +66,7 @@ struct VaultLibrariesPage: View {
         let clips = model.libraries.filter { $0.kind != .music }.compactMap(\.total?.count).reduce(0, +)
         let off = Set(model.libraries.flatMap(\.locations).filter { !$0.online && $0.holds != .notSetUp }.map(\.location.name))
         let n = model.libraries.count
+        if n == 0 { return "Nothing set up yet" }
         var parts = ["\(n) \(n == 1 ? "library" : "libraries")", "\(VaultWords.count(clips)) clips"]
         parts.append(off.isEmpty ? "Every drive connected" : off.sorted().joined(separator: " and ") + (off.count == 1 ? " is off" : " are off"))
         return parts.joined(separator: "  ·  ")
@@ -194,7 +195,8 @@ struct VaultLibraryCard: View {
     /// What's off, and what still works.
     private var offlineNote: String? {
         guard let master = library.master, !master.online, master.location.kind == .volume else { return nil }
-        let others = library.locations.filter { $0.online && $0.location.role != .master && $0.holds != .notSetUp }.map(\.location.name)
+        let others = library.locations.filter { $0.online && $0.location.role != .master && $0.holds != .notSetUp }
+            .map { $0.location.kind == .volume ? "the " + $0.location.name : $0.location.name }
         if others.isEmpty { return "\(master.location.name) is switched off. Search still works; clips open when it's back." }
         return "\(master.location.name) is switched off. Search still works; originals come from " + others.joined(separator: " or ") + "."
     }

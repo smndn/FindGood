@@ -174,7 +174,7 @@ struct VaultNewLibrarySheet: View {
     @ViewBuilder private func organisation(_ tone: VaultTone) -> some View {
         let orgs = model.source.organisations
         if orgs.isEmpty {
-            VaultField(label: "Organisation", placeholder: "Flight Formula", text: $draft.org,
+            VaultField(label: "Organisation", placeholder: "Who it belongs to", text: $draft.org,
                        note: "Sign in to Good Junk to pick from your organisations.")
         } else {
             VStack(alignment: .leading, spacing: 6) {

@@ -109,12 +109,18 @@ struct VaultLibrariesBriefEditor: View {
                         Text("No filters yet. Write what to look out for above, or start from a preset.")
                             .font(.system(size: 12)).foregroundStyle(tone.muted).padding(.vertical, 6)
                     } else {
-                        VStack(spacing: 0) {
-                            ForEach(Array(draft.brief.facets.enumerated()), id: \.element.key) { index, facet in
-                                if index > 0 { Rule(color: tone.rule) }
-                                facetRow(facet, new: draft.newFacets.contains(facet.key), tone)
+                        // A long list scrolls inside the sheet, so the sheet fits a laptop's screen.
+                        ScrollView {
+                            VStack(spacing: 0) {
+                                ForEach(Array(draft.brief.facets.enumerated()), id: \.element.key) { index, facet in
+                                    if index > 0 { Rule(color: tone.rule) }
+                                    facetRow(facet, new: draft.newFacets.contains(facet.key), tone)
+                                }
                             }
                         }
+                        .scrollIndicators(.automatic)
+                        .frame(height: min(372, CGFloat(draft.brief.facets.count) * 50 + 4))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
                         .background(RoundedRectangle(cornerRadius: 8).fill(tone.card))
                         .overlay(RoundedRectangle(cornerRadius: 8).stroke(tone.rule))
                     }
@@ -259,7 +265,7 @@ struct VaultLibrariesRenameSheet: View {
                         .onSubmit(save)
                     VStack(alignment: .leading, spacing: 8) {
                         promise("CutGood projects keep working.", "They find the library by its ID, and by its old name too.", tone)
-                        promise("The folder on the drive isn't renamed.", library.master?.location.root.map { "It stays \(($0 as NSString).lastPathComponent)." } ?? "Files stay where they are.", tone)
+                        promise("The folder on the drive isn't renamed.", "Files and folders stay exactly where they are.", tone)
                     }
                     if !library.formerNames.isEmpty {
                         Text("Was called " + library.formerNames.map { "“\($0)”" }.joined(separator: ", ") + ".")

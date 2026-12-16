@@ -120,14 +120,15 @@ struct VaultClipWhere: View {
             HStack(spacing: 10) {
                 Image(systemName: symbol(route)).font(.system(size: 12)).foregroundStyle(fastest ? tone.accent : tone.muted).frame(width: 16)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(words).font(.system(size: 12.5, weight: fastest ? .semibold : .regular)).foregroundStyle(tone.ink).lineLimit(1)
-                    Text(VaultWords.size(route.bytes) + (route.canSendSection && found.section != nil ? " · just that stretch" : " · the whole clip"))
-                        .font(.system(size: 10.5)).foregroundStyle(tone.faint)
+                    Text(words).font(.system(size: 12.5, weight: fastest ? .semibold : .regular)).foregroundStyle(tone.ink)
+                        .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 5) {
+                        if fastest { Text("FASTEST").font(Palette.mono(8.5)).tracking(1).foregroundStyle(tone.accent) }
+                        Text(VaultWords.size(route.bytes) + (route.canSendSection && found.section != nil ? " · just that stretch" : " · the whole clip"))
+                            .font(.system(size: 10.5)).foregroundStyle(tone.faint)
+                    }
                 }
                 Spacer(minLength: 6)
-                if fastest {
-                    Text("FASTEST").font(Palette.mono(8.5)).tracking(1).foregroundStyle(tone.accent)
-                }
                 Text(VaultWords.time(route.estimatedSeconds)).font(.system(size: 12, weight: .medium)).monospacedDigit()
                     .foregroundStyle(fastest ? tone.ink : tone.muted)
                     .frame(minWidth: 64, alignment: .trailing)
