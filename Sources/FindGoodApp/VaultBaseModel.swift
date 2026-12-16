@@ -3,8 +3,9 @@ import FindGoodKit
 
 // Settings › Home base: whether this Mac is the home base (docs/VAULT.md, "The home base service"), who may reach it,
 // and pairing; on any other Mac, connecting to the base.
-// INTEGRATION: the HTTP service (`VaultServer`, tokens and pairing codes) implements `VaultBaseService` and pushes
-// state into the model; Good Junk's account fills `accountBases` when signed in.
+// The app's service is `VaultBaseLive` (HomeBase.shared, its tokens and pairing codes, and `VaultLink` on other Macs);
+// `VaultBaseFixture` only with `--vault-fixture` and in snapshots. Good Junk's account doesn't list bases yet, so
+// `accountBases` stays nil.
 
 /// A device or app the base answers.
 struct BaseClient: Identifiable, Equatable {
@@ -30,8 +31,10 @@ struct BaseClient: Identifiable, Equatable {
 struct PairingCode: Equatable {
     var code: String
     var expires: Date
+    /// What the device it pairs may do (token scopes).
+    var scopes: [String] = []
     /// How long a code lasts.
-    static let lasts: TimeInterval = 5 * 60
+    static let lasts: TimeInterval = VaultTokens.codeLifetime
 
     /// "482 913".
     var spaced: String { code.count == 6 ? "\(code.prefix(3)) \(code.suffix(3))" : code }
@@ -58,6 +61,8 @@ enum BaseConnection: Equatable {
     func attach(_ model: VaultBaseModel)
     func setHomeBase(_ on: Bool)
     func setPort(_ port: Int)
+    /// The RAID folder trips are filed into (nil: not chosen).
+    func setMasterRoot(_ path: String?)
     func remove(client: String)
     func startPairing()
     func cancelPairing()
@@ -80,6 +85,12 @@ enum BaseConnection: Equatable {
     /// Bases in the Good Junk account; nil when not signed in.
     @Published var accountBases: [AccountBase]?
     @Published var code = ""
+    /// The base's address, typed on a Mac that isn't the base: "studio.local".
+    @Published var address = ""
+    /// The RAID folder trips are filed into, on the base.
+    @Published var masterRoot: String?
+    /// Something that went wrong, in plain words.
+    @Published var problem: String?
     let service: VaultBaseService
 
     init(service: VaultBaseService) {
@@ -87,23 +98,13 @@ enum BaseConnection: Equatable {
         service.attach(self)
     }
 
-    /// INTEGRATION: swap `VaultBaseUnwired()` for the home base service's.
-    static let shared = VaultBaseModel(service: CommandLine.arguments.contains("--vault-fixture")
-                                       ? VaultBaseFixture(.base) : VaultBaseUnwired())
+    /// The app's: the real home base, or the made-up one with `--vault-fixture`.
+    static let shared = VaultBaseModel(service: VaultFixtures.isOn ? VaultBaseFixture(.base) : VaultBaseLive())
 }
 
-/// Until the service is wired: not the base, not connected, and the switch does nothing.
-@MainActor final class VaultBaseUnwired: VaultBaseService {
-    private weak var model: VaultBaseModel?
-    func attach(_ model: VaultBaseModel) { self.model = model }
-    func setHomeBase(_ on: Bool) {}
-    func setPort(_ port: Int) { model?.port = port }
-    func remove(client: String) {}
-    func startPairing() {}
-    func cancelPairing() {}
-    func connect(code: String) { model?.connection = .failed("The home base can't be reached from this build yet.") }
-    func connect(accountBase: String) {}
-    func disconnect() {}
+/// `--vault-fixture`: the vault pages show made-up libraries, trips, bases and backups (for layouts and screenshots).
+enum VaultFixtures {
+    static var isOn: Bool { CommandLine.arguments.contains("--vault-fixture") }
 }
 
 /// Made-up home bases for snapshots and `--vault-fixture`.
@@ -131,13 +132,14 @@ enum BaseConnection: Equatable {
             model.since = Date().addingTimeInterval(-3 * 86_400)
             model.addresses = [("On this network", "192.168.1.20"), ("Over Tailscale", "simons-mac-studio.tail2b4c.ts.net")]
             model.clients = Self.clients
-            if scenario == .base { model.pairing = PairingCode(code: "482913", expires: Date().addingTimeInterval(4 * 60 + 32)) }
+            if scenario == .base { model.pairing = PairingCode(code: "482913", expires: Date().addingTimeInterval(4 * 60 + 32), scopes: ["read", "preview", "original", "intake", "suggest"]) }
         case .connect:
             model.accountBases = [AccountBase(id: "dev_studio", name: GatherFixture.thisMac, lastSeen: Date().addingTimeInterval(-60), route: "over Tailscale")]
             model.code = "482 9"
+            model.address = "studio.local"
         case .connectSignedOut:
             model.accountBases = nil
-            model.connection = .failed("That code didn't work. Codes last 5 minutes; show a new one on the home base.")
+            model.connection = .failed("That code doesn't work. Make a new one on the base.")
             model.code = "481 913"
         case .connected:
             model.connection = .connected(name: GatherFixture.thisMac, route: "over Tailscale")
@@ -146,6 +148,7 @@ enum BaseConnection: Equatable {
 
     func setHomeBase(_ on: Bool) { model?.isBase = on; model?.running = on }
     func setPort(_ port: Int) { model?.port = port }
+    func setMasterRoot(_ path: String?) { model?.masterRoot = path }
     func remove(client: String) { model?.clients.removeAll { $0.id == client } }
     func startPairing() { model?.pairing = PairingCode(code: "482913", expires: Date().addingTimeInterval(PairingCode.lasts)) }
     func cancelPairing() { model?.pairing = nil }
