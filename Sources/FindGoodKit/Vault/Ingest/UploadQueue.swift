@@ -84,7 +84,7 @@ public actor UploadQueue {
         }
 
         public var batches: [BatchSummary]
-        /// Every job of every batch, in send order. `ClearanceBook.status(for:jobs:)` takes these.
+        /// Every job of every batch, in send order. `ClearanceBook.status(for:batchId:sourceRoot:jobs:)` takes these.
         public var jobs: [TransferJob]
         public var bundles: [CaptureBundle]
         public var activity: Activity
@@ -233,6 +233,7 @@ public actor UploadQueue {
         batches[b].jobs[j].state = .waiting
         batches[b].jobs[j].problem = nil
         batches[b].jobs[j].sha256 = nil
+        batches[b].jobs[j].sourceModified = nil
         batches[b].jobs[j].chunksDone = []
         batches[b].restart.insert(jobId)
         try? save()
@@ -370,8 +371,19 @@ public actor UploadQueue {
             activity = .hashing(name, 0)
             notify()
             let total = max(job.bytes, 1)
+            let before = ClearanceBook.onDisk(job.sourcePath)
             let sha = try await IngestHash.file(url) { [weak self] done in await self?.hashing(name, Double(done) / Double(total)) }
-            update(jobId) { $0.sha256 = sha }
+            // The hash speaks for the file as it was while it was read: Safe to clear later needs it still like that.
+            guard let before, let after = ClearanceBook.onDisk(job.sourcePath), before == after else {
+                throw SourceProblem.changed("\(name) changed on the trip drive while it was being read.")
+            }
+            update(jobId) { $0.sha256 = sha; $0.sourceModified = after.modified }
+            try save()
+            guard let fresh = self.job(jobId) else { throw CancellationError() }
+            job = fresh
+        } else if job.sourceModified == nil, let now = ClearanceBook.onDisk(job.sourcePath) {
+            // Hashed before it was queued: the base checks the bytes against that hash; from here the file must stay as it is.
+            update(jobId) { $0.sourceModified = now.modified }
             try save()
             guard let fresh = self.job(jobId) else { throw CancellationError() }
             job = fresh

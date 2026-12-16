@@ -218,9 +218,16 @@ The ingest part's shapes (Vault/Ingest/UploadEndpoint.swift; `HTTPUploadEndpoint
 | Call | Body → answer |
 |---|---|
 | `POST /v1/uploads` | `UploadCreateRequest {uploadId, batchId, tripFolder, batchFiles, fromDevice, sentPath, destinationPath, bytes, chunkSize, sha256?, restart}` → `201 UploadStatus`; the same upload again answers where it got to |
-| `PUT /v1/uploads/{id}/chunks/{n}` | The chunk's bytes, with `X-Chunk-SHA256: <64 hex>`; a chunk whose bytes don't match is refused (422) before the receiver sees it |
+| `PUT /v1/uploads/{id}/chunks/{n}` | The chunk's bytes, with `X-Chunk-SHA256: <64 hex>`; a chunk whose bytes don't match is refused (422) before the receiver sees it. An empty file's one chunk is an empty body (`Content-Length: 0`) |
 | `POST /v1/uploads/{id}/finish` | `UploadFinishRequest {sha256, batchFiles?}` → `UploadStatus` (filed, what's missing, or why not) with the `ArrivalReceipt` once the whole batch is filed and checked |
 | `GET /v1/uploads/{id}` | → `UploadStatus {uploadId, batchId, state: receiving\|checking\|filed\|mismatch, chunkCount, chunksReceived, missingChunks, filedPath, sha256, problem, receipt}` |
+
+An upload and its batch belong to the token that began them: to any other token (admin too) the `{id}` calls answer 404
+as for an upload that isn't there, and beginning or starting over that upload, or adding a file to that batch, is
+refused (400). Pieces are 1 MB to 256 MB (the app sends 64 MB), a file at most 4 TB and 131,072 pieces; anything else is
+refused (400) before anything is made. Every folder under the master an upload needs (its place, its trip's receipt
+folder, `.incoming/<batchId>`) must be a real folder inside the master: a link on the way is refused (400) before
+anything is made or written.
 
 Once a batch's receipt is written, clips the library already has get their verified master copy, and the other videos
 wait on the to-index list for `findgood vault-index-arrivals`.

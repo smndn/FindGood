@@ -335,20 +335,23 @@ public struct VaultPairResult: Codable, Equatable, Sendable {
 
 /// Takes trip uploads (the ingest part's `IngestReceiver` implements it), in the ingest wire shapes
 /// (`UploadCreateRequest`, `UploadFinishRequest`, `UploadStatus`, Vault/Ingest/UploadEndpoint.swift). A chunk arrives as
-/// a file whose SHA-256 the server has already checked against `X-Chunk-SHA256`; the server deletes that file once it
-/// has answered, so a receiver copies the bytes before it returns.
+/// a file whose SHA-256 the server has already checked against `X-Chunk-SHA256` (an empty file for an empty chunk); the
+/// server deletes that file once it has answered, so a receiver copies the bytes before it returns.
+///
+/// Every call carries the token it came with: an upload belongs to the token that began it, and any other token is told
+/// there is no such upload (404).
 public protocol UploadReceiving: Sendable {
     func start(_ request: UploadCreateRequest, from token: VaultTokens.Token) async throws -> UploadStatus
-    func receiveChunk(upload: String, index: Int, file: URL, sha256: String) async throws -> UploadStatus
-    func finish(upload: String, _ request: UploadFinishRequest) async throws -> UploadStatus
-    func status(upload: String) async throws -> UploadStatus
+    func receiveChunk(upload: String, index: Int, file: URL, sha256: String, from token: VaultTokens.Token) async throws -> UploadStatus
+    func finish(upload: String, _ request: UploadFinishRequest, from token: VaultTokens.Token) async throws -> UploadStatus
+    func status(upload: String, from token: VaultTokens.Token) async throws -> UploadStatus
 }
 
 public extension UploadReceiving {
     func start(_ request: UploadCreateRequest, from token: VaultTokens.Token) async throws -> UploadStatus { throw VaultError.notYet() }
-    func receiveChunk(upload: String, index: Int, file: URL, sha256: String) async throws -> UploadStatus { throw VaultError.notYet() }
-    func finish(upload: String, _ request: UploadFinishRequest) async throws -> UploadStatus { throw VaultError.notYet() }
-    func status(upload: String) async throws -> UploadStatus { throw VaultError.notYet() }
+    func receiveChunk(upload: String, index: Int, file: URL, sha256: String, from token: VaultTokens.Token) async throws -> UploadStatus { throw VaultError.notYet() }
+    func finish(upload: String, _ request: UploadFinishRequest, from token: VaultTokens.Token) async throws -> UploadStatus { throw VaultError.notYet() }
+    func status(upload: String, from token: VaultTokens.Token) async throws -> UploadStatus { throw VaultError.notYet() }
 }
 
 /// `POST /v1/journal`.

@@ -69,7 +69,7 @@ final class VaultEndToEndTests: XCTestCase {
     var libraryId: String { library.info()!.id! }
 
     /// Uploads the trip folder through HTTP, the way the app does, and waits for it.
-    func send(to address: URL, token: String, chunk: Int = 64 << 10) async throws -> (UploadQueue.Snapshot, ClearanceBook, IngestPlan) {
+    func send(to address: URL, token: String, chunk: Int = IngestReceiver.minChunkSize) async throws -> (UploadQueue.Snapshot, ClearanceBook, IngestPlan) {
         let plan = try IngestPlanner.plan(folder: trip, trip: TripName(month: "MAY-26", route: "BOM-KUL-ADL"), chunkSize: chunk)
         let book = ClearanceBook(folder: scratch.appendingPathComponent("app/receipts"))
         let queue = UploadQueue(stateURL: scratch.appendingPathComponent("app/queue.json"),
@@ -123,7 +123,9 @@ final class VaultEndToEndTests: XCTestCase {
         let receipt = try XCTUnwrap(book.receipt(batchId: plan.batchId))
         XCTAssertEqual(receipt.libraryId, libraryId)
         XCTAssertEqual(receipt.files.count, 6)
-        for bundle in plan.bundles { XCTAssertEqual(book.status(for: bundle, jobs: snapshot.jobs), .safeToClear, bundle.id) }
+        for bundle in plan.bundles {
+            XCTAssertEqual(book.status(for: bundle, batchId: plan.batchId, sourceRoot: plan.sourceRoot, jobs: snapshot.jobs), .safeToClear, bundle.id)
+        }
 
         // The master is registered (add-only) and the base never wrote its own state on it.
         let registry = try library.locations()
