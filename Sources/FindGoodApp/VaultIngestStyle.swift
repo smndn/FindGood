@@ -156,6 +156,7 @@ struct StateChip: View {
         case .sending, .checking: Tone.blue
         case .arrived, .safeToClear: Tone.keep
         case .problem: Tone.danger
+        case .unsent: Tone.amber
         }
     }
 }

@@ -82,6 +82,8 @@ public actor IngestReceiver {
         var setAside: Int = 0
         /// Who began it: the id of the token it came in with; nil when it was begun in this process.
         var owner: String?
+        /// Being checked against the file already at this place (`UploadCreateRequest.alreadyFiledAt`) instead of sent.
+        var proving: String?
 
         var chunkCount: Int { chunkHashes.count }
     }
@@ -96,6 +98,9 @@ public actor IngestReceiver {
         var receipt: ArrivalReceipt?
         /// Who began the batch (as `UploadState.owner`): only they can add files to it.
         var owner: String?
+        /// Each recording's one number on the base (1: its own names; 2: " 2" on every file…), by the sender's bundle
+        /// id. Chosen once, before the first of its files is filed, so all of them get the same one.
+        var bundleSuffix: [String: Int]?
     }
 
     var incoming: URL { masterRoot.appendingPathComponent(".incoming", isDirectory: true) }
@@ -131,17 +136,130 @@ public actor IngestReceiver {
         try checkFolders(Self.parent(of: request.destinationPath))
         try checkFolders(request.tripFolder)
         _ = try folder(".incoming/" + request.batchId)
+        try noteBatch(request, owner: owner)
+        // A recording's one number, chosen before any of its files is filed.
+        let suffix = try recordingSuffix(for: request)
         var upload = UploadState(request: request, chunkHashes: Array(repeating: nil, count: Self.chunkCount(request)), state: .receiving)
         upload.owner = owner
-        let part = partURL(upload)
-        if !FileManager.default.fileExists(atPath: part.path) {
-            let fd = open(part.path, O_WRONLY | O_CREAT | O_EXCL, 0o644)
-            guard fd >= 0 else { throw UploadError.transient("The base couldn't make room for \(request.sentPath) (\(String(cString: strerror(errno)))).") }
-            close(fd)
+        // Already filed by an earlier batch: read that copy back (off the actor) instead of taking the bytes again.
+        if let hint = Self.usableProof(request, suffix: suffix), (try? checkFolders(Self.parent(of: hint))) != nil {
+            upload.state = .checking
+            upload.proving = hint
+            upload.problem = "Checking the copy already on the base."
+            try save(upload)
+            startProof(of: upload, at: hint)
+            return try status(of: upload)
         }
+        try makePart(upload)
         try save(upload)
-        try noteBatch(request, owner: owner)
         return try status(of: upload)
+    }
+
+    private func makePart(_ upload: UploadState) throws {
+        let part = partURL(upload)
+        guard !FileManager.default.fileExists(atPath: part.path) else { return }
+        let fd = open(part.path, O_WRONLY | O_CREAT | O_EXCL, 0o644)
+        guard fd >= 0 else {
+            throw UploadError.transient("The base couldn't make room for \(upload.request.sentPath) (\(String(cString: strerror(errno)))).")
+        }
+        close(fd)
+    }
+
+    // MARK: - A file the base already has
+
+    /// The place `request` says an earlier batch filed it, when it may be used: the file's own name or a numbered one,
+    /// in its own folder, with the number its recording is filed under (when it is one), and a SHA-256 to check it by.
+    static func usableProof(_ request: UploadCreateRequest, suffix: Int?) -> String? {
+        guard let hint = request.alreadyFiledAt, request.sha256 != nil, isSafeRelative(hint),
+              let n = suffixNumber(hint, of: request.destinationPath) else { return nil }
+        if let suffix, suffix != n { return nil }
+        return hint
+    }
+
+    /// Reads the file at `hint` back in full, past the file cache, away from the actor; `proved` takes the answer.
+    private func startProof(of upload: UploadState, at hint: String) {
+        let url = masterRoot.appendingPathComponent(hint), root = Self.realPath(masterRoot)
+        let bytes = upload.request.bytes, uploadId = upload.request.uploadId
+        Task.detached(priority: .utility) { [weak self] in
+            var readBack: String?
+            var info = stat()
+            if let root, let real = Self.realPath(url), real.hasPrefix(root + "/"),
+               lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, Int64(info.st_size) == bytes {
+                readBack = try? ContentHash.digest(of: url).sha256
+            }
+            await self?.proved(uploadId, readBack: readBack)
+        }
+    }
+
+    /// The copy already on the base matched: the upload is filed there, nothing sent. Otherwise it is taken as usual.
+    private func proved(_ uploadId: String, readBack: String?) {
+        guard var upload = uploads[uploadId], upload.state == .checking, let hint = upload.proving else { return }
+        upload.proving = nil
+        if let readBack, readBack == upload.request.sha256?.lowercased() {
+            upload.verifiedSha256 = readBack
+            upload.chunkHashes = upload.chunkHashes.map { _ in readBack }
+            do { try markFiled(&upload, at: hint); return } catch {
+                // Filed (saved first); the receipt is written again at the next finish.
+                if upload.state == .filed { return }
+            }
+        }
+        upload.state = .receiving
+        upload.problem = nil
+        do {
+            try makePart(upload)
+        } catch {
+            upload.problem = (error as? LocalizedError)?.errorDescription
+        }
+        try? save(upload)
+    }
+
+    /// 1 when `path` is `wanted` itself, n when it is `wanted` numbered n (`IMG_1 2.MOV`), else nil.
+    static func suffixNumber(_ path: String, of wanted: String) -> Int? {
+        if path == wanted { return 1 }
+        guard parent(of: path) == parent(of: wanted) else { return nil }
+        let url = URL(fileURLWithPath: wanted), ext = url.pathExtension
+        let stem = ext.isEmpty ? url.lastPathComponent : String(url.lastPathComponent.dropLast(ext.count + 1))
+        let name = (path as NSString).lastPathComponent
+        let head = stem + " ", tail = ext.isEmpty ? "" : "." + ext
+        guard name.count > head.count + tail.count, name.hasPrefix(head), name.hasSuffix(tail) else { return nil }
+        let middle = name.dropFirst(head.count).dropLast(tail.count)
+        guard !middle.hasPrefix("0"), middle.utf8.allSatisfy({ (48...57).contains($0) }), let n = Int(middle), (2..<1000).contains(n) else { return nil }
+        return n
+    }
+
+    /// `path` under the number `n` (1 is the name itself).
+    static func named(_ path: String, _ n: Int) -> String { n <= 1 ? path : numbered(path, n) }
+
+    // MARK: - A recording's one number
+
+    /// The number `request`'s recording is filed under, chosen now if it hasn't been; nil for a file on its own.
+    private func recordingSuffix(for request: UploadCreateRequest) throws -> Int? {
+        guard let key = request.bundleId, let files = request.bundle, files.count > 1 else { return nil }
+        guard var batch = try loadBatch(request.batchId) else { return nil }
+        if let n = batch.bundleSuffix?[key] { return n }
+        let n = try chooseSuffix(files)
+        batch.bundleSuffix = (batch.bundleSuffix ?? [:]).merging([key: n]) { old, _ in old }
+        try save(batch)
+        return n
+    }
+
+    /// The smallest number under which every file of the recording is free on the master. When an earlier batch already
+    /// filed some of them, under one number, and the rest are free under it too, that number (so they aren't filed twice).
+    private func chooseSuffix(_ files: [UploadCreateRequest.BundleFile]) throws -> Int {
+        let (root, parts, missingFrom) = try checkFolders(Self.parent(of: files[0].destinationPath))
+        func free(_ relative: String) -> Bool {
+            guard missingFrom == parts.count else { return true }
+            var info = stat()
+            return lstat(root.appendingPathComponent(relative).path, &info) != 0 && errno == ENOENT
+        }
+        let hinted = files.filter { $0.alreadyFiledAt != nil }
+        let numbers = Set(hinted.map { file in file.alreadyFiledAt.flatMap { Self.suffixNumber($0, of: file.destinationPath) } ?? 0 })
+        if numbers.count == 1, let k = numbers.first, k >= 1,
+           files.filter({ $0.alreadyFiledAt == nil }).allSatisfy({ free(Self.named($0.destinationPath, k)) }) {
+            return k
+        }
+        for n in 1..<1000 where files.allSatisfy({ free(Self.named($0.destinationPath, n)) }) { return n }
+        throw UploadError.refused("Too many files are already called \(files[0].destinationPath).")
     }
 
     public func putChunk(uploadId: String, index: Int, data: Data, sha256: String, owner: String? = nil) throws -> UploadStatus {
@@ -294,7 +412,7 @@ public actor IngestReceiver {
     static var unknown: UploadError { .notFound("The base doesn't know that upload.") }
     /// Beginning (or starting over) an upload or batch someone else began.
     static var notYours: UploadError {
-        .refused("That file was begun from another device (or before this Mac was paired again), so it can't be carried on from here.")
+        .notYours("That file was begun from another device (or before this Mac was paired again), so it can't be carried on from here.")
     }
 
     private func owned(_ uploadId: String, by owner: String?) throws -> UploadState {
@@ -304,7 +422,8 @@ public actor IngestReceiver {
 
     // MARK: - Filing
 
-    /// Moves a checked copy to its place under the master. Never over anything: a taken name gets " 2", " 3"…
+    /// Moves a checked copy to its place under the master. Never over anything: a taken name gets " 2", " 3"… A file of
+    /// a recording goes under its recording's one number instead (`fileInRecording`).
     private func file(_ upload: inout UploadState) throws {
         let part = partURL(upload)
         try Self.fullSync(part)
@@ -312,6 +431,10 @@ public actor IngestReceiver {
         var candidate = wanted, attempt = 1
         // Its folder, walked from the master and made only once every folder already there is proved inside.
         let parent = try folder(Self.parent(of: wanted))
+        if let key = upload.request.bundleId, let files = upload.request.bundle, files.count > 1 {
+            try fileInRecording(&upload, part: part, parent: parent, key: key, files: files)
+            return
+        }
         while true {
             let target = parent.appendingPathComponent((candidate as NSString).lastPathComponent)
             upload.filingTo = candidate
@@ -331,6 +454,47 @@ public actor IngestReceiver {
             candidate = Self.numbered(wanted, attempt)
         }
         try markFiled(&upload, at: candidate)
+    }
+
+    /// Files one file of a recording under the recording's number, so every file of it shares one name pattern. A name
+    /// taken since the number was chosen: while nothing of the recording is filed under it yet, a new number is chosen
+    /// for all of it; once something is, this file is refused rather than filed apart (nothing is overwritten, and the
+    /// checked copy waits in staging).
+    private func fileInRecording(_ upload: inout UploadState, part: URL, parent: URL, key: String, files: [UploadCreateRequest.BundleFile]) throws {
+        let wanted = upload.request.destinationPath
+        for _ in 0..<4 {
+            guard var batch = try loadBatch(upload.request.batchId) else { throw UploadError.transient("The base lost its notes on this batch.") }
+            let n: Int
+            if let fixed = batch.bundleSuffix?[key] {
+                n = fixed
+            } else {
+                n = try chooseSuffix(files)
+                batch.bundleSuffix = (batch.bundleSuffix ?? [:]).merging([key: n]) { old, _ in old }
+                try save(batch)
+            }
+            let candidate = Self.named(wanted, n)
+            let target = parent.appendingPathComponent((candidate as NSString).lastPathComponent)
+            upload.filingTo = candidate
+            try save(upload)
+            if renamex_np(part.path, target.path, UInt32(RENAME_EXCL)) == 0 {
+                try? Self.fullSync(parent)
+                try markFiled(&upload, at: candidate)
+                return
+            }
+            let code = errno
+            upload.filingTo = nil
+            try save(upload)
+            guard code == EEXIST else {
+                throw UploadError.transient("The base couldn't file \(wanted) (\(String(cString: strerror(code)))).")
+            }
+            let names = Set(files.map { Self.named($0.destinationPath, n) })
+            guard !batch.files.values.contains(where: { names.contains($0.filedPath) }) else {
+                throw UploadError.refused("\((wanted as NSString).lastPathComponent) can't be filed beside the rest of its recording: \(candidate) was taken on the base meanwhile. Nothing was overwritten; the checked copy waits in .incoming/\(upload.request.batchId).")
+            }
+            batch.bundleSuffix?[key] = nil
+            try save(batch)
+        }
+        throw UploadError.transient("The base couldn't settle one name for \(wanted)'s recording; it will try again.")
     }
 
     private func markFiled(_ upload: inout UploadState, at path: String) throws {
@@ -420,6 +584,14 @@ public actor IngestReceiver {
     /// still in staging) is forgotten; one that may have happened is left for `finish`, which reads the file at its
     /// place back in full before it counts (its size proves nothing).
     private func recover(_ upload: inout UploadState) throws {
+        // A check of a copy already on the base was cut off: the file is sent as usual instead.
+        if upload.proving != nil {
+            upload.proving = nil
+            upload.problem = nil
+            upload.chunkHashes = upload.chunkHashes.map { _ in nil }
+            if upload.state == .checking { upload.state = .receiving }
+            try makePart(upload)
+        }
         if upload.state == .checking { upload.state = .receiving }
         if upload.filingTo != nil, upload.state == .receiving, Self.exists(partURL(upload)) {
             upload.filingTo = nil
@@ -550,6 +722,15 @@ public actor IngestReceiver {
         guard request.sha256.map(isHex) ?? true else { throw UploadError.refused("That file's SHA-256 isn't 64 hex characters.") }
         guard !request.sentPath.isEmpty, request.sentPath.count <= 1024, !request.sentPath.contains("\0"),
               request.fromDevice.count <= 200 else { throw UploadError.refused("That file's name or device is too long.") }
+        if let files = request.bundle {
+            let folder = parent(of: request.destinationPath)
+            guard let key = request.bundleId, !key.isEmpty, key.count <= 1024, !key.contains("\0"), (1...256).contains(files.count),
+                  files.allSatisfy({ isSafeRelative($0.destinationPath) && parent(of: $0.destinationPath) == folder }),
+                  files.contains(where: { $0.destinationPath == request.destinationPath }),
+                  Set(files.map(\.destinationPath)).count == files.count else {
+                throw UploadError.refused("That file's recording doesn't add up: its files must sit in one folder beside it.")
+            }
+        }
     }
 
     static func isHex(_ text: String) -> Bool {
@@ -716,6 +897,7 @@ extension IngestReceiver: UploadReceiving {
         case .notFound: "not_found"
         case .chunkRejected: "unprocessable"
         case .transient: "unavailable"
+        case .notYours: "not_yours"
         }
         return VaultError(status: upload.httpStatus, code: code, message: upload.errorDescription ?? "That didn't work.")
     }

@@ -30,12 +30,34 @@ public struct UploadCreateRequest: Codable, Equatable, Sendable {
     /// Start this file over: a copy that failed its final check is put aside (kept, never deleted) and the chunks
     /// are asked for again.
     public var restart: Bool
+    /// The recording (capture bundle) this file belongs to, when it has more than one file: the sender's bundle id and
+    /// every file of it in this batch. The base files them all under one name: when any one's name is taken, every one
+    /// gets the same " 2" (never just some), so a 360 recording's lens files stay a pair.
+    public var bundleId: String?
+    public var bundle: [BundleFile]?
+    /// Where an earlier batch already filed this very file (`UploadStatus.filedPath`), e.g. a trip begun before this
+    /// Mac was paired again. The base reads that file back in full; when it matches `sha256` it counts as filed there
+    /// and isn't sent or filed again. Otherwise it is sent as usual. Must be this file's own place or a numbered one.
+    public var alreadyFiledAt: String?
+
+    /// One file of a recording, as the base needs it to choose the recording's one name.
+    public struct BundleFile: Codable, Equatable, Sendable {
+        /// Under the master root, as planned.
+        public var destinationPath: String
+        /// As `UploadCreateRequest.alreadyFiledAt`, for that file.
+        public var alreadyFiledAt: String?
+        public init(destinationPath: String, alreadyFiledAt: String? = nil) {
+            self.destinationPath = destinationPath; self.alreadyFiledAt = alreadyFiledAt
+        }
+    }
 
     public init(uploadId: String, batchId: String, tripFolder: String, batchFiles: Int, fromDevice: String, sentPath: String,
-                destinationPath: String, bytes: Int64, chunkSize: Int, sha256: String? = nil, restart: Bool = false) {
+                destinationPath: String, bytes: Int64, chunkSize: Int, sha256: String? = nil, restart: Bool = false,
+                bundleId: String? = nil, bundle: [BundleFile]? = nil, alreadyFiledAt: String? = nil) {
         self.uploadId = uploadId; self.batchId = batchId; self.tripFolder = tripFolder; self.batchFiles = batchFiles
         self.fromDevice = fromDevice; self.sentPath = sentPath; self.destinationPath = destinationPath; self.bytes = bytes
         self.chunkSize = chunkSize; self.sha256 = sha256; self.restart = restart
+        self.bundleId = bundleId; self.bundle = bundle; self.alreadyFiledAt = alreadyFiledAt
     }
 }
 
@@ -90,10 +112,13 @@ public enum UploadError: LocalizedError, Equatable, Sendable {
     case chunkRejected(String)
     /// The network or the base, for now. Try again after a wait.
     case transient(String)
+    /// The upload, or its batch, was begun with another token (this Mac was paired again, or its pass was taken back):
+    /// it can't be carried on from here. Send the batch again as a new one. HTTP 409, code `not_yours`.
+    case notYours(String)
 
     public var errorDescription: String? {
         switch self {
-        case .refused(let why), .notFound(let why), .chunkRejected(let why), .transient(let why): why
+        case .refused(let why), .notFound(let why), .chunkRejected(let why), .transient(let why), .notYours(let why): why
         }
     }
 
@@ -103,6 +128,7 @@ public enum UploadError: LocalizedError, Equatable, Sendable {
         case .notFound: 404
         case .chunkRejected: 422
         case .transient: 503
+        case .notYours: 409
         }
     }
 }
@@ -231,9 +257,12 @@ public struct HTTPUploadEndpoint: UploadEndpoint {
         struct Problem: Decodable { let error: String; let message: String? }
         let problem = try? JSONDecoder().decode(Problem.self, from: data)
         let why = problem?.message ?? problem?.error ?? "The home base said \(code)."
+        if problem?.error == "not_yours" { throw UploadError.notYours(why) }
         switch code {
         case 400, 403, 409, 413: throw UploadError.refused(why)
-        case 401: throw UploadError.refused("The home base didn't accept this Mac's pass. Pair it again in Settings › Home base.")
+        // Not the file's fault: the trip waits (nothing is failed) until this Mac is paired again, then carries on, or
+        // is offered to be sent again if the base won't let the new pass carry it on.
+        case 401: throw UploadError.transient("The home base didn't accept this Mac's pass. Pair it again in Settings › Home base.")
         case 404: throw UploadError.notFound(why)
         case 422: throw UploadError.chunkRejected(why)
         default: throw UploadError.transient(why)

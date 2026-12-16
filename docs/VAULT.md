@@ -210,9 +210,25 @@ upload's copy (and hashed again) before the call returns. An upload and its batc
 (others are told it isn't there); folders under the master are walked from its real path and a link on the way is
 refused before anything is made; a move the base was cut off in the middle of counts only once the file at its place
 reads back with the checked SHA-256. **Safe to clear** (`ClearanceBook`) is asked per batch and dropped folder, and needs
-each trip file still at the size and date it had when it was hashed, and keeps only receipts the base signed (HMAC-SHA256
+each trip file still at the size and date it had when it was hashed, and it keeps only receipts the base signed (HMAC-SHA256
 over the receipt's canonical JSON with the uploading token's key, `ArrivalReceipt.signed`; the base signs every receipt
-it sends, a `LocalUploadEndpoint` with a key of its own). When a batch's receipt is written, `ArrivalFiling` (the
+it sends, a `LocalUploadEndpoint` with a key of its own).
+The page asks it through `TripCheck`: every recording
+found on the dropped folder *now* (`TripScan`: a walk and a `stat` per file, nothing read whole), each file judged in the
+newest batch of that folder that has it; a file in no batch is new (sent by dropping the folder again, as a new batch); a
+file not at the size and date it was hashed at is flagged, never safe; and the trip is clear (`allSafe`: "the cards can be
+cleared", Reveal in Finder) only when every recording found is Safe to clear and the folder holds nothing else that isn't
+sent (a package, a hidden file that isn't the Mac's own). It is asked again when the page appears, when the app becomes
+active, every 20 seconds while the page is open, and right before Reveal in Finder.
+
+A capture bundle is filed under **one number**: the sender names its files (`UploadCreateRequest.bundleId` and `bundle`),
+and the base picks, once and before the first is filed, the smallest number under which every one is free, so a taken
+name gives every file " 2" (never just some), and the receipt lists exactly where each went. `CaptureBundler` groups
+numbered 360 files (`VID_…_00_004 2.insv` with `LRV_…_11_004 2.lrv`). A batch begun with another token (this Mac paired
+again, or its pass taken back) answers `not_yours` (409); the queue marks it stranded in plain words and **Send Again**
+(`UploadQueue.sendAgain`) sends it as a new batch: each file that already arrived carries `alreadyFiledAt`, and the base
+reads that copy back in full and counts it if it matches, so nothing is sent or filed twice. A refused pass (401) makes the
+trip wait for pairing again rather than failing its files. When a batch's receipt is written, `ArrivalFiling` (the
 receiver's `onFiled`): a clip the library already has (by the filed file's `fg1-` fingerprint) gets its verified master
 `ClipLocation` and, the first time, its `sha256` from the receipt (through `JournalApplier.markArrived`, so a clip a
 mirror added on the road stops being the only copy and takes the filed file as its source); a 360 bundle's other files
@@ -337,10 +353,13 @@ The vault pages run on the real kit; made-up data only with `--vault-fixture` an
   `~/Movies/FindGood Fetched/`, checked by SHA-256, and records the speed; Drive is `rclone copyto` (copy only).
 - **Ingest › Send home** (`VaultIngestLive`): `CaptureBundler` → `IngestPlanner` → `UploadQueue` (HTTP to the paired
   base, or `LocalUploadEndpoint` into `HomeBase.shared.receiver()` on the base) → `ClearanceBook`; each recording's state
-  is `IngestBundleState.derive` over the kit's `ClearanceBook.status`, the one Safe to clear rule (same batch, exact
-  paths, every member's SHA-256 in the receipt, size and date on the card unchanged since hashing); the screen only adds
-  waiting, sending, paused, checking and problem from the jobs, and a card file changed or gone is never Safe to clear (asked
-  again whenever the queue changes or the trip is dropped again).
+  is `IngestBundleState.derive` over the kit's `TripCheck` (each recording on the folder now, by `ClearanceBook.status`
+  in its own batch: same batch, exact paths, every member's SHA-256 in the receipt, size and date on the card unchanged
+  since hashing); the screen only adds waiting, sending, paused, checking, not sent and problem from the jobs. A card file
+  changed or gone is never Safe to clear; the trip line "the cards can be cleared" and Reveal in Finder show only when
+  `TripCheck.allSafe`, otherwise the bar says why (`attention`). Dropping the folder again (or Send New) sends what's new on
+  it; Send Again resends a recording changed since it was sent (whole, beside the old copy) or a trip begun before pairing
+  again. A new pairing (the pass's fingerprint in `Destination.key`) remakes the queue.
   No base: the trip is listed and nothing is sent. A trip left sending when FindGood quit carries on at the next launch
   (`VaultIngestLive.resumeAtLaunch`) without Ingest being opened, when this Mac is the base (once it takes trips in) or
   is paired with one; the device id it is sent under is `VaultDevice.current()`.

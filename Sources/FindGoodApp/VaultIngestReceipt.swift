@@ -67,9 +67,10 @@ struct VaultReceiptPanel: View {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 18)).foregroundStyle(Tone.danger)
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Not sent").font(Palette.display(22)).foregroundStyle(Tone.danger)
+                    Text(bundle.sendsAgain ? "Not safe to clear" : "Not sent").font(Palette.display(22)).foregroundStyle(Tone.danger)
                     Text(why).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
-                    Button("Try Again") { model.service.retry(bundle: bundle.id) }.buttonStyle(.vault(.quiet, compact: true)).padding(.top, 2)
+                    Button(bundle.sendsAgain ? "Send Again" : "Try Again") { model.service.retry(bundle: bundle.id) }
+                        .buttonStyle(.vault(.quiet, compact: true)).padding(.top, 2)
                 }
             }
         default:
@@ -85,6 +86,7 @@ struct VaultReceiptPanel: View {
         case .arrived: "It's on the base. The receipt comes back once every file has been read back and matched; keep the cards until then."
         case .checking: "The base is reading it back to check it. Keep the cards until it says safe to clear."
         case .sending, .paused: "On its way. Keep the cards until it says safe to clear."
+        case .unsent: "New on the trip drive since the folder was dropped, so it hasn't been sent. Drop the folder again, or press Send New. Keep the cards until it says safe to clear."
         default: "Waiting its turn\(bundle.starred ? ", at the front of the queue" : ""). Keep the cards until it says safe to clear."
         }
     }

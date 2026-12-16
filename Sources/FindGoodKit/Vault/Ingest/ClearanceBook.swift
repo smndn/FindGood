@@ -131,7 +131,8 @@ public final class ClearanceBook: @unchecked Sendable {
         jobs.filter { $0.batchId == batchId && $0.bundleId == bundle.id }
     }
 
-    static func standard(_ path: String) -> String { URL(fileURLWithPath: path).standardizedFileURL.path }
+    /// A path as every Safe to clear comparison spells it (standardized).
+    public static func standard(_ path: String) -> String { URL(fileURLWithPath: path).standardizedFileURL.path }
 
     static func path(of member: CaptureBundle.Member, under sourceRoot: String) -> String {
         standard(URL(fileURLWithPath: sourceRoot, isDirectory: true).appendingPathComponent(member.relativePath).path)

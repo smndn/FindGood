@@ -50,6 +50,14 @@ public actor UploadQueue {
         public var receipt: ArrivalReceipt?
         /// Jobs to start over on the base (a copy that failed its final check is put aside there first).
         public var restart: Set<String>
+        /// Where the base filed each file that arrived (`UploadStatus.filedPath`), by job id.
+        public var filedAt: [String: String]?
+        /// Files an earlier batch of the same dropped folder already filed on the base, by job id: the base reads its
+        /// copy back instead of taking the bytes again (`UploadCreateRequest.alreadyFiledAt`).
+        public var proofs: [String: String]?
+        /// Why the base won't carry this batch on (it was begun before this Mac was paired again, or its pass was taken
+        /// back), in plain words. Its unfinished files wait as failed until it is sent again (`sendAgain`).
+        public var stranded: String?
     }
 
     public struct Snapshot: Equatable, Sendable {
@@ -81,11 +89,17 @@ public actor UploadQueue {
             public var hasReceipt: Bool
             /// "3 of 12 arrived".
             public var words: String
+            /// The recordings as planned for this batch (`ClearanceBook.status` takes them with this batch's id and
+            /// folder; two cards reuse names, so never another batch's).
+            public var bundles: [CaptureBundle]
+            /// As `Batch.stranded`.
+            public var stranded: String?
         }
 
         public var batches: [BatchSummary]
         /// Every job of every batch, in send order. `ClearanceBook.status(for:batchId:sourceRoot:jobs:)` takes these.
         public var jobs: [TransferJob]
+        /// Every batch's recordings, one after another (the same id can be in two batches: use `BatchSummary.bundles`).
         public var bundles: [CaptureBundle]
         public var activity: Activity
         /// The one line for the top of the page: "Paused", "Waiting for a better connection", "Sending 4 of 12"…
@@ -162,13 +176,115 @@ public actor UploadQueue {
     // MARK: - What the page calls
 
     /// Adds a planned trip (already in the queue: nothing changes).
-    public func add(_ plan: IngestPlan) throws {
+    ///
+    /// With `carryOver` (the trip dropped again), what an earlier batch of the same folder knows about a file is used:
+    /// its SHA-256 when the file is still at the size and date it was worked out at (it isn't read again), and, when it
+    /// already arrived, where the base filed it, so the base checks that copy instead of taking the bytes twice. Without
+    /// it (a recording sent again because it changed on the trip drive), every file is worked out and sent afresh.
+    public func add(_ plan: IngestPlan, carryOver: Bool = true) throws {
         guard !batches.contains(where: { $0.id == plan.batchId }) else { return }
+        var jobs = plan.jobs
+        var proofs: [String: String] = [:]
+        if carryOver {
+            let root = ClearanceBook.standard(plan.sourceRoot)
+            for index in jobs.indices {
+                let path = ClearanceBook.standard(jobs[index].sourcePath)
+                guard let (batch, old) = latestJob(at: path, root: root) else { continue }
+                if Self.hashStillGood(old), old.bytes == jobs[index].bytes {
+                    jobs[index].sha256 = old.sha256
+                    jobs[index].sourceModified = old.sourceModified
+                }
+                if old.state == .arrived { proofs[jobs[index].id] = Self.filedPath(old, in: batch) }
+            }
+            jobs = Self.provenFirst(jobs, proofs)
+        }
         batches.append(Batch(id: plan.batchId, trip: plan.trip, sourceRoot: plan.sourceRoot, created: plan.created,
-                             bundles: plan.bundles, jobs: plan.jobs, receipt: nil, restart: []))
+                             bundles: plan.bundles, jobs: jobs, receipt: nil, restart: [], proofs: proofs.isEmpty ? nil : proofs))
         try save()
         notify()
         kick()
+    }
+
+    /// Sends a batch again as a new one (new batch and upload ids), for a batch the base won't carry on (begun before
+    /// this Mac was paired again). Files that already arrived are checked on the base where they were filed, not sent
+    /// twice; the rest go as usual (a file still as it was when it was hashed isn't read again). Nothing is deleted
+    /// anywhere; the old batch leaves the queue. Returns the new batch's id.
+    @discardableResult
+    public func sendAgain(batchId: String) throws -> String? {
+        guard let b = batches.firstIndex(where: { $0.id == batchId }) else { return nil }
+        let old = batches[b]
+        if let current = currentJobId, old.jobs.contains(where: { $0.id == current }) { stopRunning() }
+        let newId = VaultID.make("bat")
+        var proofs: [String: String] = [:]
+        var jobs: [TransferJob] = []
+        for job in old.jobs {
+            var fresh = job
+            fresh.id = VaultID.make("xfr")
+            fresh.batchId = newId
+            fresh.chunksDone = []
+            fresh.state = paused ? .paused : .waiting
+            fresh.problem = nil
+            if job.state == .arrived {
+                proofs[fresh.id] = Self.filedPath(job, in: old)
+            } else if !Self.hashStillGood(job) {
+                fresh.sha256 = nil
+                fresh.sourceModified = nil
+                if let now = ClearanceBook.onDisk(job.sourcePath) { fresh.bytes = now.bytes }
+            }
+            jobs.append(fresh)
+        }
+        batches[b] = Batch(id: newId, trip: old.trip, sourceRoot: old.sourceRoot, created: Date(), bundles: old.bundles,
+                           jobs: Self.provenFirst(jobs, proofs), receipt: nil, restart: [], proofs: proofs.isEmpty ? nil : proofs)
+        failures = 0
+        if case .waitingForBase = activity { activity = .idle }
+        try save()
+        notify()
+        kick()
+        return newId
+    }
+
+    /// The newest job, in a batch of the dropped folder `root`, for the file at `path` (both standardized).
+    private func latestJob(at path: String, root: String) -> (Batch, TransferJob)? {
+        for batch in batches.reversed() where ClearanceBook.standard(batch.sourceRoot) == root {
+            if let job = batch.jobs.first(where: { ClearanceBook.standard($0.sourcePath) == path }) { return (batch, job) }
+        }
+        return nil
+    }
+
+    /// A job's SHA-256 still speaks for the file on the trip drive: the file is at the size and date it had when it was
+    /// worked out.
+    static func hashStillGood(_ job: TransferJob) -> Bool {
+        guard job.sha256 != nil, let at = job.sourceModified, let now = ClearanceBook.onDisk(job.sourcePath) else { return false }
+        return now.bytes == job.bytes && abs(now.modified - at) <= 0.000_001
+    }
+
+    /// Where the base filed an arrived job: as it said, else as its receipt says, else where it was meant to go (the
+    /// base checks the file there before it counts).
+    static func filedPath(_ job: TransferJob, in batch: Batch) -> String {
+        if let filed = batch.filedAt?[job.id] { return filed }
+        let root = batch.sourceRoot.hasSuffix("/") ? batch.sourceRoot : batch.sourceRoot + "/"
+        let sent = job.sourcePath.hasPrefix(root) ? String(job.sourcePath.dropFirst(root.count)) : (job.sourcePath as NSString).lastPathComponent
+        return batch.receipt?.files.first { $0.sentPath == sent }?.filedPath ?? job.destinationPath
+    }
+
+    /// Files the base already has go first, so each recording's one name on the base is settled from them.
+    static func provenFirst(_ jobs: [TransferJob], _ proofs: [String: String]) -> [TransferJob] {
+        proofs.isEmpty ? jobs : jobs.filter { proofs[$0.id] != nil } + jobs.filter { proofs[$0.id] == nil }
+    }
+
+    /// What the queue says about a batch begun before this Mac was paired again.
+    public static let strandedWords = "This trip was begun before this Mac was paired with the home base again (or its pass was taken back), so the base won't carry it on. Send it again: files already on the base are checked there, not sent twice."
+
+    /// The base won't carry this batch on: its unfinished files wait, failed, until it is sent again.
+    private func strand(_ batchId: String) {
+        guard let b = batches.firstIndex(where: { $0.id == batchId }) else { return }
+        batches[b].stranded = Self.strandedWords
+        for j in batches[b].jobs.indices where batches[b].jobs[j].state != .arrived {
+            batches[b].jobs[j].state = .failed
+            batches[b].jobs[j].problem = Self.strandedWords
+        }
+        try? save()
+        notify()
     }
 
     /// Begins (or carries on) sending, unless paused or waiting for a connection.
@@ -227,9 +343,11 @@ public actor UploadQueue {
     }
 
     /// Sends a failed file again. A file the base found different is worked out afresh from the trip drive and
-    /// started over there (its old copy is kept aside on the base).
+    /// started over there (its old copy is kept aside on the base). A file of a batch the base won't carry on sends the
+    /// whole batch again (`sendAgain`).
     public func retry(jobId: String) {
         guard let (b, j) = find(jobId), batches[b].jobs[j].state == .failed else { return }
+        if batches[b].stranded != nil { _ = try? sendAgain(batchId: batches[b].id); return }
         batches[b].jobs[j].state = .waiting
         batches[b].jobs[j].problem = nil
         batches[b].jobs[j].sha256 = nil
@@ -323,6 +441,9 @@ public actor UploadQueue {
             } catch let error as UploadError {
                 switch error {
                 case .refused(let why): fail(jobId, why)
+                case .notYours:
+                    // Begun with another token: this batch can't be carried on from here; it waits to be sent again.
+                    if let batch = job(jobId)?.batchId { strand(batch) }
                 case .notFound:
                     // The base lost its copy: begin the file again.
                     update(jobId) { $0.chunksDone = [] }
@@ -391,9 +512,14 @@ public actor UploadQueue {
         guard let sha = job.sha256 else { throw CancellationError() }
         try checkSource(job)
         guard let batch = batches.first(where: { $0.id == job.batchId }) else { throw CancellationError() }
+        // The recording it belongs to, so the base files every file of it under one name.
+        let siblings = batch.jobs.filter { $0.bundleId == job.bundleId }
+        let bundle = siblings.count > 1
+            ? siblings.map { UploadCreateRequest.BundleFile(destinationPath: $0.destinationPath, alreadyFiledAt: batch.proofs?[$0.id]) } : nil
         let request = UploadCreateRequest(uploadId: job.id, batchId: job.batchId, tripFolder: batch.trip.folder, batchFiles: batch.jobs.count,
                                           fromDevice: deviceId, sentPath: sentPath(job, batch), destinationPath: job.destinationPath,
-                                          bytes: job.bytes, chunkSize: job.chunkSize, sha256: sha, restart: batch.restart.contains(jobId))
+                                          bytes: job.bytes, chunkSize: job.chunkSize, sha256: sha, restart: batch.restart.contains(jobId),
+                                          bundleId: bundle == nil ? nil : job.bundleId, bundle: bundle, alreadyFiledAt: batch.proofs?[jobId])
         var status = try await endpoint.create(request)
         if request.restart, let b = batches.firstIndex(where: { $0.id == job.batchId }) { batches[b].restart.remove(jobId); try save() }
         var rounds = 0, polls = 0
@@ -525,24 +651,32 @@ public actor UploadQueue {
             job.problem = nil
             job.chunksDone = Array(0..<job.chunkCount)
         }
+        if let filed = status.filedPath, let (b, _) = find(jobId) {
+            batches[b].filedAt = (batches[b].filedAt ?? [:]).merging([jobId: filed]) { _, new in new }
+        }
         if let receipt = status.receipt { keep(receipt) }
         try? save()
         notify()
     }
 
     private func needsReceipt(_ batch: Batch) -> Bool {
-        batch.receipt == nil && !batch.jobs.isEmpty && batch.jobs.allSatisfy { $0.state == .arrived }
+        batch.receipt == nil && batch.stranded == nil && !batch.jobs.isEmpty && batch.jobs.allSatisfy { $0.state == .arrived }
     }
 
     /// Asks the base for a batch's receipt (after a file was left out, or the receipt didn't come with the last file).
+    /// A base that no longer answers for the batch (this Mac was paired again) leaves it to be sent again.
     private func fetchReceipt(_ batchId: String) async {
         guard let batch = batches.first(where: { $0.id == batchId }), let job = batch.jobs.last(where: { $0.state == .arrived }),
               let sha = job.sha256 else { return }
-        if let status = try? await endpoint.finish(uploadId: job.id, .init(sha256: sha, batchFiles: batch.jobs.count)),
-           let receipt = status.receipt {
-            keep(receipt)
-            try? save()
-        }
+        do {
+            let status = try await endpoint.finish(uploadId: job.id, .init(sha256: sha, batchFiles: batch.jobs.count))
+            if let receipt = status.receipt {
+                keep(receipt)
+                try? save()
+            }
+        } catch UploadError.notFound, UploadError.notYours {
+            strand(batchId)
+        } catch {}
     }
 
     /// Keeps a receipt only when the base signed it with this endpoint's key (`ClearanceBook.add`): anything else (a
@@ -564,7 +698,7 @@ public actor UploadQueue {
     // MARK: - State
 
     private func nextJobId() -> String? {
-        for batch in batches {
+        for batch in batches where batch.stranded == nil {
             if let job = batch.jobs.first(where: { ![.arrived, .failed].contains($0.state) }) { return job.id }
         }
         return nil
@@ -612,9 +746,10 @@ public actor UploadQueue {
             var words = "\(arrived) of \(batch.jobs.count) arrived"
             if failed > 0 { words += " · \(failed) \(failed == 1 ? "needs" : "need") a look" }
             if arrived == batch.jobs.count, !batch.jobs.isEmpty { words += batch.receipt == nil ? " · waiting for the receipt" : " · receipt in" }
+            if batch.stranded != nil { words += " · begun before pairing again: send it again" }
             summaries.append(.init(id: batch.id, trip: batch.trip, sourceRoot: batch.sourceRoot, filesTotal: batch.jobs.count,
                                    filesArrived: arrived, filesFailed: failed, bytesTotal: total, bytesSent: sent,
-                                   hasReceipt: batch.receipt != nil, words: words))
+                                   hasReceipt: batch.receipt != nil, words: words, bundles: batch.bundles, stranded: batch.stranded))
             sentAll += sent; totalAll += total; arrivedAll += arrived; filesAll += batch.jobs.count; failedAll += failed
         }
         let speed = meter.bytesPerSecond

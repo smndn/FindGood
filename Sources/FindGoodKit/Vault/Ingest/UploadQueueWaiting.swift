@@ -7,7 +7,7 @@ extension UploadQueue {
     public static func hasUnfinishedWork(at stateURL: URL = UploadQueue.defaultStateURL) -> Bool {
         guard let data = try? Data(contentsOf: stateURL), let saved = try? IngestWire.decoder.decode(Saved.self, from: data) else { return false }
         return saved.batches.contains { batch in
-            guard batch.receipt == nil, !batch.jobs.isEmpty else { return false }
+            guard batch.receipt == nil, batch.stranded == nil, !batch.jobs.isEmpty else { return false }
             return batch.jobs.allSatisfy { $0.state == .arrived } || batch.jobs.contains { $0.state != .arrived && $0.state != .failed }
         }
     }

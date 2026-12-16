@@ -62,7 +62,7 @@ struct VaultTransferBar: View {
         switch transfer.phase {
         case .sending: Tone.blue
         case .paused, .idle, .noBase: Tone.muted
-        case .waitingForConnection: Tone.amber
+        case .waitingForConnection, .attention: Tone.amber
         case .done: Tone.keep
         }
     }
@@ -71,7 +71,7 @@ struct VaultTransferBar: View {
         switch transfer.phase {
         case .done: Tone.keep
         case .paused, .noBase: Tone.muted.opacity(0.7)
-        case .waitingForConnection: Tone.amber
+        case .waitingForConnection, .attention: Tone.amber
         default: Tone.blue
         }
     }
@@ -84,6 +84,7 @@ struct VaultTransferBar: View {
         case .paused: return "Paused"
         case .waitingForConnection: return "Waiting for a better connection"
         case .done: return "Every recording arrived" + (transfer.base.map { " at \($0)" } ?? "")
+        case .attention: return "Not all safe to clear yet"
         case .noBase: return "Not connected to a home base"
         }
     }
@@ -103,6 +104,8 @@ struct VaultTransferBar: View {
             return [why, "Trying again every few minutes, on its own."].compactMap { $0 }.joined(separator: " ")
         case .done:
             return "Matched file by file. Safe to clear the cards."
+        case .attention(let why):
+            return why
         case .noBase:
             return "Pair this Mac with your home base in Settings › Home base, then it sends on its own."
         case .idle:
@@ -112,7 +115,12 @@ struct VaultTransferBar: View {
 }
 
 extension IngestTransfer.Phase {
-    var isWaiting: Bool { if case .waitingForConnection = self { true } else { false } }
+    var isWaiting: Bool {
+        switch self {
+        case .waitingForConnection, .attention: true
+        default: false
+        }
+    }
 }
 
 /// The optional speed limit, for sharing a slow connection.

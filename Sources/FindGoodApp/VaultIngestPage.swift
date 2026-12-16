@@ -78,7 +78,17 @@ struct VaultIngestPage: View {
             model.togglePause()
             return .handled
         }
-        .onAppear { focused = true }
+        .onAppear { focused = true; model.refresh() }
+        // Safe to clear is asked again whenever the page could be looked at: it appears, the app comes back to the front,
+        // and every little while it is open (sizes and dates only, nothing is read whole).
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in model.refresh() }
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: VaultIngestModel.recheckEvery)
+                guard !Task.isCancelled else { break }
+                model.refresh()
+            }
+        }
     }
 
     private func settings(_ tab: String) {
@@ -294,9 +304,10 @@ struct VaultTripHeader: View {
         .onChange(of: trip.name) { name = trip.name }
     }
 
-    /// "Safe to clear: 188 of 220".
+    /// "Safe to clear: 188 of 220". "The cards can be cleared" and Reveal in Finder only when the kit says every recording
+    /// on the folder now is Safe to clear (`IngestTrip.clearable`); Reveal asks it again first.
     private var clearance: some View {
-        let all = trip.safe == trip.count
+        let all = trip.clearable
         return VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 6) {
                 if all { Image(systemName: "checkmark.circle.fill").foregroundStyle(Tone.keep).font(.system(size: 11)) }
@@ -309,14 +320,22 @@ struct VaultTripHeader: View {
             Meter(fraction: Double(trip.safe) / Double(max(1, trip.count)), tint: Tone.keep, height: 5)
                 .frame(width: 250)
                 .accessibilityLabel("Safe to clear")
-            Text(trip.notYet ?? "Every recording arrived and matched. The cards can be cleared.")
+            Text(all ? "Every recording arrived and matched. The cards can be cleared."
+                     : trip.notYet ?? trip.note ?? "Not every recording here is safe to clear yet. Keep the cards.")
                 .font(.system(size: 11)).foregroundStyle(Tone.muted)
                 .frame(width: 250, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
-                Button { model.reveal() } label: { Label("Reveal in Finder", systemImage: "folder") }
-                    .buttonStyle(.vault(all ? .keep : .quiet, compact: true))
-                    .help("Shows the trip folder on the trip SSD")
+                if all {
+                    Button { Task { await model.reveal() } } label: { Label("Reveal in Finder", systemImage: "folder") }
+                        .buttonStyle(.vault(.keep, compact: true))
+                        .help("Checks once more, then shows the trip folder on the trip SSD")
+                }
+                if trip.unsent > 0 {
+                    Button(trip.unsent == 1 ? "Send 1 New" : "Send \(trip.unsent) New") { model.sendNew() }
+                        .buttonStyle(.vault(.blue, compact: true))
+                        .help("New on the trip drive since the folder was dropped: send it home")
+                }
                 Button("Another Trip…") { model.chooseFolder() }
                     .buttonStyle(.vault(.quiet, compact: true))
             }
@@ -368,6 +387,7 @@ struct VaultBundleList: View {
         func rank(_ b: IngestBundle) -> Int {
             switch b.state {
             case .problem: 0
+            case .unsent: 1
             case .sending, .paused, .checking: 1
             case .waiting: b.starred ? 2 : 4
             case .arrived: 3
@@ -453,7 +473,8 @@ struct VaultBundleRow: View {
             }
             Spacer(minLength: 8)
             if case .problem = bundle.state {
-                Button("Try Again") { model.service.retry(bundle: bundle.id) }.buttonStyle(.vault(.quiet, compact: true))
+                Button(bundle.sendsAgain ? "Send Again" : "Try Again") { model.service.retry(bundle: bundle.id) }
+                    .buttonStyle(.vault(.quiet, compact: true))
             }
             Text(VaultWords.size(bundle.bytes)).font(Palette.mono(11)).foregroundStyle(Tone.muted).frame(width: 70, alignment: .trailing)
             StateChip(state: bundle.state).frame(width: 118, alignment: .leading)
