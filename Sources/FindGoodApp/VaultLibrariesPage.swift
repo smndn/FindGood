@@ -67,7 +67,7 @@ struct VaultLibrariesPage: View {
         let off = Set(model.libraries.flatMap(\.locations).filter { !$0.online && $0.holds != .notSetUp }.map(\.location.name))
         let n = model.libraries.count
         if n == 0 { return "Nothing set up yet" }
-        var parts = ["\(n) \(n == 1 ? "library" : "libraries")", "\(VaultWords.count(clips)) clips"]
+        var parts = ["\(n) \(n == 1 ? "library" : "libraries")", "\(LibraryWords.count(clips)) clips"]
         parts.append(off.isEmpty ? "Every drive connected" : off.sorted().joined(separator: " and ") + (off.count == 1 ? " is off" : " are off"))
         return parts.joined(separator: "  ·  ")
     }
@@ -148,13 +148,13 @@ struct VaultLibraryCard: View {
         if let total = library.total, total.count > 0 {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .firstTextBaseline, spacing: 26) {
-                    stat(VaultWords.count(total.count), library.kind.items(total.count), tone)
+                    stat(LibraryWords.count(total.count), library.kind.items(total.count), tone)
                     if let seconds = total.seconds, seconds > 0 {
-                        let words = VaultWords.hours(seconds).split(separator: " ")
+                        let words = LibraryWords.hours(seconds).split(separator: " ")
                         stat(String(words[0]), String(words.dropFirst().joined(separator: " ")), tone)
                     }
                     if let bytes = total.bytes, bytes > 0 {
-                        let words = VaultWords.size(bytes).split(separator: " ")
+                        let words = LibraryWords.size(bytes).split(separator: " ")
                         stat(String(words[0]), String(words[1]), tone)
                     }
                 }
@@ -183,11 +183,11 @@ struct VaultLibraryCard: View {
     private var extraLines: [String] {
         var lines: [String] = []
         if let kept = library.kept {
-            lines.append(([VaultWords.count(kept.count) + " kept"] + [kept.seconds.map(VaultWords.hours), kept.bytes.map(VaultWords.size)].compactMap { $0 })
+            lines.append(([LibraryWords.count(kept.count) + " kept"] + [kept.seconds.map(LibraryWords.hours), kept.bytes.map(LibraryWords.size)].compactMap { $0 })
                 .joined(separator: ", "))
         }
         if let r = library.recordings360 {
-            lines.append(VaultWords.count(r.count) + " 360° recordings" + (r.bytes.map { ", " + VaultWords.size($0) } ?? ""))
+            lines.append(LibraryWords.count(r.count) + " 360° recordings" + (r.bytes.map { ", " + LibraryWords.size($0) } ?? ""))
         }
         return lines
     }
@@ -322,8 +322,8 @@ struct VaultLibrariesLocationsSheet: View {
         case .notSetUp: return "Not set up on this Mac yet. Set Google Drive up in Settings, and backing up starts overnight."
         case _ where !summary.online: return summary.location.kind == .volume ? "Switched off right now." : "Can't be reached right now."
         case .everything: return "Every original. FindGood only ever adds files here; nothing is moved or deleted."
-        case .bytes(let bytes): return "\(VaultWords.size(bytes)) of the clips you keep, and the whole catalogue."
-        case .backup(let done, let total): return "\(VaultWords.size(done)) of \(VaultWords.size(total)) backed up so far. Google allows 750 GB a day."
+        case .bytes(let bytes): return "\(LibraryWords.size(bytes)) of the clips you keep, and the whole catalogue."
+        case .backup(let done, let total): return "\(LibraryWords.size(done)) of \(LibraryWords.size(total)) backed up so far. Google allows 750 GB a day."
         case .readOnly: return "Searched where it is. Nothing is copied here unless you take a clip."
         }
     }
@@ -341,7 +341,7 @@ struct VaultLibrariesMeter: View {
                 }
             }
             .frame(height: 4)
-            .accessibilityLabel("\(VaultWords.percent(share)) done")
+            .accessibilityLabel("\(LibraryWords.percent(share)) done")
         }
     }
 }

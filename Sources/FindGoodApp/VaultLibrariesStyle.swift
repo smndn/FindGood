@@ -117,7 +117,7 @@ struct VaultLocationPill: View {
         case (_, .notSetUp): "Google Drive isn't set up on this Mac yet."
         case (.master, _): summary.online ? "The master copy: every original. FindGood only ever adds files here." : "The master copy, switched off right now."
         case (.mirror, _): "A travel copy: the whole catalogue, and the files you chose to carry."
-        case (.backup, .backup(let done, let total)): "Backed up so far: \(VaultWords.size(done)) of \(VaultWords.size(total)). Google allows 750 GB a day."
+        case (.backup, .backup(let done, let total)): "Backed up so far: \(LibraryWords.size(done)) of \(LibraryWords.size(total)). Google allows 750 GB a day."
         default: summary.pillText
         }
     }

@@ -144,16 +144,16 @@ final class VaultLibrariesSnapshotTests: XCTestCase {
     // MARK: Words
 
     func testWords() {
-        XCTAssertEqual(VaultWords.size(9_700_000_000_000), "9.7 TB")
-        XCTAssertEqual(VaultWords.size(148_000_000_000), "148 GB")
-        XCTAssertEqual(VaultWords.hours(403 * 3600), "403 hours")
-        XCTAssertEqual(VaultWords.time(5), "5 s")
-        XCTAssertEqual(VaultWords.time(40), "about 40 s")
-        XCTAssertEqual(VaultWords.time(125), "about 2 min")
+        XCTAssertEqual(LibraryWords.size(9_700_000_000_000), "9.7 TB")
+        XCTAssertEqual(LibraryWords.size(148_000_000_000), "148 GB")
+        XCTAssertEqual(LibraryWords.hours(403 * 3600), "403 hours")
+        XCTAssertEqual(LibraryWords.time(5), "5 s")
+        XCTAssertEqual(LibraryWords.time(40), "about 40 s")
+        XCTAssertEqual(LibraryWords.time(125), "about 2 min")
         let section = VaultRoute(kind: .base, locationId: "loc_studio", address: "", canSendSection: true, bytes: 1, estimatedSeconds: 5)
-        XCTAssertEqual(VaultWords.route(section, name: "Studio", section: 12...31), "Just 0:12–0:31 from the Studio")
+        XCTAssertEqual(LibraryWords.route(section, name: "Studio", section: 12...31), "Just 0:12–0:31 from the Studio")
         let drive = VaultRoute(kind: .drive, locationId: "loc_gdrive", address: "", canSendSection: false, bytes: 1, estimatedSeconds: 40)
-        XCTAssertEqual(VaultWords.route(drive, name: "Google Drive", section: 12...31), "From Google Drive")
+        XCTAssertEqual(LibraryWords.route(drive, name: "Google Drive", section: 12...31), "From Google Drive")
 
         let fixture = VaultLibrariesFixture(raidOnline: false)
         let broll = fixture.libraries[0]

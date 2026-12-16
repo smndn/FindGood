@@ -112,7 +112,7 @@ struct VaultClipWhere: View {
 
     private func routeRow(_ route: VaultRoute, fastest: Bool, _ found: VaultClipWhereabouts, _ tone: VaultTone) -> some View {
         let name = found.names[route.locationId] ?? route.locationId
-        let words = VaultWords.route(route, name: name, section: route.canSendSection ? found.section : nil)
+        let words = LibraryWords.route(route, name: name, section: route.canSendSection ? found.section : nil)
         let busy = model.getting == record.id
         return Button {
             Task { await model.get(route, clipId: record.id) }
@@ -124,12 +124,12 @@ struct VaultClipWhere: View {
                         .lineLimit(2).fixedSize(horizontal: false, vertical: true)
                     HStack(spacing: 5) {
                         if fastest { Text("FASTEST").font(Palette.mono(8.5)).tracking(1).foregroundStyle(tone.accent) }
-                        Text(VaultWords.size(route.bytes) + (route.canSendSection && found.section != nil ? " · just that stretch" : " · the whole clip"))
+                        Text(LibraryWords.size(route.bytes) + (route.canSendSection && found.section != nil ? " · just that stretch" : " · the whole clip"))
                             .font(.system(size: 10.5)).foregroundStyle(tone.faint)
                     }
                 }
                 Spacer(minLength: 6)
-                Text(VaultWords.time(route.estimatedSeconds)).font(.system(size: 12, weight: .medium)).monospacedDigit()
+                Text(LibraryWords.time(route.estimatedSeconds)).font(.system(size: 12, weight: .medium)).monospacedDigit()
                     .foregroundStyle(fastest ? tone.ink : tone.muted)
                     .frame(minWidth: 64, alignment: .trailing)
             }
@@ -140,7 +140,7 @@ struct VaultClipWhere: View {
         .buttonStyle(.plain)
         .disabled(busy)
         .help(route.kind == .drive ? "Google Drive sends whole files." : route.canSendSection ? "The Studio cuts out just this stretch and sends it." : "")
-        .accessibilityLabel("\(words), \(VaultWords.time(route.estimatedSeconds))" + (fastest ? ", fastest" : ""))
+        .accessibilityLabel("\(words), \(LibraryWords.time(route.estimatedSeconds))" + (fastest ? ", fastest" : ""))
     }
 
     private func symbol(_ route: VaultRoute) -> String {

@@ -208,7 +208,7 @@ struct VaultLibrariesBriefSheet: View {
             VStack(alignment: .leading, spacing: 14) {
                 VaultLibrariesBriefEditor(editing: $editing, canRefine: model.source.canRefine, refine: refine, refining: refining)
                 if changed && clips > 0 {
-                    VaultNote(symbol: "arrow.clockwise", text: "Saving this means FindGood reads all \(VaultWords.count(clips)) clips again, a few at a time. Search keeps working meanwhile, and the new filters fill in as it goes.", caution: true)
+                    VaultNote(symbol: "arrow.clockwise", text: "Saving this means FindGood reads all \(LibraryWords.count(clips)) clips again, a few at a time. Search keeps working meanwhile, and the new filters fill in as it goes.", caution: true)
                 }
             }
         } actions: {

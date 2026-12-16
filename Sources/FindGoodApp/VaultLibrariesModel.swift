@@ -126,8 +126,8 @@ struct VaultLocationSummary: Identifiable, Equatable {
         if !online { return "\(name) · can't reach" }
         switch holds {
         case .everything: return "\(name) · master"
-        case .bytes(let bytes): return "\(name) · \(VaultWords.size(bytes)) here"
-        case .backup: return "\(name) · \(VaultWords.percent(share ?? 0)) backed up"
+        case .bytes(let bytes): return "\(name) · \(LibraryWords.size(bytes)) here"
+        case .backup: return "\(name) · \(LibraryWords.percent(share ?? 0)) backed up"
         case .readOnly: return "\(name) · read only"
         case .notSetUp: return name
         }
@@ -288,7 +288,7 @@ final class VaultLibrariesModel: ObservableObject {
 }
 
 /// Numbers and routes in Simon's words.
-enum VaultWords {
+enum LibraryWords {
     /// "9.7 TB", "148 GB", "1.9 TB": decimal, one place under 10.
     static func size(_ bytes: Int64) -> String {
         let units: [(Double, String)] = [(1e12, "TB"), (1e9, "GB"), (1e6, "MB"), (1e3, "KB")]
