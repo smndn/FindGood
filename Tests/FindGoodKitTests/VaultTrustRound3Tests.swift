@@ -422,6 +422,22 @@ final class VaultTrustRound3Tests: XCTestCase {
         XCTAssertEqual(near, 200, "four minutes off is within the window")
     }
 
+    /// The signature covers the query exactly as it goes on the wire, encoded characters and all.
+    func testASignedRequestWithAQueryThatNeedsEncodingChecks() async throws {
+        let (_, realBase, tokens) = try await makeBase()
+        let mac = try await pairedMac(base: realBase, tokens: tokens)
+        let client = VaultClient(base: realBase, token: mac.token, pinnedBaseId: mac.baseId, session: session)
+        _ = try await client.facets(library: "B-roll")
+        for name in ["Flight Formula B-roll", "a+b&c=d/é?", "100%"] {
+            do {
+                _ = try await client.facets(library: name)
+            } catch let error as VaultError {
+                XCTAssertNotEqual(error.status, 401, "\(name): \(error.message)")
+            }
+        }
+        _ = try await client.changes(since: 0, limit: 10, library: "B-roll", detail: true)
+    }
+
     func testABodyThatIsntTheOneSignedIsRefused() async throws {
         let (_, realBase, tokens) = try await makeBase()
         let (secret, token) = try tokens.add(name: "Laptop", scopes: [.read, .suggest], kind: .device)

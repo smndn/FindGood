@@ -71,4 +71,38 @@ final class VaultTrustRound3AppTests: XCTestCase {
         let other = try await link.pair(address: "127.0.0.1:\(otherPort)", code: try otherTokens.makePairCode(scopes: [.read, .intake]), deviceName: "Laptop")
         XCTAssertEqual(other.baseId, "loc_impostorbasezzzzzzzzzzz")
     }
+
+    /// A pairing from before bases said their id is pinned to the id the first good hello proves (F14).
+    func testAPairingWithoutABaseIdIsPinnedByTheFirstGoodHello() async throws {
+        let (tokens, port) = try await base("Studio", id: "loc_studiobasezzzzzzzzzzzzzz")
+        let name = "findgood.trust3-tests.\(UUID().uuidString)"
+        suites.append(name)
+        let defaults = UserDefaults(suiteName: name)!
+        let secrets = VaultMemorySecrets()
+        let first = VaultLink(defaults: defaults, secrets: secrets)
+        var paired = try await first.pair(address: "127.0.0.1:\(port)", code: try tokens.makePairCode(scopes: [.read]), deviceName: "Laptop")
+        paired.baseId = nil
+        defaults.set(try JSONEncoder().encode(paired), forKey: VaultLink.baseKey)
+
+        let older = VaultLink(defaults: defaults, secrets: secrets)
+        XCTAssertNil(older.base?.baseId)
+        let up = await older.check()
+        XCTAssertTrue(up)
+        XCTAssertEqual(older.base?.baseId, "loc_studiobasezzzzzzzzzzzzzz")
+        XCTAssertEqual(VaultLink(defaults: defaults, secrets: secrets).base?.baseId, "loc_studiobasezzzzzzzzzzzzzz", "kept")
+    }
+
+    /// The app's receipts are sealed with this Mac's own key: another key (another Mac, or anything without the
+    /// Keychain item) reads none of them back.
+    func testTheAppsReceiptBookUsesThisMacsOwnKey() throws {
+        let folder = temp.appendingPathComponent("receipts", isDirectory: true)
+        let link = link()
+        let pass = VaultTrust.key(token: "fgt_laptop")
+        let receipt = ArrivalReceipt(batchId: "bat_one", libraryId: "lib_x", locationId: "loc_x", fromDevice: "dev_laptop",
+                                     files: [.init(sentPath: "a.mov", filedPath: "MAY-26/a.mov", bytes: 1, sha256: String(repeating: "a", count: 64))],
+                                     verifiedAt: Date())
+        try link.clearanceBook(folder: folder).add(receipt.signed(key: pass), key: pass)
+        XCTAssertNotNil(link.clearanceBook(folder: folder).receipt(batchId: "bat_one"))
+        XCTAssertNil(self.link().clearanceBook(folder: folder).receipt(batchId: "bat_one"))
+    }
 }
