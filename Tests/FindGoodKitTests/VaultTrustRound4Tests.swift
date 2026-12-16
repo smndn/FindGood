@@ -610,6 +610,38 @@ final class VaultTrustRound4Tests: XCTestCase {
         XCTAssertNotNil(ClearanceBook(folder: folder, key: bookKey).receipt(batchId: "bat_two"), "the receipt that came meanwhile wasn't sealed and kept")
     }
 
+    // MARK: L5. A receipt's signature covers one fixed text, not whatever JSONEncoder writes
+
+    /// The bytes pinned (and the signature under a fixed key, worked out separately in Python): keys in byte order, files
+    /// sorted by sent path, integers and whole seconds, strings escaped only where JSON must be, `/` and non-ASCII as
+    /// UTF-8. A field a newer base adds doesn't change it.
+    func testTheReceiptsSignedTextIsPinned() throws {
+        let e = "\u{00E9}", plane = "\u{1F6EB}"
+        let receipt = ArrivalReceipt(batchId: "bat_one", libraryId: "lib_x", locationId: "loc_raid", fromDevice: "dev_laptop", files: [
+            .init(sentPath: "iPhone/Caf\(e) \"one\"\\\n\t\u{01}\(plane).MOV", filedPath: "MAY-26/BOM-KUL/iPhone/Caf\(e) \"one\".MOV", bytes: 7,
+                  sha256: String(repeating: "b", count: 64)),
+            .init(sentPath: "DCIM/100X4/VID_0001.mov", filedPath: "MAY-26/BOM-KUL/X4/VID_0001.mov", bytes: 42, sha256: String(repeating: "a", count: 64)),
+        ], verifiedAt: Date(timeIntervalSince1970: 1_790_000_000.75))
+        let expected = #"{"batchId":"bat_one","files":[{"bytes":42,"filedPath":"MAY-26/BOM-KUL/X4/VID_0001.mov","sentPath":"DCIM/100X4/VID_0001.mov","sha256":""#
+            + String(repeating: "a", count: 64) + #""},{"bytes":7,"filedPath":"MAY-26/BOM-KUL/iPhone/Caf"# + e + #" \"one\".MOV","sentPath":"iPhone/Caf"# + e
+            + #" \"one\"\\\n\t\u0001"# + plane + #".MOV","sha256":""# + String(repeating: "b", count: 64)
+            + #""}],"fromDevice":"dev_laptop","libraryId":"lib_x","locationId":"loc_raid","schema":"findgood.arrival.v1","verifiedAt":1790000000}"#
+        XCTAssertEqual(String(decoding: receipt.canonicalData(), as: UTF8.self), expected)
+        XCTAssertEqual(receipt.canonicalData(), Data(expected.utf8))
+        let key = Data(repeating: 1, count: 32)
+        let signed = receipt.signed(key: key)
+        XCTAssertEqual(signed.signature, "f78e43d4c18a393e1e89e2d0fa4ac81f3bbe94faa538b64a8a89d85a61003a9b")
+
+        // As a newer base would send it, with a field this Mac doesn't know: it still checks.
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: IngestWire.encoder.encode(signed)) as? [String: Any])
+        json["arrivedBy"] = "Studio"
+        var files = try XCTUnwrap(json["files"] as? [[String: Any]])
+        files[0]["thumbnail"] = "x.jpg"
+        json["files"] = files
+        let read = try IngestWire.decoder.decode(ArrivalReceipt.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertTrue(read.signatureChecks(key: key))
+    }
+
     // MARK: L2. A relay's words never reach the page as the base's
 
     /// The reviewer's R6: after a proved hello, a relay answers 401 with its own "pair this Mac again now". FindGood shows

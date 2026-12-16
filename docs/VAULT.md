@@ -211,7 +211,8 @@ upload's copy (and hashed again) before the call returns. An upload and its batc
 refused before anything is made; a move the base was cut off in the middle of counts only once the file at its place
 reads back with the checked SHA-256. **Safe to clear** (`ClearanceBook`) is asked per batch and dropped folder, and needs
 each trip file still at the size and date it had when it was hashed, and it keeps only receipts the base signed (HMAC-SHA256
-over the receipt's canonical JSON with the uploading token's key, `ArrivalReceipt.signed`; the base signs every receipt
+over the receipt's canonical JSON, written by hand so it never depends on `JSONEncoder`: keys in byte order, files by sent
+path, whole numbers and seconds, strings escaped only where JSON must be; with the uploading token's key, `ArrivalReceipt.signed`; the base signs every receipt
 it sends, a `LocalUploadEndpoint` with a key of its own). What it keeps on disk it seals with its own key (the app's is in
 the Keychain, `VaultLink.clearanceBook`), and at launch it reads back only receipts whose seal checks: a receipt file put
 in `Application Support/FindGood/ingest/receipts` by anything else never counts. A bare receipt from before the seal

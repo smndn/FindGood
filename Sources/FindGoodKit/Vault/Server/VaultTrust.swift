@@ -119,20 +119,43 @@ public enum VaultTrust {
 // MARK: - Signed receipts
 
 extension ArrivalReceipt {
-    /// What a receipt's signature covers, the same on both sides: its fields as JSON with sorted keys and no spaces, its
-    /// files in order of their sent path, `verifiedAt` in whole seconds since 1970, and no signature.
+    /// What a receipt's signature covers, the same on both sides whatever Foundation's `JSONEncoder` does: a fixed set of
+    /// fields written out by hand as JSON with no spaces, keys in byte order
+    /// (`batchId, files, fromDevice, libraryId, locationId, schema, verifiedAt`; each file's
+    /// `bytes, filedPath, sentPath, sha256`), files in order of their sent path then filed path (by UTF-8 bytes), numbers
+    /// as plain decimal integers, `verifiedAt` as whole seconds since 1970, and strings escaped only where JSON must be
+    /// (`\"`, `\\`, `\b \f \n \r \t`, other controls as `\u00xx`; everything else, `/` and non-ASCII included, as its
+    /// UTF-8). No signature. A field a newer base adds isn't covered, so it can't make an older Mac's check fail.
     public func canonicalData() -> Data {
-        struct Canonical: Encodable {
-            var schema: String, batchId: String, libraryId: String, locationId: String, fromDevice: String
-            var files: [File]
-            var verifiedAt: Int64
+        func string(_ text: String) -> String {
+            var out = "\""
+            for scalar in text.unicodeScalars {
+                switch scalar {
+                case "\"": out += "\\\""
+                case "\\": out += "\\\\"
+                case "\u{08}": out += "\\b"
+                case "\u{0C}": out += "\\f"
+                case "\n": out += "\\n"
+                case "\r": out += "\\r"
+                case "\t": out += "\\t"
+                case _ where scalar.value < 0x20: out += String(format: "\\u%04x", scalar.value)
+                default: out.unicodeScalars.append(scalar)
+                }
+            }
+            return out + "\""
         }
-        let canonical = Canonical(schema: schema, batchId: batchId, libraryId: libraryId, locationId: locationId, fromDevice: fromDevice,
-                                  files: files.sorted { ($0.sentPath, $0.filedPath) < ($1.sentPath, $1.filedPath) },
-                                  verifiedAt: Int64(verifiedAt.timeIntervalSince1970.rounded(.down)))
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        return (try? encoder.encode(canonical)) ?? Data()
+        let sorted = files.sorted { a, b in
+            let (sa, sb) = (Array(a.sentPath.utf8), Array(b.sentPath.utf8))
+            if sa != sb { return sa.lexicographicallyPrecedes(sb) }
+            return Array(a.filedPath.utf8).lexicographicallyPrecedes(Array(b.filedPath.utf8))
+        }
+        let fileText = sorted.map { file in
+            "{\"bytes\":\(file.bytes),\"filedPath\":\(string(file.filedPath)),\"sentPath\":\(string(file.sentPath)),\"sha256\":\(string(file.sha256))}"
+        }.joined(separator: ",")
+        let seconds = Int64(verifiedAt.timeIntervalSince1970.rounded(.down))
+        let text = "{\"batchId\":\(string(batchId)),\"files\":[\(fileText)],\"fromDevice\":\(string(fromDevice)),\"libraryId\":\(string(libraryId)),"
+            + "\"locationId\":\(string(locationId)),\"schema\":\(string(schema)),\"verifiedAt\":\(seconds)}"
+        return Data(text.utf8)
     }
 
     /// The receipt signed with `key` (the uploading token's, `VaultTrust.key`), its time to the whole second.
