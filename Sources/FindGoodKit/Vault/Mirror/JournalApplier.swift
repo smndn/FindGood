@@ -1280,7 +1280,8 @@ public final class VaultJournals: JournalApplying, @unchecked Sendable {
             // Named none: the token's own drive, when it has one.
             return (tokens.list().first { $0.id == token.id }?.locationId, nil)
         }
-        guard IngestReceiver.isSafeId(wanted) else { return (nil, "\(wanted) isn't a drive id.") }
+        // Only a well-formed location id is ever bound to a token (a path or a made-up name never is).
+        guard JournalApplier.isLocationId(wanted) else { return (nil, "\(wanted.prefix(80)) isn't a drive id (loc_…).") }
         if appliers.values.contains(where: { $0.protectedLocationIds.contains(wanted) }) { return (wanted, nil) }
         switch try tokens.claimLocation(wanted, for: token.id) {
         case .bound(let drive): return (drive, nil)

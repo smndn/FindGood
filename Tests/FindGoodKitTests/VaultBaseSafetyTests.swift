@@ -182,6 +182,16 @@ final class VaultBaseSafetyTests: XCTestCase {
         let again = try await journals.apply(rate("dev_laptop", 4, seq: 4), from: other)
         XCTAssertEqual(again.applied, [4])
         XCTAssertEqual(tokens.list().first { $0.id == other.id }?.deviceId, "dev_laptop")
+
+        // A drive named by a path or a made-up name is never bound to the token (nor used).
+        for bad in ["/Volumes/SSD", "loc_ssd", "../loc"] {
+            let named = try await journals.apply(VaultJournalBatch(deviceId: "dev_laptop", entries: [
+                entry(10, clip.id, lib: libraryId, ms: 9_000, device: "dev_laptop", .renameLocal(from: "a.mov", to: "b.mov")),
+            ], locationId: bad, journalId: VaultID.make("jnl")), from: other)
+            XCTAssertEqual(named.applied ?? [], [], bad)
+        }
+        XCTAssertNil(tokens.list().first { $0.id == other.id }?.locationId)
+        XCTAssertThrowsError(try tokens.rebind("Old laptop", to: "loc_ssd"))
     }
 
     func testPairingGivesTheMirrorScopeOnlyToADeviceThatAsksForIt() throws {

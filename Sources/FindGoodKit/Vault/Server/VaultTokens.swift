@@ -233,7 +233,7 @@ public final class VaultTokens: @unchecked Sendable {
     /// syncs with. Another token holding that drive lets it go. Returns how many tokens were rebound.
     @discardableResult
     public func rebind(_ idOrName: String, to locationId: String?) throws -> Int {
-        if let locationId, !IngestReceiver.isSafeId(locationId) { throw VaultError.badRequest("\(locationId) isn't a drive id (loc_…).") }
+        if let locationId, !VaultID.isValid(locationId, prefix: "loc") { throw VaultError.badRequest("\(locationId) isn't a drive id (loc_…).") }
         var changed = 0
         try change { file in
             let targets = Set(file.tokens.filter { $0.id == idOrName || $0.name == idOrName }.map(\.id))
