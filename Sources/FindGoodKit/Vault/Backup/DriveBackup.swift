@@ -1,0 +1,1038 @@
+import Foundation
+
+/// Settings for backing up master folders to a plain Google Drive mirror via rclone.
+public struct BackupConfig: Codable, Equatable, Sendable {
+    /// Default rolling 24-hour budget: 700 GB (safely below Google Drive's 750 GB daily cap).
+    public static let defaultDailyBudgetBytes: Int64 = 700_000_000_000
+
+    public var masterRoot: URL
+    /// rclone destination, e.g. `gdrive:FlightFormula` (or a local directory path in tests).
+    public var remote: String
+    /// Folders under `masterRoot` to mirror. Default: `["RawFootage"]`.
+    public var folders: [String]
+    /// Permanent `VaultLocation.id` for this Google Drive backup location (`loc_…`).
+    public var locationId: String?
+    /// Rolling 24-hour byte budget. Default: 700 GB.
+    public var dailyBudgetBytes: Int64
+    /// Allowed upload hours. Default: 23:00–08:00 overnight.
+    public var schedule: BackupSchedule
+    /// Optional rclone `--bwlimit` value, e.g. `"4M"` or `"4000k"`.
+    public var bandwidthLimit: String?
+    /// Maximum files passed to each `rclone copy` batch.
+    public var batchSize: Int
+    /// Re-send files flagged by the planner as already existing on Drive with different content.
+    /// Off by default: different remote files are reported plainly and never overwritten unasked.
+    public var allowOverwrite: Bool
+
+    public init(
+        masterRoot: URL,
+        remote: String,
+        folders: [String] = ["RawFootage"],
+        locationId: String? = nil,
+        dailyBudgetBytes: Int64 = BackupConfig.defaultDailyBudgetBytes,
+        schedule: BackupSchedule = .overnight,
+        bandwidthLimit: String? = nil,
+        batchSize: Int = 10,
+        allowOverwrite: Bool = false
+    ) {
+        self.masterRoot = masterRoot.standardizedFileURL
+        self.remote = remote
+        self.folders = folders.isEmpty ? [""] : folders
+        self.locationId = locationId
+        self.dailyBudgetBytes = max(1, dailyBudgetBytes)
+        self.schedule = schedule
+        self.bandwidthLimit = bandwidthLimit
+        self.batchSize = max(1, batchSize)
+        self.allowOverwrite = allowOverwrite
+    }
+}
+
+/// Verified `ClipLocation` returned for a FindGood clip so the integrator can save it to the catalog.
+public struct VerifiedClipBackup: Equatable, Sendable {
+    public var clipId: String
+    public var relativePath: String
+    public var location: ClipLocation
+
+    public init(clipId: String, relativePath: String, location: ClipLocation) {
+        self.clipId = clipId
+        self.relativePath = relativePath
+        self.location = location
+    }
+}
+
+/// Outcome of one `DriveBackup.run(...)` call.
+public struct BackupRunResult: Equatable, Sendable {
+    public enum StopReason: String, Codable, Equatable, Sendable {
+        case completed
+        case dryRun
+        case paused
+        case outsideSchedule
+        case budgetReached
+        case uploadLimitReached
+        case cancelled
+        case completedWithProblems
+    }
+
+    public var stopReason: StopReason
+    public var message: String
+    public var status: BackupStatus
+    public var plan: BackupPlan
+    /// Files newly verified during this run (clips and non-clips alike).
+    public var verifiedFiles: [String]
+    /// Verified `ClipLocation` records for matched FindGood clips, ready for the integrator to persist.
+    public var verifiedClipLocations: [VerifiedClipBackup]
+    /// Files where the remote SHA-256 did not match the master copy (reported plainly, never deleted).
+    public var mismatches: [BackupPlanItem]
+    /// Files skipped because they already exist remotely with different content and `allowOverwrite` is false.
+    public var skippedOverwrites: [BackupPlanItem]
+    /// Files that failed to upload or verify during this run.
+    public var failedFiles: [(path: String, problem: String)]
+
+    public static func == (lhs: BackupRunResult, rhs: BackupRunResult) -> Bool {
+        lhs.stopReason == rhs.stopReason
+            && lhs.message == rhs.message
+            && lhs.status == rhs.status
+            && lhs.plan == rhs.plan
+            && lhs.verifiedFiles == rhs.verifiedFiles
+            && lhs.verifiedClipLocations == rhs.verifiedClipLocations
+            && lhs.mismatches == rhs.mismatches
+            && lhs.skippedOverwrites == rhs.skippedOverwrites
+            && lhs.failedFiles.count == rhs.failedFiles.count
+            && zip(lhs.failedFiles, rhs.failedFiles).allSatisfy { $0.path == $1.path && $0.problem == $1.problem }
+    }
+}
+
+/// Live events emitted while `DriveBackup.run(...)` is working.
+public enum BackupEvent: Sendable {
+    case planned(BackupPlan)
+    case batchStarted(files: [String], bytes: Int64)
+    case progress(RcloneProgress)
+    case verified(relativePath: String, bytes: Int64, clipId: String?)
+    case hashMismatch(relativePath: String, message: String)
+    case skippedOverwrite(relativePath: String, reason: BackupPlanItem.Reason)
+    case failed(relativePath: String, message: String)
+    case stopped(BackupRunResult.StopReason, String)
+}
+
+/// Manages planning, scheduled budgeted uploads, SHA-256 verification, pause/resume, and status
+/// for FindGood's plain Google Drive mirror.
+public final class DriveBackup: @unchecked Sendable {
+    public let config: BackupConfig
+    public let runner: any RcloneRunning
+    public let store: BackupLedgerStore
+    public let calendar: Calendar
+    public let clock: @Sendable () -> Date
+
+    private let lock = NSLock()
+    private var cachedStatus: BackupStatus
+    private var liveBytesPerSecond: Double?
+    private var activeTask: Task<Void, Never>?
+    private var pauseRequested = false
+
+    public init(
+        config: BackupConfig,
+        runner: any RcloneRunning,
+        calendar: Calendar = .current,
+        clock: @Sendable @escaping () -> Date = { Date() }
+    ) {
+        self.config = config
+        self.runner = runner
+        self.store = BackupLedgerStore(masterRoot: config.masterRoot)
+        self.calendar = calendar
+        self.clock = clock
+
+        let now = clock()
+        let ledger = store.loadLedger()
+        let locationId = config.locationId ?? ledger?.locationId ?? VaultID.make("loc")
+        if var persisted = store.loadStatus() {
+            persisted.locationId = locationId
+            if let ledger {
+                persisted.paused = ledger.paused
+                persisted.bytesToday = ledger.bytesSent(before: now)
+            }
+            self.cachedStatus = persisted
+        } else {
+            self.cachedStatus = BackupStatus(
+                locationId: locationId,
+                bytesToday: ledger?.bytesSent(before: now) ?? 0,
+                paused: ledger?.paused ?? false,
+                lastProblem: ledger?.lastProblem,
+                updated: now,
+                bytesPerSecond: ledger?.measuredBytesPerSecond
+            )
+        }
+        self.pauseRequested = ledger?.paused ?? false
+    }
+
+    /// Current backup status (totals, backed up, bytes today, paused, last problem, speed & ETA).
+    /// Synchronous so it satisfies both sync and async `BackupReporting` protocol conformances.
+    public func status() -> BackupStatus {
+        let now = clock()
+        let ledger = store.loadLedger()
+        let plan = store.loadPlan()
+        lock.lock()
+        let liveSpeed = liveBytesPerSecond
+        var current = cachedStatus
+        lock.unlock()
+
+        if let ledger {
+            current.locationId = config.locationId ?? ledger.locationId
+            current.paused = ledger.paused
+            current.bytesToday = ledger.bytesSent(before: now)
+            current.lastProblem = ledger.lastProblem
+            if let plan {
+                let (filesDone, bytesDone) = Self.countBackedUp(plan: plan, ledger: ledger)
+                current.filesTotal = plan.totalFiles
+                current.bytesTotal = plan.totalBytes
+                current.filesBackedUp = filesDone
+                current.bytesBackedUp = bytesDone
+            }
+            let speed = liveSpeed ?? ledger.measuredBytesPerSecond
+            current.bytesPerSecond = speed
+            let remaining = max(Int64(0), current.bytesTotal - current.bytesBackedUp)
+            if remaining == 0 && current.filesTotal > 0 {
+                current.estimatedSecondsRemaining = 0
+            } else if let speed, speed > 0 {
+                current.estimatedSecondsRemaining = Double(remaining) / speed
+            } else {
+                current.estimatedSecondsRemaining = nil
+            }
+        }
+        return current
+    }
+
+    /// Pauses backup, persists the paused state, and cancels any in-flight rclone transfer cleanly.
+    public func pause() throws {
+        let now = clock()
+        var ledger = loadOrCreateLedger(now: now)
+        ledger.paused = true
+        ledger.updatedAt = now
+        try store.saveLedger(ledger)
+
+        lock.lock()
+        pauseRequested = true
+        let running = activeTask
+        lock.unlock()
+        running?.cancel()
+
+        let updated = rebuildAndSaveStatus(ledger: ledger, plan: store.loadPlan(), now: now)
+        lock.lock()
+        cachedStatus = updated
+        lock.unlock()
+    }
+
+    /// Resumes backup after a pause, keeping all progress recorded in the ledger.
+    public func resume() throws {
+        let now = clock()
+        var ledger = loadOrCreateLedger(now: now)
+        ledger.paused = false
+        if ledger.lastProblem == "Paused" {
+            ledger.lastProblem = nil
+        }
+        ledger.updatedAt = now
+        try store.saveLedger(ledger)
+
+        lock.lock()
+        pauseRequested = false
+        lock.unlock()
+
+        let updated = rebuildAndSaveStatus(ledger: ledger, plan: store.loadPlan(), now: now)
+        lock.lock()
+        cachedStatus = updated
+        lock.unlock()
+    }
+
+    /// Returns verified `ClipLocation` entries for any of `clips` whose bytes are verified in the ledger.
+    public func verifiedClipLocations(for clips: [ClipRecord]) -> [VerifiedClipBackup] {
+        guard let ledger = store.loadLedger() else { return [] }
+        let lookup = Self.buildClipLookup(clips: clips, folders: config.folders)
+        var out: [VerifiedClipBackup] = []
+        var seenClips = Set<String>()
+        for (path, entry) in ledger.entries where entry.isVerified {
+            guard let clip = lookup[path], seenClips.insert(clip.id).inserted else { continue }
+            let location = entry.clipLocation ?? ClipLocation(
+                at: ledger.locationId,
+                path: nil,
+                role: .original,
+                sha256: entry.localSha256,
+                bytes: entry.bytes,
+                verified: entry.verifiedAt,
+                remoteId: entry.remoteId
+            )
+            out.append(VerifiedClipBackup(clipId: clip.id, relativePath: path, location: location))
+        }
+        return out.sorted { $0.relativePath < $1.relativePath }
+    }
+
+    /// Builds and persists a fresh backup plan comparing master folders against the remote.
+    public func plan() async throws -> BackupPlan {
+        let planner = BackupPlanner(
+            masterRoot: config.masterRoot,
+            remote: config.remote,
+            folders: config.folders,
+            runner: runner,
+            clock: clock
+        )
+        let plan = try await planner.buildPlan(locationId: config.locationId)
+        let now = clock()
+        let ledger = loadOrCreateLedger(now: now)
+        let updated = rebuildAndSaveStatus(ledger: ledger, plan: plan, now: now)
+        lock.withLock { cachedStatus = updated }
+        return plan
+    }
+
+    /// Runs a backup pass: plans (unless an existing plan is provided), uploads in batches with `rclone copy`,
+    /// respects daily budget, schedule, pause/resume, and Google's upload limits, and verifies every file by SHA-256.
+    public func run(
+        clips: [ClipRecord] = [],
+        existingPlan: BackupPlan? = nil,
+        dryRun: Bool = false,
+        onEvent: (@Sendable (BackupEvent) -> Void)? = nil
+    ) async throws -> BackupRunResult {
+        let startNow = clock()
+        var ledger = loadOrCreateLedger(now: startNow)
+
+        let activePlan: BackupPlan
+        if let existingPlan {
+            activePlan = existingPlan
+        } else {
+            activePlan = try await plan()
+            ledger = loadOrCreateLedger(now: clock())
+        }
+        onEvent?(.planned(activePlan))
+
+        let clipLookup = Self.buildClipLookup(clips: clips, folders: config.folders)
+
+        // Separate mismatches and overwrite-protected items from clean missing items.
+        var mismatches: [BackupPlanItem] = []
+        var skippedOverwrites: [BackupPlanItem] = []
+        var queue: [BackupPlanItem] = []
+
+        for item in activePlan.items {
+            if item.requiresOverwriteApproval && !config.allowOverwrite {
+                skippedOverwrites.append(item)
+                if item.reason == .hashMismatch {
+                    mismatches.append(item)
+                    let msg = "File on Google Drive doesn't match the master copy (different checksum): \(item.relativePath)"
+                    onEvent?(.hashMismatch(relativePath: item.relativePath, message: msg))
+                } else {
+                    onEvent?(.skippedOverwrite(relativePath: item.relativePath, reason: item.reason))
+                }
+            } else {
+                queue.append(item)
+            }
+        }
+
+        if dryRun {
+            let st = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: clock())
+            let msg = queue.isEmpty
+                ? "Dry run: nothing new to upload."
+                : "Dry run: \(queue.count) file\(queue.count == 1 ? "" : "s") (\(ByteCountFormatter.string(fromByteCount: queue.reduce(0) { $0 + $1.bytes }, countStyle: .file))) ready to upload."
+            onEvent?(.stopped(.dryRun, msg))
+            return BackupRunResult(
+                stopReason: .dryRun,
+                message: msg,
+                status: st,
+                plan: activePlan,
+                verifiedFiles: [],
+                verifiedClipLocations: [],
+                mismatches: mismatches,
+                skippedOverwrites: skippedOverwrites,
+                failedFiles: []
+            )
+        }
+
+        var verifiedFiles: [String] = []
+        var verifiedClips: [VerifiedClipBackup] = []
+        var failedFiles: [(path: String, problem: String)] = []
+
+        var index = 0
+        while index < queue.count {
+            let now = clock()
+            // Reload paused flag from disk so an external `findgood backup pause` takes effect between batches.
+            if let onDisk = store.loadLedger(), onDisk.paused {
+                ledger.paused = true
+            }
+            if isPaused(ledger: ledger) {
+                let st = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: now)
+                onEvent?(.stopped(.paused, "Paused"))
+                return BackupRunResult(
+                    stopReason: .paused,
+                    message: "Paused",
+                    status: st,
+                    plan: activePlan,
+                    verifiedFiles: verifiedFiles,
+                    verifiedClipLocations: verifiedClips,
+                    mismatches: mismatches,
+                    skippedOverwrites: skippedOverwrites,
+                    failedFiles: failedFiles
+                )
+            }
+
+            if Task.isCancelled {
+                let st = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: now)
+                onEvent?(.stopped(.cancelled, "Stopped; completed files are kept."))
+                return BackupRunResult(
+                    stopReason: .cancelled,
+                    message: "Stopped; completed files are kept.",
+                    status: st,
+                    plan: activePlan,
+                    verifiedFiles: verifiedFiles,
+                    verifiedClipLocations: verifiedClips,
+                    mismatches: mismatches,
+                    skippedOverwrites: skippedOverwrites,
+                    failedFiles: failedFiles
+                )
+            }
+
+            // Check Google Drive daily-limit cooldown.
+            if let until = ledger.limitCooldownUntil {
+                if now < until {
+                    let msg = "Google's daily limit reached, carrying on tomorrow"
+                    ledger.lastProblem = msg
+                    try store.saveLedger(ledger)
+                    let st = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: now)
+                    onEvent?(.stopped(.uploadLimitReached, msg))
+                    return BackupRunResult(
+                        stopReason: .uploadLimitReached,
+                        message: msg,
+                        status: st,
+                        plan: activePlan,
+                        verifiedFiles: verifiedFiles,
+                        verifiedClipLocations: verifiedClips,
+                        mismatches: mismatches,
+                        skippedOverwrites: skippedOverwrites,
+                        failedFiles: failedFiles
+                    )
+                } else {
+                    ledger.limitCooldownUntil = nil
+                    if ledger.lastProblem == "Google's daily limit reached, carrying on tomorrow" {
+                        ledger.lastProblem = nil
+                    }
+                }
+            }
+
+            // Check schedule window.
+            if !config.schedule.isAllowed(at: now, calendar: calendar) {
+                let msg = "Outside backup hours (runs \(config.schedule.plainDescription))"
+                let st = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: now)
+                onEvent?(.stopped(.outsideSchedule, msg))
+                return BackupRunResult(
+                    stopReason: .outsideSchedule,
+                    message: msg,
+                    status: st,
+                    plan: activePlan,
+                    verifiedFiles: verifiedFiles,
+                    verifiedClipLocations: verifiedClips,
+                    mismatches: mismatches,
+                    skippedOverwrites: skippedOverwrites,
+                    failedFiles: failedFiles
+                )
+            }
+
+            // Check rolling 24-hour byte budget.
+            let bytesToday = ledger.bytesSent(before: now)
+            let remainingBudget = max(Int64(0), config.dailyBudgetBytes - bytesToday)
+            let nextItem = queue[index]
+
+            // Skip items already verified in the ledger (e.g. resuming after a pause).
+            if let existing = ledger.entries[nextItem.relativePath], existing.isVerified, existing.bytes == nextItem.bytes,
+               !nextItem.requiresOverwriteApproval {
+                index += 1
+                continue
+            }
+
+            if nextItem.bytes > remainingBudget {
+                if bytesToday == 0 && nextItem.bytes > config.dailyBudgetBytes {
+                    let msg = "File is larger than the daily backup budget: \(nextItem.relativePath)"
+                    failedFiles.append((nextItem.relativePath, msg))
+                    ledger.lastProblem = msg
+                    ledger.entries[nextItem.relativePath] = BackupLedgerEntry(
+                        relativePath: nextItem.relativePath,
+                        bytes: nextItem.bytes,
+                        state: .failed,
+                        problem: msg,
+                        updatedAt: now
+                    )
+                    try store.saveLedger(ledger)
+                    onEvent?(.failed(relativePath: nextItem.relativePath, message: msg))
+                    index += 1
+                    continue
+                }
+                let msg = "Daily backup budget reached, carrying on in the next window"
+                let st = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: now)
+                onEvent?(.stopped(.budgetReached, msg))
+                return BackupRunResult(
+                    stopReason: .budgetReached,
+                    message: msg,
+                    status: st,
+                    plan: activePlan,
+                    verifiedFiles: verifiedFiles,
+                    verifiedClipLocations: verifiedClips,
+                    mismatches: mismatches,
+                    skippedOverwrites: skippedOverwrites,
+                    failedFiles: failedFiles
+                )
+            }
+
+            // Assemble the next batch fitting within batchSize and remainingBudget.
+            var batch: [BackupPlanItem] = []
+            var batchBytes: Int64 = 0
+            while index < queue.count && batch.count < config.batchSize {
+                let candidate = queue[index]
+                if let existing = ledger.entries[candidate.relativePath], existing.isVerified, existing.bytes == candidate.bytes,
+                   !candidate.requiresOverwriteApproval {
+                    index += 1
+                    continue
+                }
+                if !batch.isEmpty && batchBytes + candidate.bytes > remainingBudget {
+                    break
+                }
+                batch.append(candidate)
+                batchBytes += candidate.bytes
+                index += 1
+            }
+            guard !batch.isEmpty else { continue }
+
+            onEvent?(.batchStarted(files: batch.map(\.relativePath), bytes: batchBytes))
+            let batchStart = clock()
+            let copyResult: RcloneRunResult
+            do {
+                copyResult = try await copyBatch(batch, onEvent: onEvent)
+            } catch is CancellationError {
+                let nowCancel = clock()
+                if isPaused(ledger: ledger) {
+                    let st = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: nowCancel)
+                    onEvent?(.stopped(.paused, "Paused"))
+                    return BackupRunResult(
+                        stopReason: .paused,
+                        message: "Paused",
+                        status: st,
+                        plan: activePlan,
+                        verifiedFiles: verifiedFiles,
+                        verifiedClipLocations: verifiedClips,
+                        mismatches: mismatches,
+                        skippedOverwrites: skippedOverwrites,
+                        failedFiles: failedFiles
+                    )
+                }
+                let st = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: nowCancel)
+                onEvent?(.stopped(.cancelled, "Stopped; completed files are kept."))
+                return BackupRunResult(
+                    stopReason: .cancelled,
+                    message: "Stopped; completed files are kept.",
+                    status: st,
+                    plan: activePlan,
+                    verifiedFiles: verifiedFiles,
+                    verifiedClipLocations: verifiedClips,
+                    mismatches: mismatches,
+                    skippedOverwrites: skippedOverwrites,
+                    failedFiles: failedFiles
+                )
+            }
+
+            let batchEnd = clock()
+            let batchDuration = max(0.001, batchEnd.timeIntervalSince(batchStart))
+            clearLiveSpeed()
+
+            if copyResult.uploadLimitHit {
+                let msg = "Google's daily limit reached, carrying on tomorrow"
+                ledger.limitCooldownUntil = batchEnd.addingTimeInterval(24 * 3600)
+                ledger.lastProblem = msg
+                try store.saveLedger(ledger)
+                let st = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: batchEnd)
+                onEvent?(.stopped(.uploadLimitReached, msg))
+                return BackupRunResult(
+                    stopReason: .uploadLimitReached,
+                    message: msg,
+                    status: st,
+                    plan: activePlan,
+                    verifiedFiles: verifiedFiles,
+                    verifiedClipLocations: verifiedClips,
+                    mismatches: mismatches,
+                    skippedOverwrites: skippedOverwrites,
+                    failedFiles: failedFiles
+                )
+            }
+
+            if copyResult.exitStatus != 0 {
+                let detail = RcloneRunner.summarizeError(stderr: copyResult.stderr)
+                let msg = detail.isEmpty ? "rclone copy failed (exit \(copyResult.exitStatus))." : detail
+                ledger.lastProblem = msg
+                for item in batch {
+                    failedFiles.append((item.relativePath, msg))
+                    ledger.entries[item.relativePath] = BackupLedgerEntry(
+                        relativePath: item.relativePath,
+                        bytes: item.bytes,
+                        state: .failed,
+                        problem: msg,
+                        updatedAt: batchEnd
+                    )
+                    onEvent?(.failed(relativePath: item.relativePath, message: msg))
+                }
+                try store.saveLedger(ledger)
+                _ = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: batchEnd)
+                continue
+            }
+
+            // Verify every file in the batch against Drive's own SHA-256.
+            let totalBatchBytes = max(Int64(1), batchBytes)
+            for item in batch {
+                let verifyNow = clock()
+                let localURL = config.masterRoot.appendingPathComponent(item.relativePath)
+                let localSha: String
+                do {
+                    localSha = try ledger.cachedOrComputeHash(
+                        relativePath: item.relativePath,
+                        fileURL: localURL,
+                        byteSize: item.bytes,
+                        modified: item.modified
+                    )
+                } catch {
+                    let msg = "Couldn't read local file to verify checksum: \(item.relativePath)"
+                    failedFiles.append((item.relativePath, msg))
+                    ledger.lastProblem = msg
+                    ledger.entries[item.relativePath] = BackupLedgerEntry(
+                        relativePath: item.relativePath,
+                        bytes: item.bytes,
+                        state: .failed,
+                        problem: msg,
+                        updatedAt: verifyNow
+                    )
+                    onEvent?(.failed(relativePath: item.relativePath, message: msg))
+                    continue
+                }
+
+                let remoteItem: RcloneListItem?
+                do {
+                    remoteItem = try await runner.listFile(remote: config.remote, relativePath: item.relativePath)
+                } catch BackupError.uploadLimitReached {
+                    let msg = "Google's daily limit reached, carrying on tomorrow"
+                    ledger.limitCooldownUntil = verifyNow.addingTimeInterval(24 * 3600)
+                    ledger.lastProblem = msg
+                    try store.saveLedger(ledger)
+                    let st = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: verifyNow)
+                    onEvent?(.stopped(.uploadLimitReached, msg))
+                    return BackupRunResult(
+                        stopReason: .uploadLimitReached,
+                        message: msg,
+                        status: st,
+                        plan: activePlan,
+                        verifiedFiles: verifiedFiles,
+                        verifiedClipLocations: verifiedClips,
+                        mismatches: mismatches,
+                        skippedOverwrites: skippedOverwrites,
+                        failedFiles: failedFiles
+                    )
+                } catch {
+                    let msg = "Couldn't check \(item.relativePath) on Google Drive after upload: \(error.localizedDescription)"
+                    failedFiles.append((item.relativePath, msg))
+                    ledger.lastProblem = msg
+                    ledger.entries[item.relativePath] = BackupLedgerEntry(
+                        relativePath: item.relativePath,
+                        bytes: item.bytes,
+                        localSha256: localSha,
+                        state: .failed,
+                        problem: msg,
+                        updatedAt: verifyNow
+                    )
+                    onEvent?(.failed(relativePath: item.relativePath, message: msg))
+                    continue
+                }
+
+                guard let remoteItem else {
+                    let msg = "File wasn't found on Google Drive after upload: \(item.relativePath)"
+                    failedFiles.append((item.relativePath, msg))
+                    ledger.lastProblem = msg
+                    ledger.entries[item.relativePath] = BackupLedgerEntry(
+                        relativePath: item.relativePath,
+                        bytes: item.bytes,
+                        localSha256: localSha,
+                        state: .failed,
+                        problem: msg,
+                        updatedAt: verifyNow
+                    )
+                    onEvent?(.failed(relativePath: item.relativePath, message: msg))
+                    continue
+                }
+
+                guard let remoteSha = remoteItem.sha256 else {
+                    let msg = "Google Drive didn't return a SHA-256 checksum for \(item.relativePath)"
+                    failedFiles.append((item.relativePath, msg))
+                    ledger.lastProblem = msg
+                    ledger.entries[item.relativePath] = BackupLedgerEntry(
+                        relativePath: item.relativePath,
+                        bytes: item.bytes,
+                        localSha256: localSha,
+                        remoteSha256: nil,
+                        remoteId: remoteItem.id,
+                        state: .failed,
+                        problem: msg,
+                        updatedAt: verifyNow
+                    )
+                    onEvent?(.failed(relativePath: item.relativePath, message: msg))
+                    continue
+                }
+
+                if remoteSha.lowercased() != localSha.lowercased() {
+                    let msg = "File on Google Drive doesn't match the master copy (different checksum): \(item.relativePath)"
+                    var mismatchItem = item
+                    mismatchItem.reason = .hashMismatch
+                    mismatchItem.remoteSha256 = remoteSha
+                    mismatchItem.remoteBytes = remoteItem.size
+                    mismatchItem.remoteId = remoteItem.id
+                    mismatchItem.requiresOverwriteApproval = true
+                    if !mismatches.contains(where: { $0.relativePath == item.relativePath }) {
+                        mismatches.append(mismatchItem)
+                    }
+                    ledger.lastProblem = msg
+                    ledger.entries[item.relativePath] = BackupLedgerEntry(
+                        relativePath: item.relativePath,
+                        bytes: item.bytes,
+                        localSha256: localSha,
+                        remoteSha256: remoteSha,
+                        remoteId: remoteItem.id,
+                        verifiedAt: nil,
+                        state: .hashMismatch,
+                        clipId: clipLookup[item.relativePath]?.id,
+                        clipLocation: nil,
+                        problem: msg,
+                        updatedAt: verifyNow
+                    )
+                    onEvent?(.hashMismatch(relativePath: item.relativePath, message: msg))
+                    continue
+                }
+
+                // Checksums match: verified!
+                let clip = clipLookup[item.relativePath]
+                let clipLocation: ClipLocation?
+                if let clip {
+                    let loc = ClipLocation(
+                        at: ledger.locationId,
+                        path: nil,
+                        role: .original,
+                        sha256: localSha,
+                        bytes: item.bytes,
+                        verified: verifyNow,
+                        remoteId: remoteItem.id
+                    )
+                    clipLocation = loc
+                    verifiedClips.append(VerifiedClipBackup(clipId: clip.id, relativePath: item.relativePath, location: loc))
+                } else {
+                    clipLocation = nil
+                }
+
+                ledger.entries[item.relativePath] = BackupLedgerEntry(
+                    relativePath: item.relativePath,
+                    bytes: item.bytes,
+                    localSha256: localSha,
+                    remoteSha256: remoteSha,
+                    remoteId: remoteItem.id,
+                    verifiedAt: verifyNow,
+                    state: .verified,
+                    clipId: clip?.id,
+                    clipLocation: clipLocation,
+                    problem: nil,
+                    updatedAt: verifyNow
+                )
+
+                // Record transfer for rolling 24h budget and measured speed.
+                let share = Double(item.bytes) / Double(totalBatchBytes)
+                let itemDuration: Double
+                if let rcloneSpeed = copyResult.lastProgress?.bytesPerSecond, rcloneSpeed > 0, item.bytes > 0 {
+                    itemDuration = Double(item.bytes) / rcloneSpeed
+                } else {
+                    itemDuration = max(0.001, batchDuration * share)
+                }
+                ledger.recordTransfer(bytes: item.bytes, durationSeconds: itemDuration, at: verifyNow)
+                verifiedFiles.append(item.relativePath)
+                onEvent?(.verified(relativePath: item.relativePath, bytes: item.bytes, clipId: clip?.id))
+            }
+
+            if mismatches.isEmpty && failedFiles.isEmpty && skippedOverwrites.isEmpty {
+                ledger.lastProblem = nil
+            }
+            ledger.paused = isPaused(ledger: ledger)
+            try store.saveLedger(ledger)
+            _ = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: clock())
+        }
+
+        let endNow = clock()
+        let hasProblems = !mismatches.isEmpty || !failedFiles.isEmpty || !skippedOverwrites.isEmpty
+        ledger.paused = isPaused(ledger: ledger)
+        if !hasProblems {
+            ledger.lastProblem = nil
+            try store.saveLedger(ledger)
+        }
+        let finalStatus = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: endNow)
+        let stopReason: BackupRunResult.StopReason = hasProblems ? .completedWithProblems : .completed
+        let message: String
+        if hasProblems {
+            message = finalStatus.lastProblem ?? "Finished with files that need a look."
+        } else {
+            message = finalStatus.summaryText
+        }
+        onEvent?(.stopped(stopReason, message))
+
+        return BackupRunResult(
+            stopReason: stopReason,
+            message: message,
+            status: finalStatus,
+            plan: activePlan,
+            verifiedFiles: verifiedFiles,
+            verifiedClipLocations: verifiedClips,
+            mismatches: mismatches,
+            skippedOverwrites: skippedOverwrites,
+            failedFiles: failedFiles
+        )
+    }
+
+    // MARK: - rclone copy batch
+
+    /// Builds the exact `rclone copy` arguments for a batch (exposed internally for verification).
+    public func copyArguments(filesFromPath: String) -> [String] {
+        var args = [
+            "copy",
+            config.masterRoot.path,
+            config.remote,
+            "--files-from", filesFromPath,
+            "--drive-stop-on-upload-limit",
+            "--transfers", "2",
+            "--drive-chunk-size", "256M",
+            "--tpslimit", "8",
+            "--use-json-log",
+            "--stats", "5s"
+        ]
+        if let bwlimit = config.bandwidthLimit?.trimmingCharacters(in: .whitespacesAndNewlines), !bwlimit.isEmpty {
+            args.append(contentsOf: ["--bwlimit", bwlimit])
+        }
+        return args
+    }
+
+    private func copyBatch(
+        _ batch: [BackupPlanItem],
+        onEvent: (@Sendable (BackupEvent) -> Void)?
+    ) async throws -> RcloneRunResult {
+        let scratchDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("findgood-backup-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: scratchDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratchDir) }
+
+        let listFile = scratchDir.appendingPathComponent("files.txt")
+        let content = batch.map(\.relativePath).joined(separator: "\n") + "\n"
+        try Data(content.utf8).write(to: listFile, options: .atomic)
+
+        let args = copyArguments(filesFromPath: listFile.path)
+        let resultBox = ResultBox()
+
+        let task = Task {
+            do {
+                let res = try await self.runner.run(arguments: args) { progress in
+                    if progress.bytesPerSecond > 0 {
+                        self.setLiveSpeed(progress.bytesPerSecond)
+                    }
+                    onEvent?(.progress(progress))
+                }
+                resultBox.set(.success(res))
+            } catch {
+                resultBox.set(.failure(error))
+            }
+        }
+        setActiveTask(task)
+        defer { clearActiveTask() }
+
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+
+        return try resultBox.get()
+    }
+
+    private final class ResultBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var result: Result<RcloneRunResult, Error>?
+        func set(_ value: Result<RcloneRunResult, Error>) {
+            lock.lock(); result = value; lock.unlock()
+        }
+        func get() throws -> RcloneRunResult {
+            lock.lock(); defer { lock.unlock() }
+            guard let result else { throw CancellationError() }
+            return try result.get()
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func setActiveTask(_ task: Task<Void, Never>) {
+        lock.lock()
+        activeTask = task
+        let shouldCancel = pauseRequested
+        lock.unlock()
+        if shouldCancel { task.cancel() }
+    }
+
+    private func clearActiveTask() {
+        lock.lock()
+        activeTask = nil
+        lock.unlock()
+    }
+
+    private func setLiveSpeed(_ speed: Double) {
+        lock.lock()
+        liveBytesPerSecond = speed
+        lock.unlock()
+    }
+
+    private func clearLiveSpeed() {
+        lock.lock()
+        liveBytesPerSecond = nil
+        lock.unlock()
+    }
+
+    private func isPaused(ledger: BackupLedger) -> Bool {
+        lock.lock()
+        let mem = pauseRequested
+        lock.unlock()
+        return mem || ledger.paused
+    }
+
+    private func loadOrCreateLedger(now: Date) -> BackupLedger {
+        if var existing = store.loadLedger() {
+            if let explicitId = config.locationId, !explicitId.isEmpty {
+                existing.locationId = explicitId
+            }
+            existing.remote = config.remote
+            existing.folders = config.folders
+            return existing
+        }
+        return BackupLedger(
+            locationId: config.locationId ?? VaultID.make("loc"),
+            remote: config.remote,
+            folders: config.folders,
+            updatedAt: now
+        )
+    }
+
+    private func rebuildAndSaveStatus(ledger: BackupLedger, plan: BackupPlan?, now: Date) -> BackupStatus {
+        let filesTotal: Int
+        let bytesTotal: Int64
+        let filesBackedUp: Int
+        let bytesBackedUp: Int64
+
+        if let plan {
+            filesTotal = plan.totalFiles
+            bytesTotal = plan.totalBytes
+            let counts = Self.countBackedUp(plan: plan, ledger: ledger)
+            filesBackedUp = counts.files
+            bytesBackedUp = counts.bytes
+        } else {
+            let verified = ledger.entries.values.filter { $0.isVerified }
+            filesTotal = ledger.entries.count
+            bytesTotal = ledger.entries.values.reduce(0) { $0 + $1.bytes }
+            filesBackedUp = verified.count
+            bytesBackedUp = verified.reduce(0) { $0 + $1.bytes }
+        }
+
+        lock.lock()
+        let speed = liveBytesPerSecond ?? ledger.measuredBytesPerSecond
+        lock.unlock()
+
+        let bytesRemaining = max(Int64(0), bytesTotal - bytesBackedUp)
+        let eta: Double?
+        if bytesRemaining == 0 && filesTotal > 0 {
+            eta = 0
+        } else if let speed, speed > 0 {
+            eta = Double(bytesRemaining) / speed
+        } else {
+            eta = nil
+        }
+
+        let status = BackupStatus(
+            locationId: ledger.locationId,
+            filesTotal: filesTotal,
+            filesBackedUp: filesBackedUp,
+            bytesTotal: bytesTotal,
+            bytesBackedUp: bytesBackedUp,
+            bytesToday: ledger.bytesSent(before: now),
+            paused: ledger.paused,
+            lastProblem: ledger.lastProblem,
+            updated: now,
+            bytesPerSecond: speed,
+            estimatedSecondsRemaining: eta
+        )
+        try? store.saveStatus(status)
+        lock.lock()
+        cachedStatus = status
+        lock.unlock()
+        return status
+    }
+
+    private static func countBackedUp(plan: BackupPlan, ledger: BackupLedger) -> (files: Int, bytes: Int64) {
+        // Items already verified when the plan was made, plus any planned items verified since.
+        var files = plan.alreadyBackedUpFiles
+        var bytes = plan.alreadyBackedUpBytes
+        for item in plan.items {
+            if let entry = ledger.entries[item.relativePath], entry.isVerified, entry.bytes == item.bytes {
+                files += 1
+                bytes += item.bytes
+            }
+        }
+        return (min(files, plan.totalFiles), min(bytes, plan.totalBytes))
+    }
+
+    /// Maps master-relative paths to `ClipRecord`s so verified uploads produce `ClipLocation` entries.
+    private static func buildClipLookup(clips: [ClipRecord], folders: [String]) -> [String: ClipRecord] {
+        var map: [String: ClipRecord] = [:]
+        let normalizedFolders = folders.map { RclonePath.normalize($0) }.filter { !$0.isEmpty && $0 != "." }
+        for clip in clips {
+            let rel = RclonePath.normalize(clip.source.relativePath)
+            map[rel] = clip
+            for folder in normalizedFolders {
+                if !rel.hasPrefix(folder + "/") {
+                    map[folder + "/" + rel] = clip
+                }
+            }
+        }
+        return map
+    }
+}
+
+// MARK: - Plain-English status formatting
+
+public extension BackupStatus {
+    /// Short human-readable summary, e.g. "Backed up 4.2 of 13 TB" or "Paused".
+    var summaryText: String {
+        if paused {
+            if bytesTotal > 0 {
+                return "Paused · Backed up \(Self.formatBytes(bytesBackedUp)) of \(Self.formatBytes(bytesTotal))"
+            }
+            return "Paused"
+        }
+        if filesTotal == 0 {
+            return "No backup planned yet"
+        }
+        if filesBackedUp >= filesTotal && bytesBackedUp >= bytesTotal {
+            return "Backed up \(Self.formatBytes(bytesBackedUp)) (\(filesBackedUp) files)"
+        }
+        return "Backed up \(Self.formatBytes(bytesBackedUp)) of \(Self.formatBytes(bytesTotal))"
+    }
+
+    /// Plain-English ETA from the measured speed, e.g. "About 3 hours left".
+    var etaText: String? {
+        guard let seconds = estimatedSecondsRemaining else { return nil }
+        if seconds <= 0 { return "Done" }
+        if seconds < 90 { return "About 1 minute left" }
+        let minutes = Int((seconds / 60).rounded())
+        if minutes < 60 { return "About \(minutes) minute\(minutes == 1 ? "" : "s") left" }
+        let hours = Int((seconds / 3600).rounded())
+        if hours < 48 { return "About \(hours) hour\(hours == 1 ? "" : "s") left" }
+        let days = Int((seconds / 86_400).rounded())
+        return "About \(days) day\(days == 1 ? "" : "s") left"
+    }
+
+    private static func formatBytes(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+}

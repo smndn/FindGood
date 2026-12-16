@@ -63,6 +63,18 @@ Find (in the Overlay library):
       4–5 star clips always stay. Lists them; --apply moves them to the Trash.
 
 The home base: findgood serve, findgood mcp, findgood tokens, findgood pair-code (findgood tokens help, docs/API.md).
+
+Google Drive backup (plain mirror via rclone, upload-only):
+  findgood backup plan   --master <root> --remote <remote:path> [--folders RawFootage] [--rclone <path>]
+      Walk the chosen folders, compare against Drive's SHA-256 listing, and save the plan.
+  findgood backup run    --master <root> --remote <remote:path> [--folders RawFootage] [--dry-run]
+                         [--library <folder>] [--bwlimit 4M] [--budget-gb 700] [--hours 23-8 | --any-time]
+                         [--allow-overwrite] [--rclone <path>]
+      Copy missing files in batches, verify each SHA-256, respect the 24 h budget and schedule.
+  findgood backup status --master <root> [--remote <remote:path>]
+      Show how far the backup has got, bytes sent in the last 24 h, speed, ETA, and any problem.
+  findgood backup pause  --master <root>
+  findgood backup resume --master <root>
 """
 
 var arguments = Array(CommandLine.arguments.dropFirst())
@@ -88,6 +100,171 @@ func folder(_ path: String?) -> URL {
 }
 @Sendable func size(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
 @Sendable func pad(_ text: String, _ width: Int) -> String { text.count >= width ? text : text + String(repeating: " ", count: width - text.count) }
+
+/// The Ctrl-C and kill handlers, held for the life of the process.
+nonisolated(unsafe) var stops: [DispatchSourceSignal] = []
+
+/// What went wrong, in one line on stderr, and exit 1: a thrown error at the top level would otherwise trap (SIGTRAP,
+/// with a crash report) instead of saying why.
+func fail(_ error: Error) -> Never {
+    let ns = error as NSError
+    let words = (error as? LocalizedError)?.errorDescription
+        ?? (ns.userInfo[NSLocalizedDescriptionKey] != nil || ns.domain == NSCocoaErrorDomain ? ns.localizedDescription : String(describing: error))
+    FileHandle.standardError.write(Data("findgood \(command): \(words.replacingOccurrences(of: "\n", with: " "))\n".utf8))
+    exit(1)
+}
+
+if command == "backup" {
+    guard let subcommand = arguments.first else { print(usage); exit(1) }
+    arguments.removeFirst()
+    let master = folder(option("--master"))
+    let remoteArg = option("--remote")
+    let foldersArg = option("--folders")
+    let folders = foldersArg.map { $0.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } } ?? ["RawFootage"]
+    let dryRun = flag("--dry-run")
+    let allowOverwrite = flag("--allow-overwrite")
+    let anyTime = flag("--any-time")
+    let hoursArg = option("--hours")
+    let bwlimit = option("--bwlimit")
+    let budgetGB = option("--budget-gb").flatMap(Double.init)
+    let rclonePath = option("--rclone")
+    let libraryPath = option("--library")
+    let locationId = option("--location-id")
+
+    do {
+        let store = BackupLedgerStore(masterRoot: master)
+        let savedLedger = store.loadLedger()
+        let schedule: BackupSchedule
+        if anyTime {
+            schedule = .anyTime
+        } else if let hoursArg {
+            schedule = try BackupSchedule.parse(hoursArg)
+        } else {
+            schedule = .overnight
+        }
+        let budgetBytes = budgetGB.map { Int64(max(0.001, $0) * 1_000_000_000) } ?? BackupConfig.defaultDailyBudgetBytes
+        let resolvedRemote = remoteArg ?? savedLedger?.remote ?? ""
+
+        switch subcommand {
+        case "status":
+            let config = BackupConfig(masterRoot: master, remote: resolvedRemote, folders: folders, locationId: locationId,
+                                      dailyBudgetBytes: budgetBytes, schedule: schedule, bandwidthLimit: bwlimit, allowOverwrite: allowOverwrite)
+            let runner = (try? RcloneRunner.detect(configuredPath: rclonePath)) ?? RcloneRunner(executableURL: URL(fileURLWithPath: "/usr/bin/false"))
+            let backup = DriveBackup(config: config, runner: runner)
+            let st = backup.status()
+            print(st.summaryText)
+            print("Files: \(st.filesBackedUp) of \(st.filesTotal) · Sent in last 24 h: \(size(st.bytesToday)) of \(size(budgetBytes))")
+            if let speed = st.bytesPerSecond, speed > 0 {
+                let speedStr = "\(size(Int64(speed)))/s"
+                let etaStr = st.etaText.map { " · \($0)" } ?? ""
+                print("Speed: \(speedStr)\(etaStr)")
+            }
+            if let problem = st.lastProblem, !problem.isEmpty {
+                print("Problem: \(problem)")
+            }
+            exit(0)
+
+        case "pause":
+            let config = BackupConfig(masterRoot: master, remote: resolvedRemote, folders: folders, locationId: locationId)
+            let backup = DriveBackup(config: config, runner: RcloneRunner(executableURL: URL(fileURLWithPath: "/usr/bin/false")))
+            try backup.pause()
+            print("Paused.")
+            exit(0)
+
+        case "resume":
+            let config = BackupConfig(masterRoot: master, remote: resolvedRemote, folders: folders, locationId: locationId)
+            let backup = DriveBackup(config: config, runner: RcloneRunner(executableURL: URL(fileURLWithPath: "/usr/bin/false")))
+            try backup.resume()
+            print("Resumed. Run `findgood backup run` to carry on.")
+            exit(0)
+
+        case "plan":
+            guard !resolvedRemote.isEmpty else {
+                throw BackupError.invalidPlan("Pass --remote <remote:path> (for example, --remote gdrive:FlightFormula).")
+            }
+            let runner = try RcloneRunner.detect(configuredPath: rclonePath)
+            let config = BackupConfig(masterRoot: master, remote: resolvedRemote, folders: folders, locationId: locationId,
+                                      dailyBudgetBytes: budgetBytes, schedule: schedule, bandwidthLimit: bwlimit, allowOverwrite: allowOverwrite)
+            let backup = DriveBackup(config: config, runner: runner)
+            let plan = try await backup.plan()
+            print("Planned \(plan.totalFiles) files (\(size(plan.totalBytes))).")
+            print("Already backed up: \(plan.alreadyBackedUpFiles) files (\(size(plan.alreadyBackedUpBytes))).")
+            let missing = plan.items.filter { $0.reason == .missing }
+            let changed = plan.items.filter { $0.reason == .sizeChanged }
+            let mismatches = plan.mismatches
+            print("To upload: \(missing.count) missing, \(changed.count) changed size, \(mismatches.count) hash mismatches (\(size(plan.bytesToUpload))).")
+            for item in plan.items.prefix(15) {
+                let tag = item.reason == .missing ? "new" : item.reason == .sizeChanged ? "size" : "HASH MISMATCH"
+                print("  [\(pad(tag, 13))] \(pad(size(item.bytes), 9)) \(item.relativePath)")
+            }
+            if plan.items.count > 15 {
+                print("  … and \(plan.items.count - 15) more.")
+            }
+            exit(0)
+
+        case "run":
+            guard !resolvedRemote.isEmpty else {
+                throw BackupError.invalidPlan("Pass --remote <remote:path> (for example, --remote gdrive:FlightFormula).")
+            }
+            let runner = try RcloneRunner.detect(configuredPath: rclonePath)
+            let config = BackupConfig(masterRoot: master, remote: resolvedRemote, folders: folders, locationId: locationId,
+                                      dailyBudgetBytes: budgetBytes, schedule: schedule, bandwidthLimit: bwlimit, allowOverwrite: allowOverwrite)
+            let backup = DriveBackup(config: config, runner: runner)
+            let clips: [ClipRecord] = libraryPath.map { Library(root: folder($0)).loadRecords() } ?? []
+            setvbuf(stdout, nil, _IOLBF, 0)
+            let runTask = Task {
+                try await backup.run(clips: clips, dryRun: dryRun) { event in
+                    switch event {
+                    case .planned(let plan):
+                        print("Plan: \(plan.items.count) files (\(size(plan.bytesToUpload))) remaining of \(plan.totalFiles) total.")
+                    case .batchStarted(let files, let bytes):
+                        print("Uploading \(files.count) file\(files.count == 1 ? "" : "s") (\(size(bytes)))…")
+                    case .progress(let p):
+                        if p.bytesPerSecond > 0 {
+                            let file = p.currentFile.map { " · \($0)" } ?? ""
+                            print("  \(size(p.bytesTransferred)) / \(size(p.totalBytes)) at \(size(Int64(p.bytesPerSecond)))/s\(file)")
+                        }
+                    case .verified(let path, let bytes, let clipId):
+                        let suffix = clipId.map { " [\($0)]" } ?? ""
+                        print("  verified \(pad(size(bytes), 9)) \(path)\(suffix)")
+                    case .hashMismatch(_, let message):
+                        print("  WARNING: \(message)")
+                    case .skippedOverwrite(let path, let reason):
+                        print("  skipped (\(reason.rawValue), needs --allow-overwrite): \(path)")
+                    case .failed(_, let message):
+                        print("  FAILED: \(message)")
+                    case .stopped(_, let message):
+                        print(message)
+                    }
+                }
+            }
+            stops = [SIGINT, SIGTERM].map { number -> DispatchSourceSignal in
+                signal(number, SIG_IGN)
+                let source = DispatchSource.makeSignalSource(signal: number)
+                source.setEventHandler {
+                    print("Stopping backup; verified files are kept.")
+                    runTask.cancel()
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 10) { print("Stopped."); exit(130) }
+                }
+                source.resume()
+                return source
+            }
+            let result = try await runTask.value
+            if !result.verifiedClipLocations.isEmpty {
+                print("Verified \(result.verifiedClipLocations.count) FindGood clip location\(result.verifiedClipLocations.count == 1 ? "" : "s").")
+            }
+            exit(result.stopReason == .cancelled ? 130 : 0)
+
+        default:
+            print(usage)
+            exit(1)
+        }
+    } catch is CancellationError {
+        exit(130)
+    } catch {
+        fail(error)
+    }
+}
 
 let library = Library(root: folder(option("--library")))
 // Ingesting is for the B-roll library only; found footage never mixes with your own.
@@ -141,18 +318,6 @@ func proxies() -> [Route] {
 }
 /// `--deadline <hours>`, in seconds.
 func deadline() -> TimeInterval? { option("--deadline").flatMap(Double.init).map { max(0.05, $0) * 3600 } }
-/// The Ctrl-C and kill handlers, held for the life of the process.
-nonisolated(unsafe) var stops: [DispatchSourceSignal] = []
-
-/// What went wrong, in one line on stderr, and exit 1: a thrown error at the top level would otherwise trap (SIGTRAP,
-/// with a crash report) instead of saying why.
-func fail(_ error: Error) -> Never {
-    let ns = error as NSError
-    let words = (error as? LocalizedError)?.errorDescription
-        ?? (ns.userInfo[NSLocalizedDescriptionKey] != nil || ns.domain == NSCocoaErrorDomain ? ns.localizedDescription : String(describing: error))
-    FileHandle.standardError.write(Data("findgood \(command): \(words.replacingOccurrences(of: "\n", with: " "))\n".utf8))
-    exit(1)
-}
 
 do {
 switch command {
