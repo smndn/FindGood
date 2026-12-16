@@ -118,7 +118,7 @@ public struct ClipRecord: Codable, Equatable, Sendable {
         let shotIndex = (try? c.decodeIfPresent(ShotIndex.self, forKey: .shotIndex)) ?? nil
         // Copied from CutGood's note, so it is read again rather than making the record unreadable.
         music = (try? c.decodeIfPresent(Music.self, forKey: .music)) ?? nil
-        // The vault's fields (FindGood 0.27): checked again from the files rather than making the record unreadable.
+        // The vault's fields: checked again from the files rather than making the record unreadable.
         sha256 = (try? c.decodeIfPresent(String.self, forKey: .sha256)) ?? nil
         rev = (try? c.decodeIfPresent(Int.self, forKey: .rev)) ?? nil
         locations = (try? c.decodeIfPresent([ClipLocation].self, forKey: .locations)) ?? nil

@@ -58,12 +58,26 @@ added fields; readers ignore them.
 A `ClipLocation` with no `path` sits at the record's `source.relativePath` under the location's root, which is true for
 the RAID, the mirror (Copier already copies to the same relative path) and the Drive mirror.
 
+As built (`Vault/Identity/`): reading never writes. A `library.json` from before the vault has no `id` until FindGood
+next writes it (`label`, `Library.ensureIdentity()`, `rename(to:)`, `setOrg`), under a lock on `.findgood` so two
+processes never make two ids. `LocationVerifier` sets a record's `sha256` from the master's copy only when that file is
+the right size and has the clip's `fg1-` fingerprint; any other copy read before then keeps its own hash, unverified. A
+link is never a copy. `findgood vault-init --library <folder> [--org …] [--name …] [--master <root>] [--master-uuid …]
+[--yes]` brings a library in (a dry run without `--yes`); see `docs/RECORD_FORMAT.md` for the fields.
+
 ## Routes
 
 `RouteChoice` lists every way to get a clip's bytes on this Mac right now, each with an estimate from recent measured
 speed (`RouteSpeeds`, kept in Application Support): `local` (a file on an attached location, hash-checked when it was
 copied), `base` (the home base's API, LAN or Tailscale address; can send a section), `drive` (Google Drive mirror,
 whole file). Fastest first; the UI shows the others as options.
+
+As built (`Vault/Routes/`): `RoutePlanner` is pure. A `local` route reads only the section asked for too
+(`canSendSection` true). A copy hashed to another clip is never a route; a copy not yet verified is (FindGood can't
+read anything until a verify pass otherwise). `base` needs the clip's master copy in the record. Routes never measured
+are ordered by assumed speeds (local 400, base 40, Drive 8 MB/s), which keeps them local, then base, then Drive; their
+`estimatedSeconds` stays nil. `RouteSpeeds` is a rolling average (each transfer moves it 30%; under 1 MB doesn't count)
+in `~/Library/Application Support/FindGood/route-speeds.json`.
 
 ## Mirror sync (journal)
 

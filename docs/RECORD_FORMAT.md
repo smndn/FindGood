@@ -9,7 +9,8 @@ Version 1 records still read. Their `entities` become `facets`, and their `bestM
 FindGood and CutGood are separate apps. They share no running code at the library boundary: CutGood (and anything else, such as a cloud copy) reads a FindGood library folder, never FindGood's internals. What a reader can rely on:
 
 - `.findgood/library.json` says which library a folder is: `{"schema": "findgood.library.v1", "kind": "broll" | "overlay" | "music", "name": …}`. B-roll is your own footage; Overlay is footage found online; Music is the music CutGood makes ([below](#music-the-music-library)). A folder from before this file existed is B-roll. They never mix, so a reader can treat them as separate sources. Music is never footage: a reader searching footage leaves a Music library out.
-- A clip in the library is the media file plus `<file>.findgood.json` beside it, in this format. A sidecar is written only once the copy is complete, so a clip without one is not in the library yet.
+- Since the vault, `library.json` also holds `id` (`lib_` + 26 lowercase base32 characters: made the first time FindGood writes the file, never changed, the same on every drive holding this library), `org` (`{"id"?, "name"}`, who it belongs to) and `formerNames` (every name it had before, oldest first). A file without them is from before the vault; reading it never adds them. Renaming a library keeps the old name in `formerNames` and leaves the folder's name alone, so **a reader that matches a library by name must also check `formerNames`**: CutGood's `MediaResolver.Library.isNamed` checks the id, `<kind>:<name>`, the name, the kind and the folder name, and should check each former name the same way (`broll:<old name>` still resolves).
+- A clip in the library is the media file plus `<file>.findgood.json` beside it, in this format. A sidecar is written only once the copy is complete, so a clip without one is not in the library yet. The sidecar is the record without `locations` and `rev` (below), so a verify pass or a sync never rewrites a file CutGood watches; it does carry `sha256` once it is known.
 - `schema` names the format. Within `findgood.clip.v2`, changes only add fields, and readers ignore fields they don't know. Renaming or removing a field, or changing what one means, makes a new schema (`findgood.clip.v3`) and a note here; FindGood keeps reading the old one and rewrites records as it meets them.
 - `id` is stable for the same bytes, so a reader can remember clips by id across moves, renames and drives.
 - `.findgood/` (catalog, sheets, SQLite index, record index in `cache/`, snapshot) belongs to FindGood and can change at any time. Readers use the sidecars.
@@ -36,6 +37,28 @@ FindGood and CutGood are separate apps. They share no running code at the librar
 | `foundFor` | Overlay only: every Good Junk beat the clip was offered for, `[{productionId, segmentId, beatId, at}]`, oldest first. Added when FindGood posts it as an option for a hunt from CutGood. A clip found for one production is there for every later one. | |
 | `shotIndex` | The clip split into the shots an editor would use, each framed and, for B-roll, described in the shot language (below, and `docs/SHOT_LANGUAGE.md`). Absent until indexed. | free, then about one AI request per ten B-roll shots |
 | `music` | Music only: how a track was made and what it sounds like, copied from CutGood's note (below). Present on every record in a Music library, empty for a track dropped in by hand. | free |
+| `sha256` | The vault: the whole original's SHA-256, lowercase hex, once it was read in full (below). In the sidecar too. | one full read |
+| `rev` | The vault: the home base's revision of this record, raised on every change it applies. Catalogue only, never in a sidecar. | |
+| `locations` | The vault: every place the clip's bytes are (below). Catalogue only, never in a sidecar. | |
+
+## `locations`: where the bytes are (the vault)
+
+The vault ([VAULT.md](VAULT.md)) keeps a library's files in several places: the master (the RAID, only ever added to), mirrors (the library folder on an SSD), and backups (Google Drive). They are listed once per library in `.findgood/locations.json` (`{"schema": "findgood.locations.v1", "locations": [{id, name, kind, role, root, volumeUUID, addresses, addOnly}]}`); `kind` is `volume`, `googleDrive`, `base` or `remote`, `role` is `master`, `mirror` or `backup`. A drive is found by its `volumeUUID` however it mounts, else by its `root` folder.
+
+Each record's `locations` says which of them hold the clip:
+
+| Field | What it holds |
+|---|---|
+| `at` | The location's `id` (`loc_…`). |
+| `path` | From the location's root; absent when it is the record's `source.relativePath` (the RAID, a mirror and the Drive mirror keep the same folders). Never absolute, never with `..`: FindGood refuses such a path. |
+| `role` | `original`, `proxy` or `sheet`. |
+| `sha256`, `bytes` | The bytes there, when they were read. |
+| `verified` | When the bytes there were last read in full and matched the record's `sha256`. **A copy without it doesn't count as a copy**: name and size find candidates, only the hash proves one. |
+| `remoteId` | Google Drive's file id, when known. |
+
+The record's own `sha256` is set the first time the master's copy is read in full, and only when that file is the right size and has the clip's `fg1-` fingerprint. A copy read before then is noted with its own hash but not `verified`. A link is never a copy. `findgood vault-init` gives an older library its id and locations; the copies it lists are unverified until a verify pass reads them.
+
+These fields are new within `findgood.clip.v2`: readers that don't know them ignore them. A FindGood from before the vault drops them when it rewrites a record, so once a library is in the vault, only a FindGood with the vault should write to it. The record cache (`.findgood/cache/records-v3.sqlite`) is kept apart from older versions' (`records-v2`) for the same reason.
 
 ## `origin`: found footage
 
