@@ -11,6 +11,8 @@ import FindGoodKit
 /// Where one recording (a capture bundle) has got to.
 enum IngestBundleState: Equatable, Sendable {
     case waiting
+    /// On the trip drive but in no batch: new since the folder was last dropped. Dropping it again sends it.
+    case unsent
     /// Sent so far, 0–1.
     case sending(Double)
     case paused(Double)
@@ -34,6 +36,7 @@ enum IngestBundleState: Equatable, Sendable {
     var chip: String {
         switch self {
         case .waiting: "Waiting"
+        case .unsent: "Not sent"
         case .sending(let f): "Sending \(Int((f * 100).rounded(.down)))%"
         case .paused(let f): f > 0 ? "Paused \(Int((f * 100).rounded(.down)))%" : "Paused"
         case .checking: "Checking"
@@ -49,6 +52,7 @@ enum IngestBundleState: Equatable, Sendable {
         case .sending(let f): "Sending, \(Int((f * 100).rounded(.down))) percent"
         case .paused(let f): "Paused at \(Int((f * 100).rounded(.down))) percent"
         case .problem(let why): "Problem: \(why)"
+        case .unsent: "Not sent yet"
         default: chip
         }
     }
@@ -61,7 +65,17 @@ enum IngestBundleState: Equatable, Sendable {
     /// card at the size and date it had when that was worked out (docs/VAULT.md, rule 2). The screen never says Safe to
     /// clear on its own; it only adds waiting, sending, paused and checking from the jobs.
     static func derive(_ bundle: CaptureBundle, jobs: [TransferJob], clearance: ClearanceStatus) -> IngestBundleState {
-        let mine = jobs.filter { $0.bundleId == bundle.id }
+        derive(jobs: jobs.filter { $0.bundleId == bundle.id }, clearance: clearance)
+    }
+
+    /// A recording found on the dropped folder now, from the kit's `TripCheck`: its word, and the jobs of its files in
+    /// whichever batches have them. A file in no batch makes it Not sent (unless something is wrong with it).
+    static func derive(_ row: TripCheck.Row) -> IngestBundleState {
+        if !row.unsent.isEmpty, row.status == .notSent { return .unsent }
+        return derive(jobs: row.jobs, clearance: row.status)
+    }
+
+    private static func derive(jobs mine: [TransferJob], clearance: ClearanceStatus) -> IngestBundleState {
         switch clearance {
         case .safeToClear: return .safeToClear
         case .mismatch(let why): return .problem(why)
@@ -147,8 +161,15 @@ struct IngestTrip: Equatable {
     var cameras: [IngestCamera]
     /// Where it is filed, for the receipt: "LocalRAID on Simon's Mac Studio".
     var filedOn: String?
+    /// The kit says every recording on the folder now is Safe to clear (`TripCheck.allSafe`): only then does the page
+    /// say the cards can be cleared, or offer to show the folder in Finder.
+    var clearable = false
+    /// Why the folder isn't clear when no recording says so: something in it that isn't sent, a drive that can't be read.
+    var note: String?
 
     var bundles: [IngestBundle] { cameras.flatMap(\.bundles) }
+    /// Recordings on the drive that no batch has yet.
+    var unsent: Int { bundles.filter { $0.state == .unsent }.count }
     var bytes: Int64 { cameras.reduce(0) { $0 + $1.bytes } }
     var safe: Int { cameras.reduce(0) { $0 + $1.safe } }
     var count: Int { cameras.reduce(0) { $0 + $1.bundles.count } }
@@ -162,10 +183,12 @@ struct IngestTrip: Equatable {
         let sending = left.filter(\.state.isMoving).count
         let arrived = left.filter { $0.state == .arrived }.count
         let problems = left.filter(\.state.isProblem).count
-        let waiting = left.count - sending - arrived - problems
+        let unsent = left.filter { $0.state == .unsent }.count
+        let waiting = left.count - sending - arrived - problems - unsent
         if sending > 0 { parts.append((sending, "sending")) }
         if arrived > 0 { parts.append((arrived, "arrived, being checked")) }
         if problems > 0 { parts.append((problems, problems == 1 ? "problem" : "problems")) }
+        if unsent > 0 { parts.append((unsent, "not sent")) }
         if waiting > 0 { parts.append((waiting, "waiting")) }
         return "\(left.count) to go: " + parts.map { "\($0.0) \($0.1)" }.joined(separator: ", ")
     }
@@ -184,6 +207,8 @@ struct IngestTransfer: Equatable {
         case waitingForConnection(String?)
         /// Every recording safe to clear.
         case done
+        /// Nothing is moving, but not every recording on the folder is safe to clear: plain words on why.
+        case attention(String)
         /// This Mac isn't paired with a home base.
         case noBase
     }
@@ -227,6 +252,11 @@ enum WifiCheck: Equatable {
     func retry(bundle: String)
     /// Sends a little to the base and reports `model.wifi`.
     func testWifi()
+    /// Asks the kit again about the folder shown (it only looks: sizes and dates, never a whole file), and updates the
+    /// page. When the page appears, the app becomes active, and every little while the page is open.
+    func refresh()
+    /// As `refresh`, waited for: whether the folder shown is clear now (`IngestTrip.clearable`). Before Reveal in Finder.
+    func recheck() async -> Bool
 }
 
 @MainActor final class VaultIngestModel: ObservableObject {
@@ -269,9 +299,21 @@ enum WifiCheck: Equatable {
         if panel.runModal() == .OK, let url = panel.url { open(url) }
     }
 
-    func reveal() {
-        guard let trip else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([trip.folder])
+    /// How often the open page asks the kit again (it only looks at sizes and dates).
+    static let recheckEvery: Duration = .seconds(20)
+
+    func refresh() { service.refresh() }
+
+    /// Drop the folder again: sends what's new on it.
+    func sendNew() { if let trip { service.open(folder: trip.folder) } }
+
+    /// Shows the trip folder in Finder, for clearing, only if the kit says (asked again right now) that every recording
+    /// on it is Safe to clear. Returns whether it was shown.
+    @discardableResult
+    func reveal(show: ([URL]) -> Void = { NSWorkspace.shared.activateFileViewerSelecting($0) }) async -> Bool {
+        guard await service.recheck(), let trip, trip.clearable else { return false }
+        show([trip.folder])
+        return true
     }
 }
 

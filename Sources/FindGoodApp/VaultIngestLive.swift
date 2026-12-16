@@ -1,10 +1,12 @@
 import SwiftUI
 import FindGoodKit
 
-/// Ingest › Send home, for real: a dropped trip folder is grouped into recordings (`CaptureBundler`), planned
-/// (`IngestPlanner`) and sent by the `UploadQueue` to the home base: over HTTP to the paired base, or straight into
-/// `HomeBase.shared.receiver()` when this Mac is the base. Arrival receipts go into the `ClearanceBook`; each recording's
-/// state comes from `IngestBundleState.derive` over the kit's `ClearanceBook.status`. With no base, the folder is still listed and nothing is sent.
+/// Ingest › Send home, for real: a dropped trip folder is looked over (`TripScan`: its recordings, each file's size and
+/// date), planned (`IngestPlanner`) and sent by the `UploadQueue` to the home base: over HTTP to the paired base, or
+/// straight into `HomeBase.shared.receiver()` when this Mac is the base. Arrival receipts go into the `ClearanceBook`.
+/// What the page shows comes from the kit's `TripCheck`: every recording on the folder now, each by
+/// `ClearanceBook.status` in its own batch; "the cards can be cleared" and Reveal in Finder only when every one of them is
+/// Safe to clear. Dropping the folder again sends what's new on it. With no base, the folder is listed and nothing is sent.
 @MainActor final class VaultIngestLive: VaultIngestService {
     /// Where trips go, and what to call it on the page.
     struct Destination {
@@ -15,6 +17,8 @@ import FindGoodKit
         var route: String
         /// For Test This Wi-Fi; nil when the base is this Mac.
         var client: VaultClient?
+        /// Changes when the base, or this Mac's pass to it, changes (paired again): the queue is made again with it.
+        var key: String = ""
     }
 
     private weak var model: VaultIngestModel?
@@ -28,11 +32,17 @@ import FindGoodKit
     private var watcher: UploadConnectionWatcher?
     private var watching: Task<Void, Never>?
     private var current: Destination?
-    private var batchId: String?
-    /// The folder dropped last (standardized path), so an older trip in the queue isn't shown over it.
+    /// The folder shown (standardized path): the one dropped last, else the newest trip in the queue.
     private var openedRoot: String?
+    /// That folder as it was last looked at; nil when it couldn't be read.
+    private var scan: TripScan?
+    /// The kit's word on it, as shown.
+    private var check: TripCheck?
     private var last: UploadQueue.Snapshot?
     private var starred: Set<String> = []
+    /// Goes up with every drop, so an older look at the drive never lands over a newer one.
+    private var generation = 0
+    private var refreshing = false
 
     init(destination: @escaping @MainActor () async -> Destination?, stateURL: URL = UploadQueue.defaultStateURL,
          clearance: ClearanceBook = ClearanceBook(), deviceId: @escaping () -> String = { VaultLink.device().id }, watchConnection: Bool = true) {
@@ -46,11 +56,15 @@ import FindGoodKit
                     deviceId: @escaping () -> String = { VaultLink.device().id }, watchConnection: Bool = true) -> VaultIngestLive {
         VaultIngestLive(destination: {
             if isBase(), let receiver = await homeBase.receiver() {
-                return Destination(endpoint: LocalUploadEndpoint(receiver: receiver), name: "this Mac", route: "on this Mac", client: nil)
+                return Destination(endpoint: LocalUploadEndpoint(receiver: receiver), name: "this Mac", route: "on this Mac", client: nil,
+                                   key: "this Mac")
             }
             guard let base = link.base, let token = link.secrets.token() else { return nil }
+            // The pass itself never leaves this Mac; a short fingerprint of it tells a new pairing from the old.
+            let pass = String(IngestHash.sha256(Data(token.utf8)).prefix(12))
             return Destination(endpoint: HTTPUploadEndpoint(base: base.url, token: token), name: base.name,
-                               route: VaultLink.route(base.url), client: VaultClient(base: base.url, token: token))
+                               route: VaultLink.route(base.url), client: VaultClient(base: base.url, token: token),
+                               key: base.url.absoluteString + "#" + pass)
         }, stateURL: stateURL, clearance: clearance, deviceId: deviceId, watchConnection: watchConnection)
     }
 
@@ -85,10 +99,11 @@ import FindGoodKit
         Task { _ = await ensureQueue() }
     }
 
-    /// The queue for the current destination, made the first time it's needed (or when the base changed).
+    /// The queue for the current destination, made the first time it's needed, or again when the base (or this Mac's
+    /// pass to it) changed.
     private func ensureQueue() async -> UploadQueue? {
         guard let found = await destination() else { return queue }
-        if let queue, current?.name == found.name, current?.route == found.route { return queue }
+        if let queue, current?.name == found.name, current?.route == found.route, current?.key == found.key { return queue }
         if let old = queue { await old.shutdown() }
         watcher?.stop()
         watching?.cancel()
@@ -99,118 +114,210 @@ import FindGoodKit
         watching = Task { [weak self] in
             for await snapshot in await made.updates() {
                 guard let self else { return }
-                self.show(snapshot)
+                self.render(snapshot)
             }
         }
         await made.start()
         return made
     }
 
+    /// Looks at the folder on the drive, away from the main thread (sizes and dates only).
+    private static func look(_ folder: URL) async -> Result<TripScan, Error> {
+        await Task.detached(priority: .userInitiated) { Result { try TripScan.take(folder) } }.value
+    }
+
     // MARK: A folder dropped
 
+    /// Looks at the folder again, shows every recording on it now against what's been sent, and sends what's new: a
+    /// recording with a file no batch has goes as a new batch (its files already on the base are checked there, not
+    /// sent twice). A file changed since it was hashed is flagged, never sent again on its own or called safe.
     func open(folder: URL) {
         starred = []
-        batchId = nil
-        openedRoot = folder.standardizedFileURL.path
-        Task {
-            let found = await Task.detached(priority: .userInitiated) { () -> ([CaptureBundle], TripName, String?) in
-                do {
-                    let bundles = try CaptureBundler.bundles(in: folder)
-                    return (bundles, IngestPlanner.suggestTrip(folder: folder, bundles: bundles), nil)
-                } catch {
-                    return ([], IngestPlanner.suggestTrip(folder: folder, bundles: []), error.localizedDescription)
-                }
-            }.value
-            let (bundles, trip, problem) = found
-            show(folder: folder, bundles: bundles, trip: trip)
-            if let problem { model?.transfer = IngestTransfer(phase: .waitingForConnection("Couldn't read the folder: \(problem)")); return }
-            guard !bundles.isEmpty else { return }
-            await send(folder: folder, bundles: bundles, trip: trip)
-        }
-    }
-
-    private func send(folder: URL, bundles: [CaptureBundle], trip: TripName) async {
-        guard let queue = await ensureQueue() else {
-            model?.transfer = IngestTransfer(phase: .noBase, bytesTotal: bundles.reduce(0) { $0 + $1.bytes })
-            return
-        }
-        // The same trip dropped again carries on; it is never queued twice (the base would file a second copy).
         let root = folder.standardizedFileURL.path
-        if let already = await queue.snapshot.batches.first(where: { URL(fileURLWithPath: $0.sourceRoot).standardizedFileURL.path == root }) {
-            batchId = already.id
-            show(await queue.snapshot)
-            await queue.start()
-            return
-        }
-        do {
-            let plan = try IngestPlanner.plan(folder: folder, trip: trip, bundles: bundles, starred: starred)
-            batchId = plan.batchId
-            try await queue.add(plan)
-            await queue.start()
-        } catch {
-            model?.transfer = IngestTransfer(phase: .waitingForConnection("Couldn't start sending: \(error.localizedDescription)"))
+        openedRoot = root
+        scan = nil
+        check = nil
+        generation += 1
+        let gen = generation
+        Task {
+            let looked = await Self.look(folder)
+            guard gen == generation else { return }
+            switch looked {
+            case .failure(let error):
+                let trip = IngestPlanner.suggestTrip(folder: folder, bundles: [])
+                show(unsent: TripScan(root: root, bundles: [], stamps: [:], complete: false), folder: folder, trip: trip)
+                model?.transfer = IngestTransfer(phase: .waitingForConnection("Couldn't read the folder: \(error.localizedDescription)"))
+                return
+            case .success(let found):
+                scan = found
+                guard let queue = await ensureQueue() else {
+                    let trip = IngestPlanner.suggestTrip(folder: folder, bundles: found.bundles)
+                    show(unsent: found, folder: folder, trip: trip)
+                    model?.transfer = IngestTransfer(phase: .noBase, bytesTotal: found.bundles.reduce(0) { $0 + $1.bytes })
+                    return
+                }
+                guard gen == generation else { return }
+                let snapshot = await queue.snapshot
+                // The trip it was sent as before (day 2 goes beside day 1), else what the folder suggests.
+                let trip = snapshot.batches.last { ClearanceBook.standard($0.sourceRoot) == root }?.trip
+                    ?? IngestPlanner.suggestTrip(folder: folder, bundles: found.bundles)
+                if model?.trip?.folder.standardizedFileURL.path != root {
+                    show(unsent: found, folder: folder, trip: trip)
+                }
+                render(snapshot)
+                await send(TripCheck.check(found, queue: snapshot, book: clearance).toSend, folder: folder, trip: trip, queue: queue)
+            }
         }
     }
 
-    /// The trip before anything is sent: every recording waiting.
-    private func show(folder: URL, bundles: [CaptureBundle], trip: TripName) {
+    private func send(_ bundles: [CaptureBundle], folder: URL, trip: TripName, queue: UploadQueue, carryOver: Bool = true) async {
+        if !bundles.isEmpty {
+            do {
+                let plan = try IngestPlanner.plan(folder: folder, trip: trip, bundles: bundles, starred: starred)
+                try await queue.add(plan, carryOver: carryOver)
+            } catch {
+                model?.transfer = IngestTransfer(phase: .waitingForConnection("Couldn't start sending: \(error.localizedDescription)"))
+                return
+            }
+        }
+        await queue.start()
+        render(await queue.snapshot)
+    }
+
+    /// The trip before anything of it is in the queue (or with no base): every recording waiting, nothing clear.
+    private func show(unsent found: TripScan, folder: URL, trip: TripName) {
         guard let model else { return }
         let name = Self.words(trip)
         model.trip = IngestTrip(name: name, suggestedName: name, folder: folder,
-                                cameras: Self.cameras(bundles, trip: trip) { _ in .waiting }, filedOn: current.map { "\($0.name)" })
-        model.transfer = IngestTransfer(phase: .idle, bytesTotal: bundles.reduce(0) { $0 + $1.bytes }, base: current?.name, route: current?.route)
+                                cameras: Self.cameras(found.bundles, trip: trip) { _ in .waiting }, filedOn: current.map { "\($0.name)" },
+                                clearable: false, note: Self.note(notSent: found.notSent))
+        model.transfer = IngestTransfer(phase: .idle, bytesTotal: found.bundles.reduce(0) { $0 + $1.bytes }, base: current?.name, route: current?.route)
+    }
+
+    // MARK: Asking again
+
+    func refresh() {
+        guard !refreshing else { return }
+        refreshing = true
+        Task {
+            _ = await recheck()
+            refreshing = false
+        }
+    }
+
+    /// Looks at the folder shown again (sizes and dates; nothing is hashed), picks up a base paired again, and draws the
+    /// page from the kit's word. Whether the folder is clear now.
+    func recheck() async -> Bool {
+        let gen = generation
+        let queue = await ensureQueue()
+        guard gen == generation else { return false }
+        if openedRoot == nil, let newest = await queue?.snapshot.batches.last { openedRoot = ClearanceBook.standard(newest.sourceRoot) }
+        guard let root = openedRoot else { return false }
+        let folder = URL(fileURLWithPath: root, isDirectory: true)
+        let looked = await Self.look(folder)
+        guard gen == generation, openedRoot == root else { return false }
+        scan = try? looked.get()
+        if let queue {
+            render(await queue.snapshot)
+        } else if let scan {
+            show(unsent: scan, folder: folder, trip: IngestPlanner.suggestTrip(folder: folder, bundles: scan.bundles))
+            model?.transfer.phase = .noBase
+        }
+        return model?.trip?.folder.standardizedFileURL.path == root && model?.trip?.clearable == true
     }
 
     // MARK: The queue as it goes
 
-    private func show(_ snapshot: UploadQueue.Snapshot) {
+    private func render(_ snapshot: UploadQueue.Snapshot) {
         last = snapshot
         guard let model else { return }
-        // The trip shown: the one dropped now, else the newest still in the queue.
-        let batch = snapshot.batches.first { $0.id == batchId }
-            ?? (batchId == nil ? snapshot.batches.last { openedRoot == nil || URL(fileURLWithPath: $0.sourceRoot).standardizedFileURL.path == openedRoot } : nil)
-        guard let batch else { return }
-        batchId = batch.id
-        let jobs = snapshot.jobs.filter { $0.batchId == batch.id }
-        let ids = Set(jobs.map(\.bundleId))
-        let bundles = snapshot.bundles.filter { ids.contains($0.id) }
-        let receipt = clearance.receipt(batchId: batch.id)
-        let folder = URL(fileURLWithPath: batch.sourceRoot, isDirectory: true)
-        let keepName = model.trip?.folder.standardizedFileURL.path == folder.standardizedFileURL.path ? model.trip?.name : nil
-        var trip = IngestTrip(name: keepName ?? Self.words(batch.trip), suggestedName: Self.words(batch.trip), folder: folder,
-                              cameras: Self.cameras(bundles, trip: batch.trip) {
-                                  IngestBundleState.derive($0, jobs: jobs, clearance: clearance.status(for: $0, batchId: batch.id, sourceRoot: batch.sourceRoot, jobs: jobs))
+        // The trip shown: the folder dropped, else the newest still in the queue (carried on at launch), looked at soon.
+        if openedRoot == nil, let newest = snapshot.batches.last {
+            openedRoot = ClearanceBook.standard(newest.sourceRoot)
+            refresh()
+        }
+        guard let root = openedRoot else { return }
+        let batches = snapshot.batches.filter { ClearanceBook.standard($0.sourceRoot) == root }
+        // Until the drive has been looked at (or while it can't be read), what was planned for it, never called clear.
+        let found = scan.flatMap { $0.root == root ? $0 : nil } ?? TripScan.planned(root: root, queue: snapshot)
+        guard !found.bundles.isEmpty || !batches.isEmpty else { return }
+        let check = TripCheck.check(found, queue: snapshot, book: clearance)
+        self.check = check
+        let rows = Dictionary(check.rows.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let folder = URL(fileURLWithPath: root, isDirectory: true)
+        let tripName = batches.last?.trip ?? IngestPlanner.suggestTrip(folder: folder, bundles: found.bundles)
+        let keepName = model.trip?.folder.standardizedFileURL.path == root ? model.trip?.name : nil
+        var trip = IngestTrip(name: keepName ?? Self.words(tripName), suggestedName: Self.words(tripName), folder: folder,
+                              cameras: Self.cameras(check.rows.map(\.bundle), trip: tripName) { bundle in
+                                  rows[bundle.id].map(IngestBundleState.derive) ?? .waiting
                               },
-                              filedOn: current.map { $0.route == "on this Mac" ? "this Mac" : $0.name })
+                              filedOn: current.map { $0.route == "on this Mac" ? "this Mac" : $0.name },
+                              clearable: check.allSafe, note: Self.note(check))
         for c in trip.cameras.indices {
             for b in trip.cameras[c].bundles.indices {
+                let id = trip.cameras[c].bundles[b].id
                 let state = trip.cameras[c].bundles[b].state
-                if state == .safeToClear || state == .arrived { trip.cameras[c].bundles[b].receipt = receipt }
-                trip.cameras[c].bundles[b].starred = starred.contains(trip.cameras[c].bundles[b].id)
+                if state == .safeToClear || state == .arrived { trip.cameras[c].bundles[b].receipt = rows[id]?.receipt }
+                trip.cameras[c].bundles[b].starred = starred.contains(id)
             }
         }
         model.trip = trip
 
         var transfer = IngestTransfer()
-        transfer.bytesTotal = batch.bytesTotal
-        transfer.bytesSent = batch.bytesSent
+        transfer.bytesTotal = batches.reduce(0) { $0 + $1.bytesTotal }
+        transfer.bytesSent = batches.reduce(0) { $0 + $1.bytesSent }
         transfer.bitsPerSecond = snapshot.bytesPerSecond.map { $0 * 8 }
         transfer.speedLimit = snapshot.options.maxBytesPerSecond.map { Int((Double($0) * 8 / 1e6).rounded()) }
         transfer.base = current?.name
         transfer.route = current?.route
-        let allSafe = !trip.bundles.isEmpty && trip.bundles.allSatisfy { $0.state == .safeToClear }
+        // Moving: a file of this trip waits its turn or is on its way.
+        let moving = check.rows.flatMap(\.jobs).contains { [.waiting, .sending, .checking, .paused].contains($0.state) }
         switch snapshot.activity {
-        case _ where allSafe: transfer.phase = .done
+        case _ where check.allSafe: transfer.phase = .done
         case .paused: transfer.phase = .paused
         case .waitingForConnection: transfer.phase = .waitingForConnection("No internet connection.")
         case .waitingForBetterConnection: transfer.phase = .waitingForConnection("This connection is metered, so FindGood waits for a better one.")
         case .waitingForDrive: transfer.phase = .waitingForConnection("The trip drive isn't attached.")
         case .waitingForBase(let words): transfer.phase = .waitingForConnection(words)
-        case .done: transfer.phase = allSafe ? .done : .sending
-        case .idle: transfer.phase = snapshot.paused ? .paused : (batch.bytesSent >= batch.bytesTotal && batch.hasReceipt ? .done : .sending)
         case .hashing, .sending, .checking: transfer.phase = .sending
+        case .idle, .done:
+            transfer.phase = snapshot.paused ? .paused : moving ? .sending : .attention(Self.attention(check))
         }
         model.transfer = transfer
+    }
+
+    /// What the folder holds that isn't sent, in a line; nil when nothing.
+    static func note(notSent: [String]) -> String? {
+        guard let first = notSent.first else { return nil }
+        let name = (first as NSString).lastPathComponent
+        let more = notSent.count > 1 ? " and \(notSent.count - 1) more" : ""
+        return "The folder also holds \(name)\(more), which FindGood doesn't send. Keep the cards until it's dealt with."
+    }
+
+    static func note(_ check: TripCheck) -> String? {
+        if !check.complete { return "The trip drive can't be read just now, so nothing on it can be checked. Plug it in to see what's safe to clear." }
+        return note(notSent: check.notSent)
+    }
+
+    /// Why a trip that isn't moving isn't clear, in a line.
+    static func attention(_ check: TripCheck) -> String {
+        func count(_ n: Int, _ one: String, _ many: String) -> String { n == 1 ? "1 \(one)" : "\(n) \(many)" }
+        let rows = check.rows
+        if let note = note(check), !check.complete { return note }
+        if rows.contains(where: \.stranded) {
+            return "Part of this trip was begun before this Mac was paired again. Press Try Again on it to send it again: files already on the base are checked there, not sent twice."
+        }
+        let changed = rows.filter { !$0.changed.isEmpty }.count
+        if changed > 0 { return "\(count(changed, "recording", "recordings")) changed on the trip drive since \(changed == 1 ? "it was" : "they were") sent. Keep the cards." }
+        let unsent = rows.filter { !$0.unsent.isEmpty && $0.status == .notSent }.count
+        if unsent > 0 { return "\(count(unsent, "new recording", "new recordings")) on the trip drive \(unsent == 1 ? "hasn't" : "haven't") been sent. Drop the folder again, or press Send New." }
+        let problems = rows.filter { if case .mismatch = $0.status { true } else { false } }.count
+        if problems > 0 { return "\(count(problems, "recording needs", "recordings need")) a look. Keep the cards." }
+        if let note = note(check) { return note }
+        if rows.contains(where: { if case .arrived = $0.status { true } else { false } }) {
+            return "Everything arrived, but some files aren't on the trip drive as they were sent, so they can't be compared."
+        }
+        return "Waiting for the base's receipt."
     }
 
     // MARK: What the page asks
@@ -244,25 +351,50 @@ import FindGoodKit
         replanIfUnsent(trip: trip)
     }
 
+    /// The folder's newest batch, planned again (a star or a new name) while nothing of it has been sent.
     private func replanIfUnsent(trip newTrip: TripName?) {
-        guard let queue, let batchId, let last, let batch = last.batches.first(where: { $0.id == batchId }) else { return }
-        let jobs = last.jobs.filter { $0.batchId == batchId }
-        guard batch.bytesSent == 0, jobs.allSatisfy({ $0.chunksDone.isEmpty && ($0.state == .waiting || $0.state == .paused) }) else { return }
-        let ids = Set(jobs.map(\.bundleId))
-        let bundles = last.bundles.filter { ids.contains($0.id) }
+        guard let queue, let root = openedRoot, let last,
+              let batch = last.batches.last(where: { ClearanceBook.standard($0.sourceRoot) == root }) else { return }
+        let jobs = last.jobs.filter { $0.batchId == batch.id }
+        let untouched = jobs.allSatisfy { (job: TransferJob) -> Bool in
+            job.chunksDone.isEmpty && (job.state == .waiting || job.state == .paused)
+        }
+        guard batch.bytesSent == 0, batch.stranded == nil, untouched else { return }
         let folder = URL(fileURLWithPath: batch.sourceRoot, isDirectory: true)
         let trip = newTrip ?? batch.trip
-        self.batchId = nil
         Task {
-            await queue.remove(batchId: batchId)
-            await send(folder: folder, bundles: bundles, trip: trip)
+            await queue.remove(batchId: batch.id)
+            await send(batch.bundles, folder: folder, trip: trip, queue: queue)
         }
     }
 
-    func retry(bundle: String) {
-        guard let queue, let last else { return }
-        let failed = last.jobs.filter { $0.bundleId == bundle && $0.state == .failed }.map(\.id)
-        Task { for id in failed { await queue.retry(jobId: id) } }
+    /// Try Again on a recording: a trip begun before this Mac was paired again goes again as a new batch (what already
+    /// arrived is checked on the base, not sent twice); a recording changed on the trip drive since it was sent goes
+    /// again whole, as itself now, filed beside the old copy; one not sent yet is sent; a failed file is sent again.
+    func retry(bundle id: String) {
+        guard let queue, let check, let row = check.rows.first(where: { $0.id == id }) else { return }
+        let folder = URL(fileURLWithPath: check.root, isDirectory: true)
+        if !row.unsent.isEmpty, row.changed.isEmpty, !row.stranded {
+            open(folder: folder)
+            return
+        }
+        Task {
+            let snapshot = await queue.snapshot
+            if row.stranded {
+                for batchId in row.batchIds where snapshot.batches.first(where: { $0.id == batchId })?.stranded != nil {
+                    _ = try? await queue.sendAgain(batchId: batchId)
+                }
+            } else if !row.changed.isEmpty {
+                // The old batch no longer waits for it (so its receipt can come for the rest); the new one has it whole.
+                for job in row.jobs where job.state != .arrived { await queue.leaveOut(jobId: job.id) }
+                let trip = snapshot.batches.last { row.batchIds.contains($0.id) }?.trip
+                    ?? IngestPlanner.suggestTrip(folder: folder, bundles: [row.bundle])
+                await send([row.bundle], folder: folder, trip: trip, queue: queue, carryOver: false)
+            } else {
+                for job in row.jobs where job.state == .failed { await queue.retry(jobId: job.id) }
+            }
+            _ = await recheck()
+        }
     }
 
     /// Times a short download from the base: the first few megabytes of a clip's browse copy.

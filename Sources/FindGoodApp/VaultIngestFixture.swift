@@ -112,7 +112,7 @@ import FindGoodKit
             }
         }
         return IngestTrip(name: "MAY-26 · MEL-MLE", suggestedName: "MAY-26 · MEL-MLE", folder: folder, cameras: cameras,
-                          filedOn: "LocalRAID on \(base)")
+                          filedOn: "LocalRAID on \(base)", clearable: allSafe)
     }
 
     static func receipt(_ bundle: CaptureBundle, camera: String) -> ArrivalReceipt {
@@ -153,6 +153,8 @@ import FindGoodKit
     func setSpeedLimit(_ mbps: Int?) { model?.transfer.speedLimit = mbps }
     func rename(_ name: String) { model?.trip?.name = name }
     func retry(bundle: String) { model?.update(bundle) { $0.state = .waiting } }
+    func refresh() {}
+    func recheck() async -> Bool { model?.trip?.clearable ?? false }
 
     func testWifi() {
         model?.wifi = .testing

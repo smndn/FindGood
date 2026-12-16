@@ -85,6 +85,7 @@ struct VaultReceiptPanel: View {
         case .arrived: "It's on the base. The receipt comes back once every file has been read back and matched; keep the cards until then."
         case .checking: "The base is reading it back to check it. Keep the cards until it says safe to clear."
         case .sending, .paused: "On its way. Keep the cards until it says safe to clear."
+        case .unsent: "New on the trip drive since the folder was dropped, so it hasn't been sent. Drop the folder again, or press Send New. Keep the cards until it says safe to clear."
         default: "Waiting its turn\(bundle.starred ? ", at the front of the queue" : ""). Keep the cards until it says safe to clear."
         }
     }
