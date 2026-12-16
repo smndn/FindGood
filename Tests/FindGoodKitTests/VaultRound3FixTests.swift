@@ -357,6 +357,43 @@ final class VaultRound3FixTests: XCTestCase {
         XCTAssertEqual(Set(try library.record(record.id)?.locations?.map(\.at) ?? []), [travel.id, raid.id])
     }
 
+    // MARK: F9. A 360 recording's members are found through the receipt, not by their original names
+
+    func testF9_ARenamedLensIsFoundThroughItsReceipt() throws {
+        let library = Library(root: root.appendingPathComponent("BRoll", isDirectory: true))
+        try library.label(.broll, name: "B-roll")
+        let master = root.appendingPathComponent("RAID/RawFootage", isDirectory: true)
+        let folder = "MAY-26/BOM-KUL/X4"
+        let lens0 = CaptureBundle.Member(relativePath: "X4/VID_20260512_101500_00_004.insv", role: .primary, bytes: 300)
+        let lens1 = CaptureBundle.Member(relativePath: "X4/VID_20260512_101500_10_004.insv", role: .lens, bytes: 280)
+        let capture = Capture360(bundle: CaptureBundle(id: lens0.relativePath, kind: .insta360, members: [lens0, lens1]))
+        let source = ClipRecord.Source(root: master.path, relativePath: "\(folder)/VID_20260512_101500_00_004 2.insv", byteSize: 300, modified: Date())
+        var record = ClipRecord(id: "fg1-r3threesixty00000000001", source: source)
+        record.facts = capture.factsWithoutPreview(source: source)
+        try library.save(record, sidecar: false)
+        // Both lenses were filed as "… 2" (the plain names were another recording's, filed earlier).
+        let mine0 = String(repeating: "1", count: 64), mine1 = String(repeating: "2", count: 64)
+        let receipt = ArrivalReceipt(batchId: "bat_x", libraryId: "lib_x", locationId: "loc_raid", fromDevice: "dev_m", files: [
+            .init(sentPath: lens0.relativePath, filedPath: "\(folder)/VID_20260512_101500_00_004 2.insv", bytes: 300, sha256: mine0),
+            .init(sentPath: lens1.relativePath, filedPath: "\(folder)/VID_20260512_101500_10_004 2.insv", bytes: 280, sha256: mine1)
+        ], verifiedAt: Date())
+        try ArrivalFiling.markArrived(record, file: receipt.files[0], verified: receipt.verifiedAt, masterRoot: master, locationId: "loc_raid",
+                                      library: library, applier: nil, receipt: receipt)
+        let members = try XCTUnwrap(try library.record(record.id)?.capture360?.bundle.members)
+        XCTAssertEqual(members.map(\.sha256), [mine0, mine1], "the other lens got no hash (or another recording's)")
+
+        // The Drive check: a member with a hash is found by it; one without must be its size.
+        let other = BackupLedgerEntry(relativePath: "\(folder)/VID_20260512_101500_10_004.insv", bytes: 999,
+                                      localSha256: String(repeating: "9", count: 64), remoteSha256: String(repeating: "9", count: 64), state: .verified)
+        let renamed = BackupLedgerEntry(relativePath: "\(folder)/VID_20260512_101500_10_004 2.insv", bytes: 280,
+                                        localSha256: mine1, remoteSha256: mine1, state: .verified)
+        var hashed = lens1
+        hashed.sha256 = mine1
+        XCTAssertFalse(BackupCatalogue.memberOnDrive(hashed, folder: folder, verified: [other.relativePath: other]), "another recording's file counted")
+        XCTAssertTrue(BackupCatalogue.memberOnDrive(hashed, folder: folder, verified: [other.relativePath: other, renamed.relativePath: renamed]))
+        XCTAssertFalse(BackupCatalogue.memberOnDrive(lens1, folder: folder, verified: [other.relativePath: other]), "a file of another size counted by its name")
+    }
+
     // MARK: F13. The status probe never makes a run say "already running"
 
     func testF13_ARunWaitsOutAStatusProbe() throws {
