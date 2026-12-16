@@ -29,6 +29,7 @@ struct FindGoodApp: App {
                 .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
                 .task {
                     goodJunk.attach(model)
+                    if !VaultFixtures.isOn { VaultLibrariesModel.connect(model) }
                     if GatherFixture.isOn { GatherFixture.install(model, goodJunk) } else { await goodJunk.restore() }
                 }
                 .onChange(of: model.overlayURL) { goodJunk.restartWorker() }
@@ -96,6 +97,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
         if Updater.isEnabled { _ = Updater.shared }   // checks at launch, then every 6 hours
+        // The home base starts with the app only when it was left on (Settings › Home base); nothing else at launch.
+        if !VaultFixtures.isOn, !CommandLine.arguments.contains("--snapshot"), HomeBaseSettings.load().isOn {
+            MainActor.assumeIsolated { _ = VaultBaseModel.shared }
+        }
         // `--snapshot <file.png>`: draws the window into a PNG once it has settled, then quits.
         // Checks the layout without needing screen-recording permission.
         let arguments = CommandLine.arguments

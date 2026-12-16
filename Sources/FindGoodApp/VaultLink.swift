@@ -124,7 +124,7 @@ final class VaultMemorySecrets: VaultSecretStore {
     }
 
     /// "studio.local" → http://studio.local:7788; a full address is kept as typed.
-    static func baseURL(_ typed: String) -> URL? {
+    nonisolated static func baseURL(_ typed: String) -> URL? {
         var text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
         if !text.contains("://") { text = "http://" + text }
@@ -135,12 +135,12 @@ final class VaultMemorySecrets: VaultSecretStore {
     }
 
     /// "over Tailscale" or "on this network", from the address.
-    static func route(_ url: URL) -> String {
+    nonisolated static func route(_ url: URL) -> String {
         let host = url.host?.lowercased() ?? ""
         return isTailscale(host) ? "over Tailscale" : "on this network"
     }
 
-    static func isTailscale(_ host: String) -> Bool {
+    nonisolated static func isTailscale(_ host: String) -> Bool {
         if host.hasSuffix(".ts.net") || host.hasPrefix("fd7a:") { return true }
         let parts = host.split(separator: ".").compactMap { Int($0) }
         return parts.count == 4 && parts[0] == 100 && (64...127).contains(parts[1])
@@ -149,7 +149,7 @@ final class VaultMemorySecrets: VaultSecretStore {
     // MARK: This Mac
 
     /// This Mac's device id (`dev_…`), made once and kept in FindGood's Application Support.
-    static func device() -> VaultDevice {
+    nonisolated static func device() -> VaultDevice {
         let url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("FindGood", isDirectory: true).appendingPathComponent("device.json")
         if let data = try? Data(contentsOf: url), let device = try? JSONDecoder().decode(VaultDevice.self, from: data) { return device }

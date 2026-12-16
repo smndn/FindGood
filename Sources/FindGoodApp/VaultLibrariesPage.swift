@@ -43,8 +43,25 @@ struct VaultLibrariesPage: View {
             .alert("FindGood", isPresented: Binding(get: { model.problem != nil }, set: { if !$0 { model.problem = nil } })) {
                 Button("OK") { model.problem = nil }
             } message: { Text(model.problem ?? "") }
+            .alert("Set up \(setUpName) for the vault?", isPresented: Binding(get: { model.confirmSetUp != nil }, set: { if !$0 { model.confirmSetUp = nil } })) {
+                Button("Set Up") { if let id = model.confirmSetUp { Task { await model.setUp(id) } } }
+                Button("Cancel", role: .cancel) { model.confirmSetUp = nil }
+            } message: {
+                Text("FindGood gives it a permanent ID and a list of its drives, written in its .findgood folder. No footage is touched.")
+            }
+            .alert("Saved", isPresented: Binding(get: { model.briefSaved != nil }, set: { if !$0 { model.briefSaved = nil } })) {
+                Button("Open Gather") { model.briefSaved = nil; openWindow(id: "gather") }
+                Button("Later", role: .cancel) { model.briefSaved = nil }
+            } message: {
+                Text("Clips already read in \(model.briefSaved ?? "it") keep what was found before. Read them again from Gather, which shows the cost first.")
+            }
+            .onAppear { model.refresh() }
         }
     }
+
+    @Environment(\.openWindow) private var openWindow
+
+    private var setUpName: String { model.confirmSetUp.flatMap { model.library($0)?.name }.map { "“\($0)”" } ?? "it" }
 
     private func header(_ tone: VaultTone) -> some View {
         HStack(alignment: .center, spacing: 16) {
@@ -242,6 +259,11 @@ struct VaultLibraryCard: View {
             }
             Button("Locations…") { model.sheet = .locations(library.id) }.buttonStyle(.pill(tone.quiet, compact: true))
                 .accessibilityLabel("Where \(library.name)'s files are")
+            if library.needsSetUp && !library.readOnly {
+                Button("Set Up for the Vault…") { model.confirmSetUp = library.id }.buttonStyle(.pill(tone.quiet, compact: true))
+                    .help("Give it a permanent ID and a list of its drives, so every Mac and app finds it")
+                    .accessibilityLabel("Set up \(library.name) for the vault")
+            }
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 20).padding(.vertical, 12)
