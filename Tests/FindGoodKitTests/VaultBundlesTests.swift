@@ -73,6 +73,23 @@ final class VaultBundlesTests: XCTestCase {
         for single in singles { check(byID[single], .single, [single], [.primary]) }
     }
 
+    func testCameraCompanionsAndMissingLens() throws {
+        let rear = "VID_20240113_205821_10_036.insv"
+        let preview = "LRV_20240113_205821_11_036.lrv"
+        let live = ["IMG_1234.MOV", "IMG_1234.HEIC", "IMG_1234.AAE"]
+        let telemetry = ["DJI_0023.mp4", "DJI_0023.SRT"]
+        let sidecar = ["clip.mov", "clipM01.XML"]
+        let all = [rear, preview] + live + telemetry + sidecar
+        try write(all)
+        let bundles = try CaptureBundler.bundles(in: card)
+        let byID = Dictionary(uniqueKeysWithValues: bundles.map { ($0.id, $0) })
+        check(byID[rear], .insta360, [rear, preview], [.primary, .preview])
+        check(byID[live[0]], .iphone, live, [.primary, .photo, .sidecar])
+        check(byID[telemetry[0]], .dji, telemetry, [.primary, .telemetry])
+        check(byID[sidecar[0]], .withSidecar, sidecar, [.primary, .sidecar])
+        XCTAssertEqual(bundles.flatMap(\.members).map(\.relativePath).sorted(), all.sorted())
+    }
+
     func testFoldersStaySeparate() throws {
         let first = "A/X3/VID_20250213_170428_00_036.insv"
         let second = "B/X3/LRV_20250213_170428_01_036.lrv"
@@ -99,6 +116,8 @@ final class VaultBundlesTests: XCTestCase {
                            try Fingerprint.id(of: card.appendingPathComponent(file.source.relativePath),
                                               byteSize: Int64(file.source.relativePath.utf8.count)))
         }
+        let first = try XCTUnwrap(files.first)
+        XCTAssertEqual(try Fingerprint.id(of: first.url, byteSize: first.source.byteSize), "fg1-b76c63ba3ed4638b7f93b12f")
         let raw = try XCTUnwrap(files.first { $0.capture360 != nil })
         XCTAssertEqual(raw.url.lastPathComponent, (primary as NSString).lastPathComponent)
         XCTAssertEqual(raw.source.byteSize, Int64(primary.utf8.count))
@@ -193,6 +212,12 @@ final class VaultBundlesTests: XCTestCase {
         let found = catalog.run(records, query, kind: .search, shots: true, order: .best, classifiedOnly: true)
         XCTAssertEqual(found.hits.map(\.record.id), [record.id])
         XCTAssertEqual(found.counts["kind"]?.first?.value, "360")
+        let index = SearchIndex(library: library)
+        try index.rebuild(from: records)
+        let cli = try index.search("360")
+        XCTAssertEqual(cli.map(\.id), [record.id])
+        XCTAssertEqual(cli.first?.isClassified, false)
+        XCTAssertEqual(cli.first?.description, "No preview yet")
         try await movie(lrv)
         let recovered = try await runFreePass()
         XCTAssertEqual(recovered.id, record.id)

@@ -264,7 +264,7 @@ case "report":
 case "search":
     let hits = try SearchIndex(library: library).search(arguments.joined(separator: " "))
     for hit in hits {
-        print("\(pad(hit.tier.rawValue, 10)) \(pad(size(hit.byteSize), 9)) \(hit.relativePath)\n           \(hit.description)")
+        print("\(pad(hit.isClassified ? hit.tier.rawValue : "360", 10)) \(pad(size(hit.byteSize), 9)) \(hit.relativePath)\n           \(hit.description)")
     }
     if hits.isEmpty { print("Nothing found.") }
 

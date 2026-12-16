@@ -11,13 +11,15 @@ public struct SearchIndex: Sendable {
         public var description: String
         public var byteSize: Int64
         public var inLibrary: Bool
+        /// A raw 360 clip can be found before there is a verdict. Its tier has no meaning yet.
+        public var isClassified: Bool = true
     }
 
     public let url: URL
 
     public init(library: Library) { url = library.indexURL }
 
-    /// Replaces the index with one row per classified record.
+    /// Replaces the index with one row per classified record or raw 360 recording.
     public func rebuild(from records: [ClipRecord]) throws {
         let db = try open()
         defer { sqlite3_close(db) }
@@ -40,16 +42,20 @@ public struct SearchIndex: Sendable {
         let dateFormatter = ISO8601DateFormatter()
         for record in records {
             try Task.checkCancellation()
-            guard let c = record.classification else { continue }
-            let entities = (c.facets.values.flatMap { $0 } + c.shots.flatMap(\.subjects)).joined(separator: " ")
+            let c = record.classification
+            guard c != nil || record.is360 else { continue }
+            let entities = c.map { ($0.facets.values.flatMap { $0 } + $0.shots.flatMap(\.subjects)).joined(separator: " ") } ?? ""
             let folders = record.source.folders.joined(separator: " ")
+            let description = c?.description ?? record.problem ?? record.source.filename
+            let kind = c?.kind.rawValue ?? ""
+            let rank = c.flatMap { Tier.allCases.firstIndex(of: $0.tier) } ?? Tier.allCases.count
             try insert(db, clips, [
-                record.id, record.source.relativePath, folders, c.tier.rawValue, Tier.allCases.firstIndex(of: c.tier)!, c.kind.rawValue,
+                record.id, record.source.relativePath, folders, c?.tier.rawValue ?? "", rank, kind,
                 record.media?.durationSeconds ?? 0, record.source.byteSize,
-                record.media?.recorded.map { dateFormatter.string(from: $0) } ?? "", c.quality, c.shot.creatorInFrame ? 1 : 0,
-                record.library == nil ? 0 : 1, c.description])
+                record.media?.recorded.map { dateFormatter.string(from: $0) } ?? "", c?.quality ?? 0, c?.shot.creatorInFrame == true ? 1 : 0,
+                record.library == nil ? 0 : 1, description])
             try insert(db, search,
-                       [record.id, c.description, c.tags.joined(separator: " "), entities, folders, c.kind.rawValue + (record.is360 ? " 360" : "")])
+                       [record.id, description, c?.tags.joined(separator: " ") ?? "", entities, folders, kind + (record.is360 ? " 360" : "")])
         }
         try exec(db, "COMMIT;")
         committed = true
@@ -77,7 +83,7 @@ public struct SearchIndex: Sendable {
             guard status == SQLITE_ROW else { throw error(db) }
             let string = { (i: Int32) in sqlite3_column_text(statement, i).map { String(cString: $0) } ?? "" }
             hits.append(Hit(id: string(0), relativePath: string(1), tier: Tier(rawValue: string(2)) ?? .unsure, description: string(3),
-                            byteSize: sqlite3_column_int64(statement, 4), inLibrary: sqlite3_column_int(statement, 5) == 1))
+                            byteSize: sqlite3_column_int64(statement, 4), inLibrary: sqlite3_column_int(statement, 5) == 1, isClassified: !string(2).isEmpty))
         }
         return hits
     }
