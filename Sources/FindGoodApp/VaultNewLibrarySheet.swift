@@ -36,6 +36,7 @@ struct VaultNewLibrarySheet: View {
         _step = State(initialValue: step)
         var start = draft ?? NewLibraryDraft()
         if start.org.isEmpty, let first = model.source.organisations.first { start.org = first.name; start.orgId = first.id }
+        else if start.org.isEmpty, let typed = model.source.suggestedOrganisation { start.org = typed }
         _draft = State(initialValue: start)
         _editing = State(initialValue: editing ?? VaultBriefEditing(preset: start.preset, words: start.words.isEmpty ? nil : start.words))
     }

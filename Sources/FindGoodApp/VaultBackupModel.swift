@@ -3,7 +3,8 @@ import FindGoodKit
 
 // Settings › Backup and the backup card on Ingest: the plain Google Drive mirror of the RAID's RawFootage
 // (docs/VAULT.md, "Google Drive backup").
-// INTEGRATION: `DriveBackup` implements `VaultBackupService` and pushes `setup` and `progress` into the model.
+// The app's service is `VaultBackupLive` (HomeBase.shared.backup() on the base, the paired base's GET /v1/backup
+// elsewhere); `VaultBackupFixture` only with `--vault-fixture` and in snapshots.
 
 /// How far setting the backup up has got.
 enum BackupSetup: Equatable {
@@ -95,11 +96,19 @@ enum BackupMath {
     func start()
     func setPaused(_ paused: Bool)
     func setSchedule(_ schedule: BackupSchedule)
+    /// The rclone remote and folder on Google Drive: "gdrive:FlightFormula/RawFootage".
+    func setRemote(_ remote: String)
 }
 
 @MainActor final class VaultBackupModel: ObservableObject {
     @Published var setup: BackupSetup = .notSetUp(rclone: nil, driveConnected: false)
     @Published var progress: BackupProgress?
+    /// On a Mac that isn't the base: the base's name, and the backup is shown read only.
+    @Published var readOnlyFrom: String?
+    /// The folder on Google Drive, as typed.
+    @Published var remote = ""
+    /// What to do next, or what went wrong, in plain words.
+    @Published var note: String?
     let service: VaultBackupService
 
     init(service: VaultBackupService) {
@@ -107,19 +116,8 @@ enum BackupMath {
         service.attach(self)
     }
 
-    /// INTEGRATION: swap `VaultBackupUnwired()` for `DriveBackup`'s service.
-    static let shared = VaultBackupModel(service: CommandLine.arguments.contains("--vault-fixture")
-                                         ? VaultBackupFixture(.running) : VaultBackupUnwired())
-}
-
-/// Until `DriveBackup` is wired: not set up, and nothing happens.
-@MainActor final class VaultBackupUnwired: VaultBackupService {
-    func attach(_ model: VaultBackupModel) { model.setup = .notSetUp(rclone: nil, driveConnected: false) }
-    func checkAgain() {}
-    func connectDrive() {}
-    func start() {}
-    func setPaused(_ paused: Bool) {}
-    func setSchedule(_ schedule: BackupSchedule) {}
+    /// The app's: the real backup, or the made-up one with `--vault-fixture`.
+    static let shared = VaultBackupModel(service: VaultFixtures.isOn ? VaultBackupFixture(.running) : VaultBackupLive())
 }
 
 /// Made-up backups for snapshots and `--vault-fixture`: 4.2 of 13 TB at 42 Mbps.
@@ -167,4 +165,5 @@ enum BackupMath {
         model?.progress?.status.paused = paused
     }
     func setSchedule(_ schedule: BackupSchedule) { model?.progress?.schedule = schedule }
+    func setRemote(_ remote: String) { model?.remote = remote }
 }

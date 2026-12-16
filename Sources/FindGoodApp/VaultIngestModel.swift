@@ -5,10 +5,8 @@ import FindGoodKit
 // The Ingest page's "Send home": a trip folder dropped in, sent to the home base, and each recording marked Safe to
 // clear once the base's arrival receipt matches it (docs/VAULT.md, "Ingest and arrival receipts").
 //
-// The page shows `VaultIngestModel`. What fills it is a `VaultIngestService`: today `VaultIngestFixture` (made-up
-// trips for snapshots and `--vault-fixture`) or `VaultIngestPlanOnly` (lists a dropped folder, sends nothing).
-// INTEGRATION: the upload queue (`UploadQueue` + `IngestReceiver` + `ClearanceBook`, Vault/Ingest/) implements
-// `VaultIngestService` and pushes `IngestTrip` / `IngestTransfer` into the model as jobs move.
+// The page shows `VaultIngestModel`. What fills it is a `VaultIngestService`: the app's is `VaultIngestLive` (the
+// upload queue, to the paired base or this Mac's own); `VaultIngestFixture` only with `--vault-fixture` and in snapshots.
 
 /// Where one recording (a capture bundle) has got to.
 enum IngestBundleState: Equatable, Sendable {
@@ -253,10 +251,8 @@ enum WifiCheck: Equatable {
         service.attach(self)
     }
 
-    /// The app's: the made-up trip with `--vault-fixture`, else a dropped folder listed but not sent.
-    /// INTEGRATION: swap `VaultIngestPlanOnly()` for the upload queue's service.
-    static let shared = VaultIngestModel(service: CommandLine.arguments.contains("--vault-fixture")
-                                         ? VaultIngestFixture(.midUpload) : VaultIngestPlanOnly())
+    /// The app's: trips sent to the home base, or the made-up trip with `--vault-fixture`.
+    static let shared = VaultIngestModel(service: VaultFixtures.isOn ? VaultIngestFixture(.midUpload) : VaultIngestLive.app())
 
     var paused: Bool { transfer.phase == .paused }
     var canPause: Bool {
@@ -385,50 +381,6 @@ enum VaultWords {
         guard let month else { return rest }
         return rest.isEmpty || rest.uppercased() == month ? month : "\(month) · \(rest)"
     }
-}
-
-// MARK: - Plan only
-
-/// The app's service until the upload queue is wired: lists a dropped folder into recordings (CaptureBundler, read
-/// only) and says no home base is connected. Nothing is sent.
-@MainActor final class VaultIngestPlanOnly: VaultIngestService {
-    private weak var model: VaultIngestModel?
-
-    func attach(_ model: VaultIngestModel) {
-        self.model = model
-        model.transfer = IngestTransfer(phase: .idle)
-    }
-
-    func open(folder: URL) {
-        Task.detached(priority: .userInitiated) {
-            let bundles = (try? CaptureBundler.bundles(in: folder)) ?? []
-            let first = bundles.compactMap { try? folder.appendingPathComponent($0.id).resourceValues(forKeys: [.creationDateKey]).creationDate }.min()
-            await MainActor.run { [weak self] in self?.show(folder: folder, bundles: bundles, firstDay: first) }
-        }
-    }
-
-    private func show(folder: URL, bundles: [CaptureBundle], firstDay: Date?) {
-        guard let model else { return }
-        let grouped = Dictionary(grouping: bundles) { bundle -> String in
-            let parts = bundle.id.split(separator: "/")
-            return parts.count > 1 ? String(parts[parts.count - 2]) : bundle.kind.words
-        }
-        let cameras = grouped.keys.sorted().map { name in
-            let members = grouped[name] ?? []
-            return IngestCamera(id: name, name: name, kind: members.first?.kind ?? .single,
-                                bundles: members.map { IngestBundle(bundle: $0, state: .waiting) })
-        }
-        let name = VaultWords.tripName(folder: folder.lastPathComponent, firstDay: firstDay)
-        model.trip = IngestTrip(name: name, suggestedName: name, folder: folder, cameras: cameras)
-        model.transfer = IngestTransfer(phase: .noBase, bytesTotal: cameras.reduce(0) { $0 + $1.bytes })
-    }
-
-    func setPaused(_ paused: Bool) {}
-    func setStarred(_ starred: Bool, bundle: String) { model?.update(bundle) { $0.starred = starred } }
-    func setSpeedLimit(_ mbps: Int?) { model?.transfer.speedLimit = mbps }
-    func rename(_ name: String) { model?.trip?.name = name }
-    func retry(bundle: String) {}
-    func testWifi() { model?.wifi = .failed("No home base to test against yet.") }
 }
 
 extension VaultIngestModel {

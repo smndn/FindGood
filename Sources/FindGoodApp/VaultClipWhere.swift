@@ -68,6 +68,12 @@ struct VaultClipWhere: View {
                     }
                     .background(RoundedRectangle(cornerRadius: 8).fill(tone.card))
                     .overlay(RoundedRectangle(cornerRadius: 8).stroke(tone.rule))
+                    if model.getting == record.id {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text(model.getProgress ?? "Starting…").font(.system(size: 11.5)).foregroundStyle(tone.muted).monospacedDigit()
+                        }
+                    }
                 }
             }
         }

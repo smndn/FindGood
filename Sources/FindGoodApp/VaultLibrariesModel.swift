@@ -2,21 +2,9 @@ import SwiftUI
 import FindGoodKit
 
 // The Libraries page's data: each library as the page shows it, where its files are, and the few things the page
-// can ask of the vault. Fed by a `VaultLibrariesSource`; today that is `VaultLibrariesFixture` (numbers measured
-// 2026-12-16), until identity (LibraryInfo.id/org/formerNames, Library.rename), the locations registry, mirror sync,
-// Drive backup and RoutePlanner land.
-//
-// INTEGRATION: replace `VaultLibrariesModel.shared`'s fixture with a source built on the real vault:
-//   libraries    ← every LibraryInfo this Mac knows (+ the base's `GET /v1/libraries` for ones not attached),
-//                  counts/sizes from the catalogue, `brief.json`, LocationRegistry + volume/Drive/base reachability,
-//                  BackupStatus for the Drive pill.
-//   organisations← GoodJunkModel's orgs when signed in (empty = typed).
-//   rename       ← Library.rename(to:) (keeps formerNames so CutGood's `<kind>:<old name>` still resolves).
-//   setBrief     ← Brief.save to the library's briefURL; the reader then re-reads clips whose brief id changed.
-//   create       ← make the library folder, LibraryInfo (VaultID.make("lib"), org), brief.json, locations.json.
-//   whereIs      ← the clip's ClipLocations + RoutePlanner's RouteChoice for the chosen shot.
-//   get          ← fetch along the route (local open / base section or original / rclone from Drive).
-//   refine       ← BriefRefiner.refine with an AIClient built from the app's AI settings.
+// can ask of the vault. Fed by a `VaultLibrariesSource`: the app's is `VaultLibrariesLive` (the libraries chosen in
+// FindGood and added on the page, read from their `.findgood` folders); `VaultLibrariesFixture` (numbers measured
+// 2026-12-16) only with `--vault-fixture` and in snapshots.
 
 /// One library, as the Libraries page shows it.
 struct VaultLibrarySummary: Identifiable, Equatable {
@@ -90,6 +78,8 @@ struct VaultLibrarySummary: Identifiable, Equatable {
     var brief: Brief?
     var readOnly = false
     var formerNames: [String] = []
+    /// A library from before the vault: no permanent id or no list of drives yet (Set Up for the Vault).
+    var needsSetUp = false
 
     var master: VaultLocationSummary? { locations.first { $0.location.role == .master } }
 }
@@ -210,6 +200,21 @@ protocol VaultLibrariesSource: AnyObject {
     func whereIs(_ record: ClipRecord, section: ClosedRange<Double>?) -> VaultClipWhereabouts?
     func get(_ route: VaultRoute, clipId: String) async throws
     func refine(_ draft: BriefDraft, words: String, library: String) async throws -> BriefDraft
+    /// The model the source tells when its libraries change.
+    func attach(_ model: VaultLibrariesModel)
+    /// Reads the libraries again.
+    func refresh()
+    /// Gives a library from before the vault its permanent id and its list of drives.
+    func setUp(_ libraryId: String) async throws
+    /// The organisation typed last, for a new library when there's no Good Junk list.
+    var suggestedOrganisation: String? { get }
+}
+
+extension VaultLibrariesSource {
+    func attach(_ model: VaultLibrariesModel) {}
+    func refresh() {}
+    func setUp(_ libraryId: String) async throws {}
+    var suggestedOrganisation: String? { nil }
 }
 
 /// The Libraries page's state: the libraries, which sheet is open, and what's happening.
@@ -230,8 +235,13 @@ final class VaultLibrariesModel: ObservableObject {
         }
     }
 
-    // INTEGRATION: the real source (see the top of this file).
-    static let shared = VaultLibrariesModel(source: VaultLibrariesFixture())
+    /// The app's: the real libraries, or the made-up ones with `--vault-fixture`.
+    static let shared = VaultLibrariesModel(source: VaultFixtures.isOn ? VaultLibrariesFixture() : VaultLibrariesLive())
+
+    /// Connects the app's page to the app's libraries (once the app has its models).
+    static func connect(_ review: ReviewModel) {
+        (shared.source as? VaultLibrariesLive)?.connect(review, backup: .shared, link: .shared)
+    }
 
     let source: any VaultLibrariesSource
     @Published private(set) var libraries: [VaultLibrarySummary] = []
@@ -242,13 +252,21 @@ final class VaultLibrariesModel: ObservableObject {
     @Published var problem: String?
     /// A route being fetched (clip id), so its button says so.
     @Published var getting: String?
+    /// How the fetch is going: "42% of 2.1 GB · 48 Mbps".
+    @Published var getProgress: String?
+    /// The library waiting for its one-line OK before Set Up for the Vault.
+    @Published var confirmSetUp: String?
+    /// A library whose What to Look For was just saved: offer to read its clips again (from Gather, which shows the cost).
+    @Published var briefSaved: String?
 
     init(source: any VaultLibrariesSource) {
         self.source = source
         libraries = source.libraries
+        source.attach(self)
     }
 
     func reload() { libraries = source.libraries }
+    func refresh() { source.refresh() }
 
     func library(_ id: String) -> VaultLibrarySummary? { libraries.first { $0.id == id } }
 
@@ -270,8 +288,17 @@ final class VaultLibrariesModel: ObservableObject {
     }
 
     func setBrief(_ id: String, _ brief: Brief) async {
-        do { try await source.setBrief(id, brief); reload(); sheet = nil }
+        do {
+            try await source.setBrief(id, brief); reload(); sheet = nil
+            if let library = library(id), library.total?.count ?? 0 > 0 { briefSaved = library.name }
+        }
         catch { problem = "Couldn't save what to look for: \(error.localizedDescription)" }
+    }
+
+    func setUp(_ id: String) async {
+        confirmSetUp = nil
+        do { try await source.setUp(id); reload() }
+        catch { problem = "Couldn't set it up: \(error.localizedDescription)" }
     }
 
     func create(_ draft: NewLibraryDraft) async {
@@ -281,7 +308,7 @@ final class VaultLibrariesModel: ObservableObject {
 
     func get(_ route: VaultRoute, clipId: String) async {
         getting = clipId
-        defer { getting = nil }
+        defer { getting = nil; getProgress = nil }
         do { try await source.get(route, clipId: clipId) }
         catch { problem = "Couldn't get the clip: \(error.localizedDescription)" }
     }

@@ -274,7 +274,7 @@ struct VaultTripHeader: View {
                         }
                     }
                     Text("·").foregroundStyle(Tone.muted)
-                    Text("\(Format.count(trip.count)) recordings · \(VaultWords.size(trip.bytes))").font(Palette.mono(10)).foregroundStyle(Tone.muted)
+                    Text("\(Format.count(trip.count)) \(trip.count == 1 ? "recording" : "recordings") · \(VaultWords.size(trip.bytes))").font(Palette.mono(10)).foregroundStyle(Tone.muted)
                 }
                 .padding(.top, 6)
                 if trip.safe < trip.count {
@@ -384,7 +384,7 @@ struct VaultBundleList: View {
             KindTile(kind: camera.kind, size: 30)
             VStack(alignment: .leading, spacing: 1) {
                 Text(camera.name).font(Palette.display(20))
-                Text("\(camera.bundles.count) recordings · \(VaultWords.size(camera.bytes))").font(Palette.mono(10)).foregroundStyle(Tone.muted)
+                Text("\(camera.bundles.count) \(camera.bundles.count == 1 ? "recording" : "recordings") · \(VaultWords.size(camera.bytes))").font(Palette.mono(10)).foregroundStyle(Tone.muted)
             }
             Spacer()
             VStack(alignment: .trailing, spacing: 4) {

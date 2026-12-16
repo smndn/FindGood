@@ -10,10 +10,30 @@ struct VaultBackupSettings: View {
 
     var body: some View {
         Form {
+            if let base = model.readOnlyFrom {
+                Section {
+                    HStack(spacing: 10) {
+                        Image(systemName: "macstudio").foregroundStyle(Tone.blue)
+                        Text("The backup runs on \(base). Change it there, in Settings › Backup.").font(.system(size: 12))
+                    }
+                }
+            }
+            if let note = model.note {
+                Section {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "info.circle").foregroundStyle(Tone.amber)
+                        Text(note).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                        Spacer(minLength: 0)
+                        Button { model.note = nil } label: { Image(systemName: "xmark").font(.system(size: 10)) }
+                            .buttonStyle(.borderless).accessibilityLabel("Close")
+                    }
+                }
+            }
             switch model.setup {
-            case .notSetUp(let rclone, let connected): setUp(rclone: rclone, connected: connected)
+            case .notSetUp(let rclone, let connected):
+                if model.readOnlyFrom == nil { setUp(rclone: rclone, connected: connected) }
             case .ready:
-                if let progress = model.progress { running(progress) }
+                if let progress = model.progress { running(progress).disabled(model.readOnlyFrom != nil) }
             }
         }
         .formStyle(.grouped)
@@ -53,9 +73,20 @@ struct VaultBackupSettings: View {
                 }
             }
             step(2, "Connect Google Drive", done: connected,
-                 detail: connected ? "Connected." : "Opens Google in your browser to let rclone upload to your Drive.") {
-                if !connected {
-                    Button("Connect Google Drive…") { model.service.connectDrive() }.disabled(rclone == nil)
+                 detail: connected ? "Backs up to \(model.remote)." : "Once, in Terminal: rclone config makes a Google Drive remote. Then type the folder on Drive here.") {
+                VStack(alignment: .leading, spacing: 8) {
+                    if !connected {
+                        Button("Open Terminal…") { model.service.connectDrive() }.disabled(rclone == nil)
+                            .help("Copies rclone config and opens Terminal. FindGood never signs in to Google for you.")
+                    }
+                    HStack(spacing: 8) {
+                        TextField("Folder on Drive", text: $model.remote, prompt: Text("gdrive:FlightFormula/RawFootage"))
+                            .font(.system(size: 12, design: .monospaced))
+                            .frame(maxWidth: 300)
+                            .onSubmit { model.service.setRemote(model.remote) }
+                        Button("Save") { model.service.setRemote(model.remote) }.controlSize(.small)
+                            .disabled(rclone == nil || model.remote.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
                 }
             }
             step(3, "Start", done: false,

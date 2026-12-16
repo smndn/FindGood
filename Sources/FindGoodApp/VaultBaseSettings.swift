@@ -59,6 +59,18 @@ struct VaultBaseSettings: View {
                     Text(model.running ? "Answering" + (model.since.map { " since \($0.formatted(.dateTime.weekday(.wide).hour().minute()))" } ?? "") : "Stopped")
                 }
             }
+            if let problem = model.problem {
+                Text(problem).font(.system(size: 11)).foregroundStyle(Tone.danger).fixedSize(horizontal: false, vertical: true)
+            }
+            LabeledContent("Trips go to") {
+                HStack(spacing: 8) {
+                    Text(model.masterRoot ?? "Not chosen yet").font(.system(size: 12, design: model.masterRoot == nil ? .default : .monospaced))
+                        .foregroundStyle(model.masterRoot == nil ? .secondary : .primary)
+                        .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                    Button("Choose…") { chooseMasterRoot() }.controlSize(.small)
+                        .help("The RAID's RawFootage folder. Trips sent home are filed here; nothing in it is moved or deleted.")
+                }
+            }
             ForEach(model.addresses, id: \.host) { address in
                 LabeledContent(address.label) {
                     HStack(spacing: 6) {
@@ -172,8 +184,11 @@ struct VaultBaseSettings: View {
             Section {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(model.accountBases == nil ? "Connect to your home base" : "Or type its code").font(.system(size: 13, weight: .semibold))
-                    Text("On the home base, open Settings › Home base and click Show a Code. Type the 6 digits here.")
+                    Text("On the home base, open Settings › Home base and click Show a Code. Type its address and the 6 digits here.")
                         .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    TextField("Address", text: $model.address, prompt: Text("studio.local"))
+                        .frame(maxWidth: 280)
+                        .help("Its name on the network, or its Tailscale name. FindGood adds the port (7788).")
                     HStack(spacing: 12) {
                         TextField("Pairing code", text: $model.code, prompt: Text("000 000"))
                             .labelsHidden()
@@ -187,7 +202,7 @@ struct VaultBaseSettings: View {
                             .accessibilityLabel("Pairing code")
                         Button("Connect") { connectWithCode() }
                             .buttonStyle(.borderedProminent)
-                            .disabled(digits.count != 6 || model.connection == .connecting)
+                            .disabled(digits.count != 6 || model.address.trimmingCharacters(in: .whitespaces).isEmpty || model.connection == .connecting)
                         if model.connection == .connecting { ProgressView().controlSize(.small) }
                     }
                     if case .failed(let why) = model.connection {
@@ -201,6 +216,15 @@ struct VaultBaseSettings: View {
                 }
             }
         }
+    }
+
+    private func chooseMasterRoot() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.message = "Choose the RAID's RawFootage folder. Trips sent home are filed into it."
+        panel.prompt = "Choose"
+        if panel.runModal() == .OK, let url = panel.url { model.service.setMasterRoot(url.path) }
     }
 
     private var digits: String { model.code.filter(\.isNumber) }
@@ -238,6 +262,10 @@ struct VaultPairingCode: View {
                 .accessibilityLabel("Pairing code \(pairing.code.map(String.init).joined(separator: " "))")
                 VStack(alignment: .leading, spacing: 6) {
                     Meter(fraction: left / PairingCode.lasts, tint: left < 60 ? Tone.amber : Tone.blue, height: 3, track: Color.primary.opacity(0.08))
+                    if !pairing.scopes.isEmpty {
+                        Text("It will be able to: " + VaultWords.scopes(pairing.scopes).lowercased() + ".")
+                            .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
                     HStack {
                         Text("Type it on the other Mac, in Settings › Home base.").font(.system(size: 11)).foregroundStyle(.secondary)
                         Spacer()

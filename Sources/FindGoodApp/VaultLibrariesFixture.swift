@@ -1,9 +1,9 @@
 import Foundation
 import FindGoodKit
 
-/// The Libraries page's stand-in for the vault, with the libraries as measured on 2026-12-16. Nothing here reads a
-/// drive, the network or the AI; changes are kept in memory. INTEGRATION: replaced by the real source
-/// (VaultLibrariesModel.swift, top).
+/// The Libraries page's stand-in for the vault, with the libraries as measured on 2026-12-16, for snapshots and
+/// `--vault-fixture`. Nothing here reads a drive, the network or the AI; changes are kept in memory. The app's real
+/// source is `VaultLibrariesLive`.
 @MainActor
 final class VaultLibrariesFixture: VaultLibrariesSource {
     /// Which "where is this clip" the fixture answers with.
