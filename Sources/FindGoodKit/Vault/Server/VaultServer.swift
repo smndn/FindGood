@@ -225,8 +225,14 @@ public final class VaultServer: @unchecked Sendable {
                 throw VaultError.badRequest("Send two parts: “provenance” (JSON) and “file”.")
             }
             guard provenancePart.length <= 1 << 20 else { throw VaultError.tooLarge("The provenance part is too big.") }
-            var provenance = try decodeProvenance(try Multipart.read(provenancePart, from: body))
-            if provenance.fileName.isEmpty, let name = filePart.fileName { provenance.fileName = name }
+            var json = try Multipart.read(provenancePart, from: body)
+            // The file part's own name stands in when the provenance doesn't give one.
+            if let name = filePart.fileName, var fields = (try? JSONSerialization.jsonObject(with: json)) as? [String: Any],
+               (fields["fileName"] as? String ?? "").isEmpty {
+                fields["fileName"] = name
+                json = try JSONSerialization.data(withJSONObject: fields)
+            }
+            let provenance = try decodeProvenance(json)
             let extracted = body.deletingLastPathComponent().appendingPathComponent("intake-\(UUID().uuidString)")
             defer { try? FileManager.default.removeItem(at: extracted) }
             let hash = try Multipart.copy(filePart, from: body, to: extracted)

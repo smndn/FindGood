@@ -10,7 +10,7 @@ enum VaultCommands {
       findgood serve [--library <folder>]... [--port 7788] [--listen local|lan|all] [--name "Studio"] [--state <folder>]
           Answer the vault's HTTP API and MCP (POST /mcp). Without --library: the B-roll and Overlay libraries chosen in
           FindGood. --listen local (the default) is this Mac only; lan lets in the local network and Tailscale; all, anyone.
-      findgood mcp [--library <folder>]...
+      findgood mcp [--library <folder>]... [--state <folder>]
           MCP over stdio for an agent: claude mcp add findgood -- findgood mcp
           Talks to a base with FINDGOOD_URL and FINDGOOD_TOKEN set, else reads the libraries here (--library, or FindGood's).
       findgood tokens add --name "CutGood on the Air" --scopes read,preview,original
@@ -61,8 +61,8 @@ enum VaultCommands {
                     mcp = VaultMCP(calls: client, localFiles: true)
                 } else {
                     let libraries = try libraries(paths)
-                    let state = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-                        .appendingPathComponent("FindGood/MCP", isDirectory: true)
+                    let state = option("--state").map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath, isDirectory: true) }
+                        ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("FindGood/MCP", isDirectory: true)
                     let service = VaultService(configuration: VaultServer.Configuration(libraries: libraries, stateFolder: state, tokens: tokens))
                     mcp = VaultMCP(calls: service, localFiles: true)
                 }
