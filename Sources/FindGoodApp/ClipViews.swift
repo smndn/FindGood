@@ -142,6 +142,14 @@ struct HitCard: View {
     }
 }
 
+/// Check which companions are here only when Finder is requested.
+@MainActor private func revealCapture(_ record: ClipRecord, at url: URL) async {
+    let files = await Task.detached(priority: .userInitiated) {
+        record.capture360?.files(beside: url) ?? [url]
+    }.value
+    NSWorkspace.shared.activateFileViewerSelecting(files)
+}
+
 /// Resolve the whole media file when requested, without waking drives for every visible card.
 struct ShowInFinderButton: View {
     @EnvironmentObject private var model: ReviewModel
@@ -157,7 +165,7 @@ struct ShowInFinderButton: View {
                 let url = await model.locateMedia(record)
                 locating = false
                 if let url {
-                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                    await revealCapture(record, at: url)
                 } else {
                     unavailable = true
                 }
@@ -245,7 +253,14 @@ struct ClipDetail: View {
             media = url
             // A still shows as its picture, not in a player.
             guard (record.media?.durationSeconds ?? 0) > 0 else { return }
-            let player = AVPlayer(url: url)
+            let player: AVPlayer
+            if let capture = record.capture360 {
+                let playback = await Task.detached(priority: .userInitiated) { capture.playbackURL(beside: url) }.value
+                guard let playback, !Task.isCancelled else { return }
+                player = AVPlayer(playerItem: AVPlayerItem(asset: Capture360.asset(playback)))
+            } else {
+                player = AVPlayer(url: url)
+            }
             player.isMuted = true
             let start = startAt ?? quote?.start ?? shot?.start ?? ClipSearch.shots(record, root: model.home(record)?.root).first?.start ?? 0
             await player.seek(to: CMTime(seconds: start, preferredTimescale: 600))
@@ -301,7 +316,7 @@ struct ClipDetail: View {
     private var buttons: some View {
         HStack(spacing: 4) {
             if let url = media {
-                Button { NSWorkspace.shared.activateFileViewerSelecting([url]) } label: { Label("Show in Finder", systemImage: "folder") }
+                Button { Task { await revealCapture(record, at: url) } } label: { Label("Show in Finder", systemImage: "folder") }
                     .help("Show in Finder")
             }
             Button { withAnimation(Metrics.move) { showingMore.toggle() } } label: {
@@ -472,7 +487,9 @@ struct SheetFrame: View {
         let image = model.cachedFrame(record, index: index) ?? (loadedKey == key ? loaded : nil)
         Color.black.aspectRatio(16 / 9, contentMode: .fit)
             .overlay {
-                if let image {
+                if record.is360, record.sheet == nil, let problem = record.problem {
+                    Text(problem).font(.system(size: 12)).foregroundStyle(Palette.onScreen)
+                } else if let image {
                     Image(nsImage: image).resizable().aspectRatio(contentMode: fill ? .fill : .fit)
                 } else if record.sheet == nil {
                     Image(systemName: "film").foregroundStyle(Palette.onScreen.opacity(0.3))

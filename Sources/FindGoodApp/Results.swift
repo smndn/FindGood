@@ -80,12 +80,12 @@ final class Results: ObservableObject {
     var facets: [SearchFacet] { SearchFacet.all(brief: app.map { kind == .overlay ? $0.overlayBrief : $0.brief } ?? .aviation) }
     var selectedHit: SearchHit? { hits.first { $0.id == selection } }
 
-    /// The records a shelf starts from, before words and filters. Search sees only what is on the
-    /// drive: B-roll that was copied, and everything in the Overlay library.
+    /// The records a shelf starts from, before words and filters. Search sees copied B-roll, raw
+    /// 360 recordings (even those still waiting for a preview), and everything in Overlay.
     nonisolated static func base(_ shelf: Shelf, _ records: [ClipRecord]) -> [ClipRecord] {
         switch shelf {
-        case .onDrive: records.filter { $0.library != nil || $0.origin != nil }
-        case .spoken: records.filter { ($0.library != nil || $0.origin != nil) && $0.hasTranscript }
+        case .onDrive: records.filter { $0.library != nil || $0.origin != nil || $0.is360 }
+        case .spoken: records.filter { ($0.library != nil || $0.origin != nil || $0.is360) && $0.hasTranscript }
         case .tier(let tier): records.filter { $0.classification?.tier == tier }
         case .kept: records.filter { $0.keeps && $0.library == nil }
         case .library: records.filter { $0.library != nil }

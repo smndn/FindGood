@@ -30,13 +30,16 @@ public struct SearchFacet: Sendable, Identifiable {
                 if record.classification?.light == "indoor" { return ["indoor"] }
                 return [record.facts?.sun?.light ?? record.classification?.light].compactMap { $0 }
             },
-            "kind": SearchFacet("kind", "Kind") { $0.classification.map { [$0.kind.rawValue] } ?? [] },
+            "kind": SearchFacet("kind", "Kind") { record in
+                (record.classification.map { [$0.kind.rawValue] } ?? []) + (record.is360 ? ["360"] : [])
+            },
             "tier": SearchFacet("tier", "Tier") { $0.classification.map { [$0.tier.title] } ?? [] },
             "weather": SearchFacet("weather", "Weather") { $0.classification?.weather.map { [$0] } ?? [] },
             "people": SearchFacet("people", "People") { $0.classification?.people.map { [$0] } ?? [] },
             "sounds": SearchFacet("sounds", "Sounds") { $0.facts?.speech?.sounds ?? [] },
             "shape": SearchFacet("shape", "Shape") { record in
-                (record.facts.map { [$0.orientation.rawValue] } ?? []) + (record.facts?.slowMotion == true ? ["slow-motion"] : [])
+                guard let facts = record.facts, facts.orientation != .unknown else { return [] }
+                return [facts.orientation.rawValue] + (facts.slowMotion ? ["slow-motion"] : [])
             }
         ]
         for facet in brief.facets where !["airports", "visible_text", "registrations"].contains(facet.key) {
@@ -107,6 +110,7 @@ public enum ClipSearch {
     public static func recordText(_ record: ClipRecord) -> String {
         var parts = record.source.folders + [record.source.filename]
         parts += record.places.flatMap { [$0.airport ?? "", $0.city, $0.countryName, $0.region] }
+        if record.is360 { parts.append("360") }
         if let camera = record.facts?.camera { parts.append(camera) }
         // A meme is found by its caption as much as by its picture.
         if let words = record.screenText { parts.append(words) }
@@ -149,7 +153,7 @@ public enum ClipSearch {
         return records.filter { record in
             // A music track is never footage: the Music tab finds it (`MusicSearch`).
             if record.isMusic { return false }
-            if classifiedOnly, record.classification == nil { return false }
+            if classifiedOnly, record.classification == nil, !record.is360 { return false }
             if let c = record.classification {
                 if query.minimumQuality > 0, c.quality < query.minimumQuality { return false }
                 if query.heroOnly, !c.hero, !c.shots.contains(where: \.hero) { return false }

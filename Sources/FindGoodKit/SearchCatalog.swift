@@ -204,7 +204,7 @@ public struct SearchCatalog: Sendable {
                 if !words.isEmpty, !state.isExtras(slot), !spoken!.contains(slot) { continue }
             }
             if record.isMusic { continue }
-            if classifiedOnly, record.classification == nil { continue }
+            if classifiedOnly, record.classification == nil, !record.is360 { continue }
             if let c = record.classification {
                 if query.minimumQuality > 0, c.quality < query.minimumQuality { continue }
                 if query.heroOnly, !c.hero, !c.shots.contains(where: \.hero) { continue }

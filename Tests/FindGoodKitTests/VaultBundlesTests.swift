@@ -83,4 +83,153 @@ final class VaultBundlesTests: XCTestCase {
         check(bundles.first { $0.id == first }, .insta360, [first], [.primary])
         check(bundles.first { $0.id == second }, .insta360, [second], [.preview])
     }
+
+    private let primary = "X3/VID_20240113_205821_00_036.insv"
+    private let lens = "X3/VID_20240113_205821_10_036.insv"
+    private let lrv = "X3/LRV_20240113_205821_11_036.LRV"
+
+    func testScanKeepsOrdinaryVideosAndOnlyOneInstaClip() throws {
+        let flat = ["A.MOV", "B.mp4", "C.M4v", "X3/VID_20240113_205821_00_036.MP4"]
+        try write(flat + [primary, lens, lrv, "B.clean.mp4", ".hidden.mp4", "LRV_20250208_091223_01_001.lrv", "photo.insp"])
+        let files = try SourceScan.scan(root: card)
+        XCTAssertEqual(files.map(\.source.relativePath), (flat + [primary]).sorted())
+        for file in files where flat.contains(file.source.relativePath) {
+            XCTAssertNil(file.capture360)
+            XCTAssertEqual(try Fingerprint.id(of: file.url, byteSize: file.source.byteSize),
+                           try Fingerprint.id(of: card.appendingPathComponent(file.source.relativePath),
+                                              byteSize: Int64(file.source.relativePath.utf8.count)))
+        }
+        let raw = try XCTUnwrap(files.first { $0.capture360 != nil })
+        XCTAssertEqual(raw.url.lastPathComponent, (primary as NSString).lastPathComponent)
+        XCTAssertEqual(raw.source.byteSize, Int64(primary.utf8.count))
+        XCTAssertEqual(raw.capture360?.bundle.members.map(\.relativePath), [primary, lens, lrv])
+    }
+
+    private func runFreePass() async throws -> ClipRecord {
+        var options = Pipeline.Options()
+        options.localOnly = true
+        options.transcribe = false
+        let finished = expectation(description: "Finished the clip")
+        try await Pipeline(library: library, options: options).run(source: card) { event in
+            switch event {
+            case .failed(_, let reason, _, _): XCTFail(reason)
+            case .finished: finished.fulfill()
+            case .scanned(let files, _): XCTAssertEqual(files, 1)
+            default: break
+            }
+        }
+        await fulfillment(of: [finished], timeout: 1)
+        let records = library.records()
+        XCTAssertEqual(records.count, 1)
+        return try XCTUnwrap(records.first)
+    }
+
+    func testSheetFactsAndPlaybackUseLRVButIDUsesPrimary() async throws {
+        try write([primary, lens])
+        try await movie(lrv)
+        var record = try await runFreePass()
+        let url = card.appendingPathComponent(primary)
+        XCTAssertEqual(record.id, try Fingerprint.id(of: url, byteSize: Int64(primary.utf8.count)))
+        XCTAssertEqual(record.source.relativePath, primary)
+        XCTAssertTrue(record.is360)
+        XCTAssertNil(record.problem)
+        let capture = try XCTUnwrap(record.capture360)
+        XCTAssertEqual(capture.analysisPath, lrv)
+        XCTAssertEqual(capture.files(beside: url).map(\.lastPathComponent), [primary, lens, lrv].map { ($0 as NSString).lastPathComponent })
+        XCTAssertEqual(capture.playbackURL(beside: url)?.lastPathComponent, (lrv as NSString).lastPathComponent)
+        XCTAssertEqual(try XCTUnwrap(record.media).width, 160)
+        XCTAssertNotNil(record.facts?.visual)
+        XCTAssertNotNil(record.sheet)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: library.sheetURL(record.id).path))
+        let again = try await runFreePass()
+        XCTAssertEqual(again.capture360, capture)
+        let media = try XCTUnwrap(record.media), sheet = try XCTUnwrap(record.sheet)
+        XCTAssertTrue(Classifier.prompt(record: record, media: media, layout: sheet, brief: .aviation).contains("fisheye or equirectangular"))
+        record.media?.durationSeconds = 360
+        record.facts?.speech = Facts.Speech(share: 0.9, longestRunSeconds: 300, ranges: [], sounds: [])
+        XCTAssertNil(PreScreen.reason(record))
+        record.source.relativePath = "flat.mp4"
+        record.facts?.capture360 = nil
+        XCTAssertNotNil(PreScreen.reason(record))
+        XCTAssertFalse(Classifier.prompt(record: record, media: media, layout: sheet, brief: .aviation).contains("fisheye or equirectangular"))
+    }
+
+    func testLensFallbackAndPreviewReplacement() async throws {
+        try await movie(primary, width: 192)
+        let first = try await runFreePass()
+        XCTAssertEqual(first.capture360?.analysisPath, primary)
+        XCTAssertEqual(first.media?.width, 192)
+        XCTAssertNotNil(first.sheet)
+        try write([lrv])
+        let broken = try await runFreePass()
+        XCTAssertEqual(broken.capture360?.analysisPath, primary)
+        XCTAssertNotNil(broken.sheet)
+        try FileManager.default.removeItem(at: card.appendingPathComponent(lrv))
+        try await movie(lrv)
+        let repaired = try await runFreePass()
+        XCTAssertEqual(repaired.id, first.id)
+        XCTAssertEqual(repaired.capture360?.analysisPath, lrv)
+        XCTAssertEqual(repaired.media?.width, 160)
+        XCTAssertNotNil(repaired.sheet)
+    }
+
+    func testNoPreviewStillFinishesAndIsSearchable() async throws {
+        try write([primary, lens])
+        let record = try await runFreePass()
+        XCTAssertEqual(record.problem, "No preview yet")
+        XCTAssertNil(record.sheet)
+        XCTAssertNil(record.media)
+        XCTAssertNil(record.classification)
+        XCTAssertNil(record.capture360?.analysisPath)
+        XCTAssertEqual(record.capture360?.bundle.members.map(\.relativePath), [primary, lens])
+        let other = ClipRecord(id: "other", source: .init(root: card.path, relativePath: "flat.mp4", byteSize: 1, modified: Date()))
+        let records = [record, other]
+        let catalog = SearchCatalog(records: records, brief: .aviation)
+        var query = SearchQuery()
+        query.chosen["kind"] = ["360"]
+        query.text = "360"
+        let hits = ClipSearch.search(records, query, facets: catalog.facets, shots: false)
+        XCTAssertEqual(hits.map(\.record.id), [record.id])
+        let found = catalog.run(records, query, kind: .search, shots: true, order: .best, classifiedOnly: true)
+        XCTAssertEqual(found.hits.map(\.record.id), [record.id])
+        XCTAssertEqual(found.counts["kind"]?.first?.value, "360")
+        try await movie(lrv)
+        let recovered = try await runFreePass()
+        XCTAssertEqual(recovered.id, record.id)
+        XCTAssertNotNil(recovered.sheet)
+        XCTAssertNil(recovered.problem)
+    }
+
+    /// A small MP4 with a changing picture, saved under the camera's extension.
+    private func movie(_ path: String, width: Int = 160) async throws {
+        let url = card.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let temp = root.appendingPathComponent("fixture.mp4")
+        let writer = try AVAssetWriter(outputURL: temp, fileType: .mp4)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: 96
+        ])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: 96
+        ])
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+        let pool = try XCTUnwrap(adaptor.pixelBufferPool)
+        for frame in 0..<20 {
+            while !input.isReadyForMoreMediaData && writer.status == .writing { try await Task.sleep(for: .milliseconds(5)) }
+            var buffer: CVPixelBuffer?
+            CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer)
+            let pixels = try XCTUnwrap(buffer)
+            CVPixelBufferLockBaseAddress(pixels, [])
+            memset(CVPixelBufferGetBaseAddress(pixels), Int32(40 + frame * 6), CVPixelBufferGetDataSize(pixels))
+            CVPixelBufferUnlockBaseAddress(pixels, [])
+            XCTAssertTrue(adaptor.append(pixels, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 10)))
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        XCTAssertEqual(writer.status, .completed, writer.error?.localizedDescription ?? "")
+        try FileManager.default.moveItem(at: temp, to: url)
+    }
 }

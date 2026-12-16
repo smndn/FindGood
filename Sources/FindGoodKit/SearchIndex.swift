@@ -49,7 +49,7 @@ public struct SearchIndex: Sendable {
                 record.media?.recorded.map { dateFormatter.string(from: $0) } ?? "", c.quality, c.shot.creatorInFrame ? 1 : 0,
                 record.library == nil ? 0 : 1, c.description])
             try insert(db, search,
-                       [record.id, c.description, c.tags.joined(separator: " "), entities, folders, c.kind.rawValue])
+                       [record.id, c.description, c.tags.joined(separator: " "), entities, folders, c.kind.rawValue + (record.is360 ? " 360" : "")])
         }
         try exec(db, "COMMIT;")
         committed = true
