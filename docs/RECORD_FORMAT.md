@@ -116,6 +116,15 @@ Found videos are cut at their edit points (ffmpeg's scene detector over every fr
 
 Readers take the described B-roll shots (`use` broll, an `about`, no `sameAs`, not short, black or a title) in place of `classification.shots`; until a clip is described, its classifier shots stand. A shot's feature prints, used only to confirm two shots are the same picture, live in `.findgood/prints/<id>.json`, and names the AI added in `.findgood/names.json`.
 
+## 360 recordings
+
+One raw Insta360 recording has one clip. Its `source` and `fg1-` fingerprint belong to the primary `.insv` (normally the `_00_` lens). A second lens, preview, or photo never creates another clip. A flat export such as an MP4 is still an ordinary video.
+
+- `facts.capture360.bundle` holds the capture ID (primary relative path), kind and ordered `members`. Each member has `relativePath` under the source root, `role` (primary, lens, preview, photo or sidecar), `bytes` and an optional `sha256`. A listing alone does not verify a copy.
+- `facts.capture360.analysisPath` names the member used for `media`, speech, transcript, picture changes and sheet. FindGood tries the LRV first, then the primary lens. Dimensions and frame rate describe that view. `previewModified` helps a rescan notice a replacement preview.
+- If neither file yields pictures, the record keeps its bundle and folder facts. `problem` reads “No preview yet”, `orientation` is `unknown`, and `analysisPath`, `media` and `sheet` are absent. The next scan tries again.
+- Search includes the word `360` and the Kind filter value `360` even before classification. This is independent of the AI's `classification.kind`, so a recording can also be a window view, for example.
+
 ## `facts`: free, local, recomputed when their `version` changes
 
 | Field | How |

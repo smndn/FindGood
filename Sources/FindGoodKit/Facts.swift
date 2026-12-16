@@ -30,7 +30,10 @@ public struct Facts: Codable, Equatable, Sendable {
     public var speech: Speech?
     public var visual: Visual?
 
-    public enum Orientation: String, Codable, Sendable { case horizontal, vertical, square }
+    /// Kept even for a recording whose pictures can't be opened yet.
+    public var capture360: Capture360? = nil
+
+    public enum Orientation: String, Codable, Sendable { case horizontal, vertical, square, unknown }
 
     public struct Sun: Codable, Equatable, Sendable {
         /// Degrees above the horizon; negative below it.
@@ -80,6 +83,7 @@ public enum LocalAnalysis {
     /// Redoes the quick facts in place, keeping the decoded ones (speech, picture changes).
     public static func refreshBasics(_ facts: inout Facts, record: ClipRecord, media: ClipRecord.Media) {
         var fresh = basics(record, media: media)
+        fresh.capture360 = facts.capture360
         fresh.speech = facts.speech
         fresh.visual = facts.visual
         facts = fresh
@@ -150,7 +154,7 @@ public enum LocalAnalysis {
     /// hold a voice, and what else is heard. Engines, wind and cabin roar are told apart from
     /// speech, which a loudness test cannot do.
     static func speech(url: URL, durationSeconds: Double, keepAudio: URL? = nil) async throws -> Facts.Speech? {
-        let asset = AVURLAsset(url: url)
+        let asset = Capture360.asset(url)
         guard !(try await asset.loadTracks(withMediaType: .audio)).isEmpty,
               let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1) else { return nil }
         let analyzer = SNAudioStreamAnalyzer(format: format)
@@ -285,7 +289,7 @@ public enum LocalAnalysis {
     static func visual(url: URL, durationSeconds: Double) async throws -> Facts.Visual? {
         guard durationSeconds > 1 else { return nil }
         let interval = max(1, durationSeconds / 240)
-        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        let generator = AVAssetImageGenerator(asset: Capture360.asset(url))
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 96, height: 96)
         let slack = CMTime(seconds: min(0.5, interval / 3), preferredTimescale: 600)

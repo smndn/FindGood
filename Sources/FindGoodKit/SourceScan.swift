@@ -5,13 +5,13 @@ import CryptoKit
 public struct SourceFile: Equatable, Sendable {
     public var url: URL
     public var source: ClipRecord.Source
+    public var capture360: Capture360? = nil
 }
 
 /// Walks a source folder (the RAID, or a drive laid out like it) for video. Nothing under
 /// it is ever written: FindGood opens source files read-only.
 public enum SourceScan {
-    /// Video FindGood classifies. Raw 360 (`.insv`), its previews (`.lrv`) and stills are
-    /// left alone; a flat export of 360 footage is an ordinary `.mp4` and is classified.
+    /// Standalone videos, also used for Overlay imports. Only a source scan takes in raw 360 recordings.
     public static let videoExtensions: Set<String> = ["mov", "mp4", "m4v"]
 
     public static func scan(root: URL) throws -> [SourceFile] {
@@ -22,12 +22,29 @@ public enum SourceScan {
             throw FindGoodError.unreadable(root.path)
         }
         var files: [SourceFile] = []
+        var cameraFiles: [CaptureBundle.Member] = []
+        var modified: [String: Date] = [:]
         for case let url as URL in walker {
-            guard videoExtensions.contains(url.pathExtension.lowercased()), !url.lastPathComponent.hasPrefix("._"), !ShotCleaner.isCleanedCopy(url),
+            let ext = url.pathExtension.lowercased()
+            guard videoExtensions.contains(ext) || ["insv", "lrv", "insp", "xml"].contains(ext), !url.lastPathComponent.hasPrefix("._"), !ShotCleaner.isCleanedCopy(url),
                   let values = try? url.resourceValues(forKeys: Set(keys)), values.isRegularFile == true else { continue }
             let relative = url.standardizedFileURL.path.dropFirst(root.path.count).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !videoExtensions.contains(ext) {
+                cameraFiles.append(.init(relativePath: relative, role: .primary, bytes: Int64(values.fileSize ?? 0)))
+                modified[relative] = values.contentModificationDate
+                continue
+            }
             files.append(SourceFile(url: url, source: .init(root: root.path, relativePath: relative, byteSize: Int64(values.fileSize ?? 0),
                                                               modified: values.contentModificationDate ?? .distantPast)))
+        }
+        for bundle in CaptureBundler.group(cameraFiles) {
+            guard let primary = bundle.members.first, primary.role == .primary,
+                  primary.relativePath.lowercased().hasSuffix(".insv") else { continue }
+            let source = ClipRecord.Source(root: root.path, relativePath: primary.relativePath, byteSize: primary.bytes,
+                                           modified: modified[primary.relativePath] ?? .distantPast)
+            var capture = Capture360(bundle: bundle)
+            capture.previewModified = capture.previewPaths.compactMap { modified[$0] }.max().map { Date(timeIntervalSince1970: floor($0.timeIntervalSince1970)) }
+            files.append(SourceFile(url: root.appendingPathComponent(primary.relativePath), source: source, capture360: capture))
         }
         return files.sorted { $0.source.relativePath < $1.source.relativePath }
     }

@@ -147,10 +147,12 @@ public struct Pipeline: Sendable {
         record.source = file.source
         record.schema = ClipRecord.currentSchema
         let current = record.classification.map { $0.briefId == brief.id && $0.promptVersion == Classifier.promptVersion } ?? false
-        if !options.reclassify, current { return (record, false) }
+        let prior = record.capture360
+        let changed = file.capture360.map { prior?.bundle != $0.bundle || prior?.previewModified != $0.previewModified } ?? false
+        if !options.reclassify, current, !changed { return (record, false) }
         // Skipped by the pre-screen on an earlier pass, and still without a current verdict.
         let screenedOut = options.preScreen && !options.reclassify && record.skipped != nil
-        let sheetDone = record.sheet?.layoutVersion == SheetLayout.version && record.sheet?.plan == options.sheetPlan
+        let sheetDone = !changed && record.sheet?.layoutVersion == SheetLayout.version && record.sheet?.plan == options.sheetPlan
             && library.sheetURLs(record).allSatisfy { FileManager.default.fileExists(atPath: $0.path) }
         let localDone = record.facts?.version == Facts.currentVersion && sheetDone && Self.transcriptDone(record, locale: locale)
         if (ai == nil || screenedOut), localDone, let media = record.media, var facts = record.facts {
@@ -164,46 +166,43 @@ public struct Pipeline: Sendable {
             return (record, true)
         }
 
-        if record.media == nil {
-            step("Opening it")
-            do {
-                record.media = try await MediaProbe.probe(file.url)
-            } catch {
-                record.problem = "Could not be opened: \(error.localizedDescription)"
-                try library.save(record)
-                throw error
+        if var capture = file.capture360 {
+            record.skipped = nil
+            let candidates = capture.previewPaths + [file.source.relativePath]
+            let cached = changed ? nil : prior?.analysisPath
+            for path in candidates {
+                // A successful fallback stays cached until a preview changes.
+                if sheetDone, let cached, path != cached { continue }
+                try Task.checkCancellation()
+                if path != cached || record.sheet == nil {
+                    record.media = nil
+                    record.facts = nil
+                    record.sheet = nil
+                    record.transcript = nil
+                }
+                capture.analysisPath = path
+                let url = file.url.deletingLastPathComponent().appendingPathComponent((path as NSString).lastPathComponent)
+                do {
+                    record.problem = nil
+                    try await freePass(&record, url: url, capture: capture, locale: locale, sheetDone: sheetDone, step: step)
+                    break
+                } catch is Capture360.NoPictures {
+                    record.sheet = nil
+                    continue
+                }
             }
-        }
-        let media = record.media!
-        // The audio decoded for the facts is kept for the transcriber: one read of the clip, not two.
-        let audio = FileManager.default.temporaryDirectory.appendingPathComponent("findgood-voice-\(UUID().uuidString).caf")
-        defer { try? FileManager.default.removeItem(at: audio) }
-        var haveAudio = false
-        if record.facts?.version != Facts.currentVersion {
-            step("Reading its sound and pictures")
-            record.facts = await LocalAnalysis.facts(record, media: media, url: file.url, keepAudio: locale == nil ? nil : audio)
-            haveAudio = record.facts?.speech != nil && FileManager.default.fileExists(atPath: audio.path)
-            try library.save(record)
-        } else if var facts = record.facts {
-            LocalAnalysis.refreshBasics(&facts, record: record, media: media)
-            record.facts = facts
-        }
-        if !Self.transcriptDone(record, locale: locale), let locale {
-            // A clip whose transcript fails is still classified; the next pass tries again.
-            step("Transcribing what's said")
-            let transcript = haveAudio ? try? await Transcriber.transcribe(audio: audio, locale: locale)
-                : try? await Transcriber.transcribe(url: file.url, locale: locale)
-            if let transcript {
-                record.transcript = transcript
+            if record.sheet == nil {
+                capture.analysisPath = nil
+                record.media = nil
+                record.transcript = nil
+                record.facts = capture.factsWithoutPreview(source: file.source)
+                record.problem = "No preview yet"
                 try library.save(record)
+                return (record, true)
             }
-        }
-        if !sheetDone {
-            step("Drawing the contact sheet")
-            let library = self.library
-            record.sheet = try await ContactSheetMaker.make(url: file.url, media: media, changes: record.facts?.visual?.changes ?? [],
-                                                            plan: options.sheetPlan) { library.sheetURL(id, page: $0) }
-            try library.save(record)
+            if !options.reclassify, current { return (record, true) }
+        } else {
+            try await freePass(&record, url: file.url, capture: nil, locale: locale, sheetDone: sheetDone, step: step)
         }
         guard let ai else { return (record, true) }
         // Never overrides a current verdict (those returned above); an older one is not worth re-asking for.
@@ -221,6 +220,55 @@ public struct Pipeline: Sendable {
         record.problem = nil
         try library.save(record)
         return (record, true)
+    }
+
+    /// Reads one member throughout, including when a transcript needs a second read.
+    private func freePass(_ record: inout ClipRecord, url: URL, capture: Capture360?, locale: Locale?,
+                          sheetDone: Bool, step: (String) -> Void) async throws {
+        if record.media == nil {
+            step("Opening it")
+            do {
+                record.media = try await MediaProbe.probe(url)
+            } catch {
+                try Task.checkCancellation()
+                if capture != nil { throw Capture360.NoPictures() }
+                record.problem = "Could not be opened: \(error.localizedDescription)"
+                try library.save(record)
+                throw error
+            }
+        }
+        let media = record.media!
+        // The audio decoded for the facts is kept for the transcriber: one read of the clip, not two.
+        let audio = FileManager.default.temporaryDirectory.appendingPathComponent("findgood-voice-\(UUID().uuidString).caf")
+        defer { try? FileManager.default.removeItem(at: audio) }
+        var haveAudio = false
+        if record.facts?.version != Facts.currentVersion {
+            step("Reading its sound and pictures")
+            record.facts = await LocalAnalysis.facts(record, media: media, url: url, keepAudio: locale == nil ? nil : audio)
+            record.facts?.capture360 = capture
+            haveAudio = record.facts?.speech != nil && FileManager.default.fileExists(atPath: audio.path)
+            try library.save(record)
+        } else if var facts = record.facts {
+            LocalAnalysis.refreshBasics(&facts, record: record, media: media)
+            record.facts = facts
+        }
+        if !Self.transcriptDone(record, locale: locale), let locale {
+            // A clip whose transcript fails is still classified; the next pass tries again.
+            step("Transcribing what's said")
+            let transcript = haveAudio ? try? await Transcriber.transcribe(audio: audio, locale: locale)
+                : try? await Transcriber.transcribe(url: url, locale: locale)
+            if let transcript {
+                record.transcript = transcript
+                try library.save(record)
+            }
+        }
+        if !sheetDone {
+            step("Drawing the contact sheet")
+            let library = self.library, id = record.id
+            record.sheet = try await ContactSheetMaker.make(url: url, media: media, changes: record.facts?.visual?.changes ?? [],
+                                                            plan: options.sheetPlan) { library.sheetURL(id, page: $0) }
+            try library.save(record)
+        }
     }
 }
 

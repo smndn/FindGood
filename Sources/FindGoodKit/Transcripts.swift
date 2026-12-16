@@ -46,7 +46,7 @@ public enum Transcriber {
     /// Nil when the clip has no audio track. About 100× real time on Apple silicon; most of the
     /// time is reading the audio off the drive.
     public static func transcribe(url: URL, locale: Locale) async throws -> ClipTranscript? {
-        let asset = AVURLAsset(url: url)
+        let asset = Capture360.asset(url)
         guard !(try await asset.loadTracks(withMediaType: .audio)).isEmpty,
               let export = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else { return nil }
         let audio = FileManager.default.temporaryDirectory.appendingPathComponent("findgood-audio-\(UUID().uuidString).m4a")

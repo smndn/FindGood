@@ -92,7 +92,7 @@ public enum ContactSheetMaker {
                             outputs: (Int) -> URL) async throws -> ClipRecord.Sheet {
         let layout = SheetLayout(durationSeconds: media.durationSeconds, width: media.width, height: media.height, plan: plan)
         let times = layout.times(durationSeconds: media.durationSeconds, changes: changes)
-        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        let generator = AVAssetImageGenerator(asset: Capture360.asset(url))
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: layout.cellWidth * 2, height: layout.cellHeight * 2)
         // A keyframe near the moment is as good as the moment, and long-GOP 4K decodes far
@@ -106,7 +106,11 @@ public enum ContactSheetMaker {
             try Task.checkCancellation()
             frames.append(try? await generator.image(at: CMTime(seconds: time, preferredTimescale: 600)).image)
         }
-        guard frames.contains(where: { $0 != nil }) else { throw FindGoodError.invalid("No frame of \(url.lastPathComponent) could be read.") }
+        guard frames.contains(where: { $0 != nil }) else {
+            try Task.checkCancellation()
+            if ["lrv", "insv"].contains(url.pathExtension.lowercased()) { throw Capture360.NoPictures() }
+            throw FindGoodError.invalid("No frame of \(url.lastPathComponent) could be read.")
+        }
         for page in 0..<layout.pages {
             let range = page * layout.perPage..<min(frames.count, (page + 1) * layout.perPage)
             guard let image = draw(Array(frames[range]), times: Array(times[range]), layout: layout) else {

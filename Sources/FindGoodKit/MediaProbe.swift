@@ -7,7 +7,7 @@ import CoreMedia
 /// all of it; DJI cameras write a UTC time and their name as the encoder.
 public enum MediaProbe {
     public static func probe(_ url: URL) async throws -> ClipRecord.Media {
-        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
+        let asset = Capture360.asset(url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
         guard let track = try await asset.loadTracks(withMediaType: .video).first else {
             throw FindGoodError.invalid("\(url.lastPathComponent) has no video track.")
         }
