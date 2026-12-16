@@ -48,7 +48,9 @@ import FindGoodKit
         model.isBase = settings.isOn
         model.port = Int(settings.port)
         model.masterRoot = settings.masterRoot
+        model.stateFolder = settings.stateFolder
         model.accountBases = nil
+        refreshStateFolderSize(for: settings)
         if let base = link.base {
             model.connection = .connected(name: base.name, route: VaultLink.route(base.url))
             model.address = base.url.host ?? ""
@@ -90,6 +92,26 @@ import FindGoodKit
         if settings.isOn { restart() }
     }
 
+    func setStateFolder(_ path: String?) {
+        let trimmed = path?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = (trimmed?.isEmpty == false) ? trimmed : nil
+        model?.stateFolder = normalized
+        guard update({ $0.stateFolder = normalized }) else { return }
+        refreshStateFolderSize(for: settings)
+        if settings.isOn { restart() }
+    }
+
+    func refreshStateFolderSize(for currentSettings: HomeBaseSettings? = nil) {
+        let s = currentSettings ?? settings
+        let folder: URL = (s.stateFolder?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? s.resolvedStateFolder
+            : homeBase.stateFolder
+        Task { [weak self] in
+            let bytes = await Task.detached(priority: .utility) { HomeBaseHousekeeping.folderSize(folder) }.value
+            self?.model?.stateFolderBytes = bytes
+        }
+    }
+
     /// Starts the base as the settings are now (stopping it first), or stops it when they say off. One at a time.
     private func restart(then: (@MainActor () -> Void)? = nil) {
         let previous = restarting
@@ -112,6 +134,7 @@ import FindGoodKit
                 await self.homeBase.stop()
                 self.apply(await self.homeBase.status())
             }
+            self.refreshStateFolderSize(for: settings)
             then?()
         }
     }

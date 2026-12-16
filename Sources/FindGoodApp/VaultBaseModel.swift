@@ -63,6 +63,8 @@ enum BaseConnection: Equatable {
     func setPort(_ port: Int)
     /// The RAID folder trips are filed into (nil: not chosen).
     func setMasterRoot(_ path: String?)
+    /// Where the home base keeps export jobs, upload scratch and backup state (nil: default Application Support).
+    func setStateFolder(_ path: String?)
     func remove(client: String)
     func startPairing()
     func cancelPairing()
@@ -89,6 +91,10 @@ enum BaseConnection: Equatable {
     @Published var address = ""
     /// The RAID folder trips are filed into, on the base.
     @Published var masterRoot: String?
+    /// Where the home base keeps export jobs, upload scratch and backup state (nil: default Application Support).
+    @Published var stateFolder: String?
+    /// Current size of the state folder in bytes, measured off the main thread.
+    @Published var stateFolderBytes: Int64?
     /// Something that went wrong, in plain words.
     @Published var problem: String?
     let service: VaultBaseService
@@ -131,6 +137,8 @@ enum VaultFixtures {
             model.running = true
             model.since = Date().addingTimeInterval(-3 * 86_400)
             model.addresses = [("On this network", "192.168.1.20"), ("Over Tailscale", "simons-mac-studio.tail2b4c.ts.net")]
+            model.stateFolder = "/Volumes/SimonBotStudioSSD/FindGoodBase"
+            model.stateFolderBytes = 148_000_000
             model.clients = Self.clients
             if scenario == .base { model.pairing = PairingCode(code: "482913", expires: Date().addingTimeInterval(4 * 60 + 32), scopes: ["read", "preview", "original", "intake", "suggest"]) }
         case .connect:
@@ -149,6 +157,7 @@ enum VaultFixtures {
     func setHomeBase(_ on: Bool) { model?.isBase = on; model?.running = on }
     func setPort(_ port: Int) { model?.port = port }
     func setMasterRoot(_ path: String?) { model?.masterRoot = path }
+    func setStateFolder(_ path: String?) { model?.stateFolder = path }
     func remove(client: String) { model?.clients.removeAll { $0.id == client } }
     func startPairing() { model?.pairing = PairingCode(code: "482913", expires: Date().addingTimeInterval(PairingCode.lasts)) }
     func cancelPairing() { model?.pairing = nil }

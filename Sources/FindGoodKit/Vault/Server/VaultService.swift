@@ -593,6 +593,10 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
         return (file, type)
     }
 
+    func markJobDownloaded(_ id: String) {
+        jobs.markDownloaded(id)
+    }
+
     // MARK: Writes the API allows
 
     public func recordUse(_ id: String, _ use: VaultUsageRequest) async throws -> VaultUsageResult {

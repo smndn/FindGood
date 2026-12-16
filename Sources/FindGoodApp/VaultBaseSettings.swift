@@ -71,6 +71,26 @@ struct VaultBaseSettings: View {
                         .help("The RAID's RawFootage folder. Trips sent home are filed here; nothing in it is moved or deleted.")
                 }
             }
+            LabeledContent("Base state folder") {
+                HStack(spacing: 8) {
+                    VStack(alignment: .trailing, spacing: 1) {
+                        Text(model.stateFolder ?? "Default (Application Support)")
+                            .font(.system(size: 12, design: model.stateFolder == nil ? .default : .monospaced))
+                            .foregroundStyle(model.stateFolder == nil ? .secondary : .primary)
+                            .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                        if let bytes = model.stateFolderBytes {
+                            Text(bytes == 0 ? "Empty" : VaultWords.size(bytes))
+                                .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                        }
+                    }
+                    Button("Choose…") { chooseStateFolder() }.controlSize(.small)
+                        .help("Holds export files, upload scratch and the backup log. Pick an external SSD to save space on this Mac's drive.")
+                    if model.stateFolder != nil {
+                        Button("Default") { model.service.setStateFolder(nil) }.controlSize(.small)
+                            .help("Use Application Support again")
+                    }
+                }
+            }
             ForEach(model.addresses, id: \.host) { address in
                 LabeledContent(address.label) {
                     HStack(spacing: 6) {
@@ -225,6 +245,16 @@ struct VaultBaseSettings: View {
         panel.message = "Choose the RAID's RawFootage folder. Trips sent home are filed into it."
         panel.prompt = "Choose"
         if panel.runModal() == .OK, let url = panel.url { model.service.setMasterRoot(url.path) }
+    }
+
+    private func chooseStateFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.message = "Choose where the home base keeps export files, upload scratch and backup state (such as a folder on an external SSD)."
+        panel.prompt = "Choose"
+        if panel.runModal() == .OK, let url = panel.url { model.service.setStateFolder(url.path) }
     }
 
     private var digits: String { model.code.filter(\.isNumber) }

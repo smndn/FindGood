@@ -451,6 +451,32 @@ final class VaultBaseLiveTests: XCTestCase {
         try await wait("backup from Settings", seconds: 10) { FileManager.default.fileExists(atPath: backedUp.path) }
         XCTAssertTrue(FileManager.default.fileExists(atPath: backedUp.path))
     }
+
+    func testStateFolderSettingSavesMeasuresSizeAndRestartsBase() async throws {
+        let base = homeBase("StateFolderBase")
+        let (model, service, settingsURL) = try baseScreen(base)
+        model.service.setHomeBase(true)
+        await service.settled()
+        XCTAssertTrue(model.running)
+
+        let externalState = temp.appendingPathComponent("ExternalSSD/FindGoodState", isDirectory: true)
+        try FileManager.default.createDirectory(at: externalState, withIntermediateDirectories: true)
+        try Data(repeating: 7, count: 8192).write(to: externalState.appendingPathComponent("sample.bin"))
+
+        model.service.setStateFolder(externalState.path)
+        await service.settled()
+        XCTAssertEqual(model.stateFolder, externalState.path)
+        XCTAssertEqual(HomeBaseSettings.load(from: settingsURL).stateFolder, externalState.path)
+        let active = await base.currentStateFolder()
+        XCTAssertEqual(active, externalState.standardizedFileURL)
+        try await wait("state folder size") { (model.stateFolderBytes ?? 0) >= 8192 }
+        XCTAssertGreaterThanOrEqual(model.stateFolderBytes ?? 0, 8192)
+
+        model.service.setStateFolder(nil)
+        await service.settled()
+        XCTAssertNil(model.stateFolder)
+        XCTAssertNil(HomeBaseSettings.load(from: settingsURL).stateFolder)
+    }
 }
 
 private final class AppLocalRclone: RcloneRunning, @unchecked Sendable {

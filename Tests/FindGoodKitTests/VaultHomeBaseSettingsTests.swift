@@ -163,6 +163,120 @@ final class VaultHomeBaseSettingsTests: XCTestCase {
         XCTAssertFalse(backup.isRunning)
         XCTAssertFalse(backup.store.isRunLockHeld())
     }
+
+    func testHomeBaseCleansOldExportResultsOnStart() async throws {
+        let library = Library(root: scratch.appendingPathComponent("Library", isDirectory: true))
+        try library.label(.broll, name: "B-roll")
+        let state = scratch.appendingPathComponent("HomeBase", isDirectory: true)
+
+        let now = Date()
+        let oldDate = now.addingTimeInterval(-26 * 3600)
+        let freshDate = now.addingTimeInterval(-1 * 3600)
+
+        let oldJobDir = state.appendingPathComponent("jobs/job_oldexportaaaaaaaaaaaaaaaa", isDirectory: true)
+        let freshJobDir = state.appendingPathComponent("jobs/job_freshexportaaaaaaaaaaaaaa", isDirectory: true)
+        try FileManager.default.createDirectory(at: oldJobDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: freshJobDir, withIntermediateDirectories: true)
+
+        let oldJob = VaultJob(id: "job_oldexportaaaaaaaaaaaaaaaa", kind: "export", clipId: "fg1-a", state: .done, created: oldDate, finished: oldDate,
+                              result: VaultJob.Result(fileName: "old.mov", bytes: 4096, sha256: String(repeating: "a", count: 64), contentType: "video/quicktime", durationSec: 2, url: "/v1/jobs/job_oldexportaaaaaaaaaaaaaaaa/result"))
+        let freshJob = VaultJob(id: "job_freshexportaaaaaaaaaaaaaa", kind: "export", clipId: "fg1-b", state: .done, created: freshDate, finished: freshDate,
+                                result: VaultJob.Result(fileName: "fresh.mov", bytes: 4096, sha256: String(repeating: "b", count: 64), contentType: "video/quicktime", durationSec: 2, url: "/v1/jobs/job_freshexportaaaaaaaaaaaaaa/result"))
+        try VaultJSON.encoder.encode(oldJob).write(to: oldJobDir.appendingPathComponent("job.json"))
+        try Data(repeating: 1, count: 4096).write(to: oldJobDir.appendingPathComponent("old.mov"))
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: oldJobDir.path)
+
+        try VaultJSON.encoder.encode(freshJob).write(to: freshJobDir.appendingPathComponent("job.json"))
+        try Data(repeating: 2, count: 4096).write(to: freshJobDir.appendingPathComponent("fresh.mov"))
+
+        let base = HomeBase(stateFolder: state, tokens: VaultTokens(url: scratch.appendingPathComponent("tokens.json")), name: "Test base",
+                            routeSpeeds: RouteSpeeds(url: scratch.appendingPathComponent("speeds.json")))
+        self.base = base
+        let settings = HomeBaseSettings(isOn: true, port: 0, listen: "local", libraryFolders: [library.root.path])
+        try await base.start(settings)
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldJobDir.path), "Export results older than 24 h must be cleaned up")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: freshJobDir.appendingPathComponent("fresh.mov").path), "Fresh export results under 24 h must stay")
+    }
+
+    func testHousekeepingRemovesExportsAndSpoolsOldestFirstAndKeepsActive() throws {
+        let state = scratch.appendingPathComponent("HousekeepingState", isDirectory: true)
+        let now = Date()
+
+        func makeJob(_ id: String, state jobState: VaultJob.State, ageSeconds: TimeInterval, downloaded: Bool = false, bytes: Int = 1024) throws -> URL {
+            let dir = state.appendingPathComponent("jobs/\(id)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let at = now.addingTimeInterval(-ageSeconds)
+            let job = VaultJob(id: id, kind: "export", clipId: "fg1-x", state: jobState, created: at, finished: jobState == .running ? nil : at)
+            try VaultJSON.encoder.encode(job).write(to: dir.appendingPathComponent("job.json"))
+            try Data(repeating: 5, count: bytes).write(to: dir.appendingPathComponent("clip.mov"))
+            if downloaded {
+                FileManager.default.createFile(atPath: dir.appendingPathComponent(HomeBaseHousekeeping.downloadedMarker).path, contents: Data())
+            }
+            return dir
+        }
+
+        let oldest = try makeJob("job_oldest", state: .done, ageSeconds: 72 * 3600)
+        let older = try makeJob("job_older", state: .done, ageSeconds: 30 * 3600)
+        let downloaded = try makeJob("job_downloaded", state: .done, ageSeconds: 600, downloaded: true)
+        let fresh = try makeJob("job_fresh", state: .done, ageSeconds: 3600)
+        let active = try makeJob("job_active", state: .running, ageSeconds: 48 * 3600)
+
+        let bodiesDir = state.appendingPathComponent("incoming-bodies", isDirectory: true)
+        try FileManager.default.createDirectory(at: bodiesDir, withIntermediateDirectories: true)
+        let oldestSpool = bodiesDir.appendingPathComponent("body-oldest")
+        let olderSpool = bodiesDir.appendingPathComponent("body-older")
+        let recentSpool = bodiesDir.appendingPathComponent("body-recent")
+        try Data(repeating: 1, count: 2048).write(to: oldestSpool)
+        try Data(repeating: 2, count: 2048).write(to: olderSpool)
+        try Data(repeating: 3, count: 2048).write(to: recentSpool)
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-12 * 86_400)], ofItemAtPath: oldestSpool.path)
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-8 * 86_400)], ofItemAtPath: olderSpool.path)
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-2 * 86_400)], ofItemAtPath: recentSpool.path)
+
+        let beforeBytes = HomeBaseHousekeeping.folderSize(state)
+        XCTAssertGreaterThan(beforeBytes, 0)
+
+        let report = HomeBaseHousekeeping.clean(stateFolder: state, now: now)
+        XCTAssertEqual(report.removedExports, ["job_oldest", "job_older", "job_downloaded"], "Expired and downloaded exports removed oldest first")
+        XCTAssertEqual(report.removedSpools, ["body-oldest", "body-older"], "Abandoned spools > 7 days removed oldest first")
+        XCTAssertGreaterThan(report.bytesFreed, 0)
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldest.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: older.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: downloaded.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fresh.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: active.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldestSpool.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: olderSpool.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: recentSpool.path))
+    }
+
+    func testHomeBaseSettingsCustomStateFolder() async throws {
+        let library = Library(root: scratch.appendingPathComponent("Library", isDirectory: true))
+        try library.label(.broll, name: "B-roll")
+        let customState = scratch.appendingPathComponent("ExternalSSD/HomeBaseState", isDirectory: true)
+        let settingsURL = scratch.appendingPathComponent("settings.json")
+
+        let defaultSettings = HomeBaseSettings()
+        XCTAssertNil(defaultSettings.stateFolder)
+        XCTAssertEqual(defaultSettings.resolvedStateFolder, VaultServer.defaultStateFolder)
+
+        var settings = HomeBaseSettings(isOn: true, port: 0, listen: "local", libraryFolders: [library.root.path], stateFolder: customState.path)
+        try settings.save(to: settingsURL)
+        let reloaded = HomeBaseSettings.load(from: settingsURL)
+        XCTAssertEqual(reloaded.stateFolder, customState.path)
+        XCTAssertEqual(reloaded.resolvedStateFolder, customState.standardizedFileURL)
+
+        let base = HomeBase(stateFolder: scratch.appendingPathComponent("DefaultState", isDirectory: true),
+                            tokens: VaultTokens(url: scratch.appendingPathComponent("tokens.json")), name: "Test base",
+                            routeSpeeds: RouteSpeeds(url: scratch.appendingPathComponent("speeds.json")))
+        self.base = base
+        try await base.start(reloaded)
+        let active = await base.currentStateFolder()
+        XCTAssertEqual(active, customState.standardizedFileURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: customState.appendingPathComponent("identity.json").path))
+    }
 }
 
 /// Pairing codes cancelled on the base, and a saved upload queue read without making one.

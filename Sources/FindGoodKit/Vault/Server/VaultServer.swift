@@ -154,8 +154,15 @@ public final class VaultServer: @unchecked Sendable {
         }
         add("GET", "/v1/jobs/{id}", .read) { request in .json(try await service.job(request.params["id"] ?? "")) }
         add("GET", "/v1/jobs/{id}/result", .original) { request in
-            let (file, type) = try service.jobResult(request.params["id"] ?? "")
-            return .file(file, type: type, range: request.header("range"))
+            let id = request.params["id"] ?? ""
+            let (file, type) = try service.jobResult(id)
+            var response = HTTPResponse.file(file, type: type, range: request.header("range"))
+            if request.method != "HEAD", case .file(let url, let offset, let length) = response.body,
+               let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value,
+               offset + length >= size {
+                response.onSent = { service.markJobDownloaded(id) }
+            }
+            return response
         }
         add("POST", "/v1/clips/{id}/usage", .suggest) { request in
             .json(try await service.recordUse(clipId(request), try request.json(VaultUsageRequest.self)))
