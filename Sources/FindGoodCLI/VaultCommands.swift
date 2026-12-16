@@ -1,15 +1,22 @@
 import Foundation
 import FindGoodKit
 
-/// `findgood serve`, `findgood mcp`, `findgood tokens` and `findgood pair-code`: the home base service (docs/API.md).
+/// `findgood serve`, `findgood mcp`, `findgood tokens`, `findgood pair-code` and `findgood vault-index-arrivals`: the
+/// home base service (docs/API.md). `serve` runs through `HomeBase`, as the app's home base mode does.
 enum VaultCommands {
-    static let names: Set<String> = ["serve", "mcp", "tokens", "pair-code"]
+    static let names: Set<String> = ["serve", "mcp", "tokens", "pair-code", "vault-index-arrivals"]
 
     static let usage = """
     The home base (docs/API.md):
       findgood serve [--library <folder>]... [--port 7788] [--listen local|lan|all] [--name "Studio"] [--state <folder>]
-          Answer the vault's HTTP API and MCP (POST /mcp). Without --library: the B-roll and Overlay libraries chosen in
-          FindGood. --listen local (the default) is this Mac only; lan lets in the local network and Tailscale; all, anyone.
+                     [--master <RawFootage folder>] [--drive <remote:folder>] [--settings]
+          Answer the vault's HTTP API and MCP (POST /mcp), as the app's home base mode does. Without --library: the B-roll
+          and Overlay libraries chosen in FindGood. --listen local (the default) is this Mac only; lan lets in the local
+          network and Tailscale; all, anyone. --master takes trip uploads into that folder (arrival receipts, Safe to
+          clear); --drive serves that Google Drive mirror's backup. --settings uses Settings › Home base instead.
+      findgood vault-index-arrivals --library <folder> [--state <folder>] [--no-transcripts]
+          The free pass (no AI) over just the videos the base filed from trip uploads, then each new clip gets the
+          verified master copy its arrival receipt proved.
       findgood mcp [--library <folder>]... [--state <folder>]
           MCP over stdio for an agent: claude mcp add findgood -- findgood mcp
           Talks to a base with FINDGOOD_URL and FINDGOOD_TOKEN set, else reads the libraries here (--library, or FindGood's).
@@ -38,20 +45,52 @@ enum VaultCommands {
         do {
             switch command {
             case "serve":
-                let libraries = try libraries(options("--library"))
-                guard let port = UInt16(option("--port") ?? "7788") else { return fail(command, "--port is a number from 1 to 65535.") }
-                guard let listen = VaultServer.Configuration.Listen(rawValue: option("--listen") ?? "local") else { return fail(command, "--listen is local, lan or all.") }
-                var configuration = VaultServer.Configuration(libraries: libraries, port: port, listen: listen, tokens: tokens)
-                if let name = option("--name") { configuration.name = name }
-                if let state = option("--state") { configuration.stateFolder = URL(fileURLWithPath: (state as NSString).expandingTildeInPath, isDirectory: true) }
-                let server = VaultServer(configuration: configuration)
-                let bound = try await server.start()
-                let host = listen == .local ? "127.0.0.1" : "every address" + (listen == .lan ? " (local network and Tailscale only)" : "")
-                print("FindGood base “\(configuration.name)” on \(host), port \(bound)")
-                for library in libraries { print("  \(library.info()?.kind.title ?? "?"): \(library.root.path)") }
+                let state = option("--state").map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath, isDirectory: true) } ?? VaultServer.defaultStateFolder
+                var settings: HomeBaseSettings
+                if args.contains("--settings") {
+                    args.removeAll { $0 == "--settings" }
+                    settings = HomeBaseSettings.load(from: state.appendingPathComponent("settings.json"))
+                    settings.isOn = true
+                } else {
+                    let libraries = try libraries(options("--library"))
+                    guard let port = UInt16(option("--port") ?? "7788") else { return fail(command, "--port is a number from 1 to 65535.") }
+                    let listen = option("--listen") ?? "local"
+                    guard VaultServer.Configuration.Listen(rawValue: listen) != nil else { return fail(command, "--listen is local, lan or all.") }
+                    settings = HomeBaseSettings(isOn: true, port: port, listen: listen, libraryFolders: libraries.map(\.root.path),
+                                                masterRoot: option("--master").map { ($0 as NSString).expandingTildeInPath }, driveRemote: option("--drive"))
+                }
+                let base = HomeBase(stateFolder: state, tokens: tokens, name: option("--name") ?? Host.current().localizedName ?? "FindGood base")
+                let status = try await base.start(settings)
+                print("FindGood base “\(base.name)” on port \(status.port.map(String.init) ?? "?")" + (settings.listen == "local" ? " (this Mac only)" : ""))
+                for address in status.addresses { print("  \(address)") }
+                for path in settings.libraryFolders {
+                    let library = Library(root: URL(fileURLWithPath: path, isDirectory: true))
+                    print("  \(library.info()?.kind.title ?? "?"): \(library.root.path)")
+                }
+                if let master = settings.masterRoot { print("  Trips filed into \(master)") }
+                if let remote = settings.driveRemote { print("  Backed up to \(remote)") }
+                if let problem = status.problem { print("  \(problem)") }
                 if tokens.list().isEmpty { print("No tokens yet: findgood tokens add --name <device> --scopes read,preview") }
                 print("Ctrl-C stops it.")
-                await waitForStop { server.stop() }
+                await waitForStop { Task { await base.stop() } }
+                return 0
+
+            case "vault-index-arrivals":
+                guard let path = option("--library") else { return fail(command, "Say which library: --library <folder>.") }
+                let library = try libraries([path])[0]
+                let state = option("--state").map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath, isDirectory: true) } ?? VaultServer.defaultStateFolder
+                let list = ArrivalIndexList(stateFolder: state)
+                var pipeline = Pipeline.Options()
+                if args.contains("--no-transcripts") { pipeline.transcribe = false }
+                let waiting = library.info()?.id.map { list.items(libraryId: $0).count } ?? 0
+                guard waiting > 0 else { print("Nothing waiting: every video that arrived has been looked at."); return 0 }
+                print("\(waiting) video\(waiting == 1 ? "" : "s") from trip uploads: the free pass (camera, place, sun, speech, sheets; no AI).")
+                setvbuf(stdout, nil, _IOLBF, 0)
+                let done = try await ArrivalIndexing.run(library: library, list: list, options: pipeline) { event in
+                    if case .finished(let record, _, let index, let total) = event { print("[\(index)/\(total)] \(record.source.relativePath)") }
+                    if case .failed(let file, let reason, let index, let total) = event { print("[\(index)/\(total)] FAILED \(file.source.relativePath): \(reason)") }
+                }
+                print("Done: \(done.clips) clip\(done.clips == 1 ? "" : "s") from \(done.files) file\(done.files == 1 ? "" : "s"); \(done.located) got their verified master copy.")
                 return 0
 
             case "mcp":
