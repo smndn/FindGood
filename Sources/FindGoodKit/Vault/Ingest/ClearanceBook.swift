@@ -76,8 +76,8 @@ public final class ClearanceBook: @unchecked Sendable {
         var allArrived = true, allHere = true
         var sent: Int64 = 0, total: Int64 = 0
         for member in bundle.members {
-            guard let job = mine.first(where: { $0.sourcePath.hasSuffix("/" + member.relativePath) || $0.sourcePath == member.relativePath }) else {
-                return mine.isEmpty ? .notSent : .mismatch("\(member.relativePath) isn't in the queue.")
+            guard let job = mine.first(where: { $0.sourcePath.hasSuffix("/" + member.relativePath) }) else {
+                return .mismatch("\(member.relativePath) isn't in the queue.")
             }
             total += max(job.bytes, 1)
             sent += job.state == .arrived ? max(job.bytes, 1) : min(job.bytes, Int64(job.chunksDone.count) * Int64(job.chunkSize))
@@ -86,7 +86,7 @@ public final class ClearanceBook: @unchecked Sendable {
                 return .mismatch("\(member.relativePath) changed since it was looked at.")
             }
             guard let sha = job.sha256, let receipt = receipts[job.batchId],
-                  let filed = receipt.files.first(where: { $0.sentPath == sentPath(of: job, member: member) }) else {
+                  let filed = receipt.files.first(where: { $0.sentPath == member.relativePath }) else {
                 allArrived = false
                 continue
             }
@@ -110,8 +110,6 @@ public final class ClearanceBook: @unchecked Sendable {
         jobs.filter { $0.bundleId == bundle.id }.map { URL(fileURLWithPath: $0.sourcePath) }
             .filter { FileManager.default.fileExists(atPath: $0.path) }
     }
-
-    private func sentPath(of job: TransferJob, member: CaptureBundle.Member) -> String { member.relativePath }
 
     static func sizeOnDisk(_ path: String) -> Int64? {
         (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.int64Value
