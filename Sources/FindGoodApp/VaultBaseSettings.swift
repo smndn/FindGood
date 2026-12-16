@@ -6,6 +6,7 @@ import FindGoodKit
 /// other Mac: connecting to the base.
 struct VaultBaseSettings: View {
     @ObservedObject var model: VaultBaseModel
+    @State private var rebinding: BaseClient?
 
     @MainActor init(model: VaultBaseModel? = nil) { self.model = model ?? .shared }
 
@@ -47,6 +48,14 @@ struct VaultBaseSettings: View {
             }
         }
         .formStyle(.grouped)
+        .sheet(item: $rebinding) { client in
+            VaultRebindDriveSheet(client: client, drives: model.mirrorDrives) { target in
+                model.service.rebind(client: client.id, to: target)
+                rebinding = nil
+            } cancel: {
+                rebinding = nil
+            }
+        }
     }
 
     // MARK: The base
@@ -130,10 +139,18 @@ struct VaultBaseSettings: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(client.name).font(.system(size: 13, weight: .semibold))
                         Text(VaultWords.scopes(client.scopes)).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
+                        if let drive = client.driveName ?? client.driveId {
+                            Label("Travel drive: \(drive)", systemImage: "externaldrive")
+                                .font(.system(size: 11)).foregroundStyle(.secondary)
+                        }
                     }
                     Spacer(minLength: 8)
                     Text(client.lastSeen.map { VaultWords.ago($0).vaultSentence } ?? "Never").font(.system(size: 11)).foregroundStyle(.secondary)
                         .help("Last seen")
+                    if model.isBase && model.isAdmin && (client.driveId != nil || (client.kind == .mac && !model.mirrorDrives.isEmpty)) {
+                        Button("Move to another drive…") { rebinding = client }.controlSize(.small)
+                            .help("Bind this device to a different travel drive, or let it pick the next drive it syncs with")
+                    }
                     Button("Remove") { model.service.remove(client: client.id) }.controlSize(.small)
                         .help("It will need a new code to connect again")
                 }
@@ -260,6 +277,47 @@ struct VaultBaseSettings: View {
     private var digits: String { model.code.filter(\.isNumber) }
     private var isFailed: Bool { if case .failed = model.connection { true } else { false } }
     private func connectWithCode() { if digits.count == 6 { model.service.connect(code: digits) } }
+}
+
+/// Admin sheet to move a paired device's token to another travel drive (`VaultTokens.rebind`).
+struct VaultRebindDriveSheet: View {
+    let client: BaseClient
+    let drives: [BaseMirrorDrive]
+    let apply: (String?) -> Void
+    let cancel: () -> Void
+    @State private var selection: String
+
+    init(client: BaseClient, drives: [BaseMirrorDrive], apply: @escaping (String?) -> Void, cancel: @escaping () -> Void) {
+        self.client = client
+        self.drives = drives
+        self.apply = apply
+        self.cancel = cancel
+        _selection = State(initialValue: client.driveId ?? "")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Move “\(client.name)” to another drive").font(.system(size: 15, weight: .semibold))
+            Text("Each paired device keeps to its own travel drive. Choose a different drive below, or let it take the next travel drive it syncs with.")
+                .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Picker("Travel drive", selection: $selection) {
+                Text("Next travel drive it syncs with").tag("")
+                ForEach(drives) { drive in
+                    Text(drive.root.map { "\(drive.name) (\($0))" } ?? drive.name).tag(drive.id)
+                }
+            }
+            .pickerStyle(.radioGroup)
+            HStack {
+                Spacer()
+                Button("Cancel", action: cancel).keyboardShortcut(.cancelAction)
+                Button("Move") { apply(selection.isEmpty ? nil : selection) }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
+    }
 }
 
 /// The pairing code, big, with how long it still works.

@@ -477,6 +477,39 @@ final class VaultBaseLiveTests: XCTestCase {
         XCTAssertNil(model.stateFolder)
         XCTAssertNil(HomeBaseSettings.load(from: settingsURL).stateFolder)
     }
+
+    func testDevicesListShowsTravelDriveAndRebindsAdminOnly() async throws {
+        let drive1 = VaultLocation(id: "loc_travelssd1aaaaaaaaaaaaaaa", name: "Travel SSD", kind: .volume, role: .mirror, root: "/Volumes/TravelSSD/B-roll")
+        let drive2 = VaultLocation(id: "loc_backupssd2aaaaaaaaaaaaaaa", name: "Backup SSD", kind: .volume, role: .mirror, root: "/Volumes/BackupSSD/B-roll")
+        try library.saveLocations(LocationRegistry(locations: [drive1, drive2]))
+
+        let (base, baseModel, _, _) = try await pairedBase()
+        let token = try XCTUnwrap(base.tokens.list().first)
+        XCTAssertEqual(try base.tokens.claimLocation(drive1.id, for: token.id), .bound(drive1.id))
+
+        (baseModel.service as? VaultBaseLive)?.refreshClients()
+        XCTAssertEqual(baseModel.mirrorDrives.map(\.id), [drive1.id, drive2.id])
+        XCTAssertEqual(baseModel.clients.first?.driveId, drive1.id)
+        XCTAssertEqual(baseModel.clients.first?.driveName, "Travel SSD")
+
+        // Admin on home base moves the device to another travel drive.
+        baseModel.service.rebind(client: token.id, to: drive2.id)
+        XCTAssertNil(baseModel.problem)
+        XCTAssertEqual(base.tokens.list().first?.locationId, drive2.id)
+        XCTAssertEqual(baseModel.clients.first?.driveId, drive2.id)
+        XCTAssertEqual(baseModel.clients.first?.driveName, "Backup SSD")
+
+        // Admin frees it to take the next drive it syncs with.
+        baseModel.service.rebind(client: token.id, to: nil)
+        XCTAssertNil(base.tokens.list().first?.locationId)
+        XCTAssertNil(baseModel.clients.first?.driveId)
+
+        // Non-admin cannot rebind.
+        baseModel.isAdmin = false
+        baseModel.service.rebind(client: token.id, to: drive1.id)
+        XCTAssertNil(base.tokens.list().first?.locationId, "Non-admin must not be able to rebind")
+        XCTAssertNotNil(baseModel.problem)
+    }
 }
 
 private final class AppLocalRclone: RcloneRunning, @unchecked Sendable {

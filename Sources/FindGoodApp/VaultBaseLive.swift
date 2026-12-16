@@ -46,6 +46,7 @@ import FindGoodKit
         self.model = model
         let settings = self.settings
         model.isBase = settings.isOn
+        model.isAdmin = settings.isOn
         model.port = Int(settings.port)
         model.masterRoot = settings.masterRoot
         model.stateFolder = settings.stateFolder
@@ -73,6 +74,7 @@ import FindGoodKit
     func setHomeBase(_ on: Bool) {
         guard let model else { return }
         model.isBase = on
+        model.isAdmin = on
         model.problem = nil
         guard update({ $0.isOn = on }) else { return }
         restart { [weak self] in self?.refreshClients() }
@@ -187,8 +189,24 @@ import FindGoodKit
     // MARK: Devices
 
     func refreshClients() {
+        let folders = Set(settings.libraryFolders + appLibraries())
+        var drives: [BaseMirrorDrive] = []
+        var seen = Set<String>()
+        for path in folders.sorted() where !path.isEmpty {
+            let root = URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true)
+            guard let registry = try? Library(root: root).locations() else { continue }
+            for loc in registry.locations where loc.kind == .volume && loc.role == .mirror {
+                if seen.insert(loc.id).inserted {
+                    drives.append(BaseMirrorDrive(id: loc.id, name: loc.name, root: loc.root))
+                }
+            }
+        }
+        let driveNames = Dictionary(uniqueKeysWithValues: drives.map { ($0.id, $0.name) })
+        model?.mirrorDrives = drives
         model?.clients = homeBase.tokens.list().map { token in
-            BaseClient(id: token.id, name: token.name, kind: Self.kind(token.name), scopes: token.scopes.map(\.rawValue), lastSeen: token.lastUsed)
+            let driveName = token.locationId.map { driveNames[$0] ?? $0 }
+            return BaseClient(id: token.id, name: token.name, kind: Self.kind(token.name), scopes: token.scopes.map(\.rawValue),
+                              lastSeen: token.lastUsed, driveId: token.locationId, driveName: driveName)
         }
     }
 
@@ -202,6 +220,21 @@ import FindGoodKit
 
     func remove(client: String) {
         do { _ = try homeBase.tokens.revoke(client) } catch { model?.problem = "Couldn't remove it: \(error.localizedDescription)" }
+        refreshClients()
+    }
+
+    func rebind(client: String, to locationId: String?) {
+        guard model?.isBase == true, model?.isAdmin == true else {
+            model?.problem = "Only an admin on the home base can move a device to another drive."
+            return
+        }
+        let trimmed = locationId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = (trimmed?.isEmpty == false) ? trimmed : nil
+        do {
+            _ = try homeBase.tokens.rebind(client, to: target)
+        } catch {
+            model?.problem = "Couldn't move it: \(error.localizedDescription)"
+        }
         refreshClients()
     }
 
