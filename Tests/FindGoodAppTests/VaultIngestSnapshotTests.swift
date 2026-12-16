@@ -217,47 +217,65 @@ final class VaultIngestLogicTests: XCTestCase {
         .init(relativePath: "X4/LRV_11_004.lrv", role: .preview, bytes: 10, sha256: "cc")
     ])
 
-    private func receipt(_ files: [(String, Int64, String)]) -> ArrivalReceipt {
-        ArrivalReceipt(batchId: "bat", libraryId: "lib", locationId: "loc", fromDevice: "dev",
-                       files: files.map { .init(sentPath: $0.0, filedPath: "RawFootage/" + $0.0, bytes: $0.1, sha256: $0.2) }, verifiedAt: Date())
-    }
-
     private func job(_ path: String, _ state: TransferJob.State, bytes: Int64 = 100, chunks: [Int] = [], sha: String? = nil) -> TransferJob {
         TransferJob(batchId: "bat", bundleId: bundle.id, sourcePath: "/Volumes/Trip SSD/MAY-26/" + path, destinationPath: path,
                     bytes: bytes, sha256: sha, chunkSize: 10, chunksDone: chunks, state: state)
     }
 
-    func testSafeToClearOnlyWhenEveryFingerprintMatches() {
-        let all = receipt([("X4/VID_00_004.insv", 100, "AA"), ("X4/VID_10_004.insv", 100, "bb"), ("X4/LRV_11_004.lrv", 10, "cc")])
-        XCTAssertEqual(IngestBundleState.derive(bundle, jobs: [], receipt: all), .safeToClear)
+    /// The screen's Safe to clear is the kit's (`ClearanceBook.status`), never its own: a receipt that matches isn't
+    /// enough when the card's file changed or went since it was hashed.
+    func testSafeToClearOnlyFromTheKitsRule() throws {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("findgood-derive-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let card = temp.appendingPathComponent("card", isDirectory: true)
+        var jobs: [TransferJob] = []
+        var members: [CaptureBundle.Member] = []
+        for (path, byte) in [("X4/VID_00_004.insv", UInt8(1)), ("X4/LRV_11_004.lrv", UInt8(2))] {
+            let url = card.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let data = Data(repeating: byte, count: 100)
+            try data.write(to: url)
+            let sha = ContentHash.sha256(data)
+            members.append(.init(relativePath: path, role: path.hasSuffix(".lrv") ? .preview : .lens, bytes: 100, sha256: sha))
+            jobs.append(TransferJob(batchId: "bat_one", bundleId: "X4/VID_00_004.insv", sourcePath: url.path, destinationPath: path, bytes: 100,
+                                    sha256: sha, chunksDone: [0], state: .arrived, sourceModified: ClearanceBook.onDisk(url.path)?.modified))
+        }
+        let bundle = CaptureBundle(id: "X4/VID_00_004.insv", kind: .insta360, members: members)
+        let book = ClearanceBook(folder: temp.appendingPathComponent("receipts", isDirectory: true))
+        func state() -> IngestBundleState {
+            IngestBundleState.derive(bundle, jobs: jobs, clearance: book.status(for: bundle, batchId: "bat_one", sourceRoot: card.path, jobs: jobs))
+        }
+        XCTAssertEqual(state(), .arrived, "sent, no receipt yet")
+        try book.add(ArrivalReceipt(batchId: "bat_one", libraryId: "lib", locationId: "loc", fromDevice: "dev",
+                                    files: members.map { .init(sentPath: $0.relativePath, filedPath: "RawFootage/" + $0.relativePath, bytes: 100, sha256: $0.sha256!) },
+                                    verifiedAt: Date()))
+        XCTAssertEqual(state(), .safeToClear)
 
-        let missing = receipt([("X4/VID_00_004.insv", 100, "aa"), ("X4/VID_10_004.insv", 100, "bb")])
-        XCTAssertEqual(IngestBundleState.derive(bundle, jobs: [], receipt: missing), .arrived, "a file not on the receipt")
+        // Changed on the card since it was hashed: a problem, never Safe to clear.
+        let lens = card.appendingPathComponent("X4/VID_00_004.insv")
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(120)], ofItemAtPath: lens.path)
+        XCTAssertTrue(state().isProblem, "\(state())")
+        // Gone from the card: arrived, but it can't be compared.
+        try FileManager.default.removeItem(at: lens)
+        XCTAssertEqual(state(), .arrived)
 
-        let different = receipt([("X4/VID_00_004.insv", 100, "aa"), ("X4/VID_10_004.insv", 100, "ff"), ("X4/LRV_11_004.lrv", 10, "cc")])
-        guard case .problem(let why) = IngestBundleState.derive(bundle, jobs: [], receipt: different) else { return XCTFail("bytes differ") }
-        XCTAssertTrue(why.hasPrefix("VID_10_004.insv arrived different"))
-
-        // No fingerprint worked out here: can't be proved, so not safe to clear.
-        var unhashed = bundle
-        unhashed.members[2].sha256 = nil
-        XCTAssertEqual(IngestBundleState.derive(unhashed, jobs: [], receipt: all), .arrived)
-        // ...unless its transfer job worked it out.
-        XCTAssertEqual(IngestBundleState.derive(unhashed, jobs: [job("X4/LRV_11_004.lrv", .arrived, bytes: 10, sha: "cc")], receipt: all), .safeToClear)
+        // The kit's other words map straight across.
+        XCTAssertEqual(IngestBundleState.derive(bundle, jobs: [], clearance: .mismatch("Changed.")), .problem("Changed."))
+        XCTAssertEqual(IngestBundleState.derive(bundle, jobs: [], clearance: .notSent), .waiting)
     }
 
     func testStatesFromTransferJobs() {
-        XCTAssertEqual(IngestBundleState.derive(bundle, jobs: [], receipt: nil), .waiting)
+        XCTAssertEqual(IngestBundleState.derive(bundle, jobs: [], clearance: .notSent), .waiting)
         let sending = [job("X4/VID_00_004.insv", .arrived), job("X4/VID_10_004.insv", .sending, chunks: [0, 1, 2, 3]), job("X4/LRV_11_004.lrv", .waiting, bytes: 10)]
-        XCTAssertEqual(IngestBundleState.derive(bundle, jobs: sending, receipt: nil), .sending(140.0 / 210.0))
+        XCTAssertEqual(IngestBundleState.derive(bundle, jobs: sending, clearance: .sending(0)), .sending(140.0 / 210.0))
         let paused = [job("X4/VID_00_004.insv", .paused, chunks: [0, 1])]
-        XCTAssertEqual(IngestBundleState.derive(bundle, jobs: paused, receipt: nil), .paused(0.2))
+        XCTAssertEqual(IngestBundleState.derive(bundle, jobs: paused, clearance: .sending(0)), .paused(0.2))
         let checking = [job("X4/VID_00_004.insv", .arrived), job("X4/VID_10_004.insv", .checking)]
-        XCTAssertEqual(IngestBundleState.derive(bundle, jobs: checking, receipt: nil), .checking)
-        XCTAssertEqual(IngestBundleState.derive(bundle, jobs: [job("X4/VID_00_004.insv", .arrived)], receipt: nil), .arrived)
+        XCTAssertEqual(IngestBundleState.derive(bundle, jobs: checking, clearance: .sending(0)), .checking)
+        XCTAssertEqual(IngestBundleState.derive(bundle, jobs: [job("X4/VID_00_004.insv", .arrived)], clearance: .sending(0)), .arrived)
         var failed = job("X4/VID_10_004.insv", .failed)
         failed.problem = "The trip SSD was unplugged."
-        XCTAssertEqual(IngestBundleState.derive(bundle, jobs: [failed], receipt: nil), .problem("The trip SSD was unplugged."))
+        XCTAssertEqual(IngestBundleState.derive(bundle, jobs: [failed], clearance: .sending(0)), .problem("The trip SSD was unplugged."))
     }
 
     func testChipsAndSummary() {
