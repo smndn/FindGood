@@ -189,18 +189,20 @@ public struct LocalUploadEndpoint: UploadEndpoint {
     }
 }
 
-/// The base's upload endpoints over HTTP (LAN or Tailscale address, e.g. `http://studio.local:7788`).
+/// The base's upload endpoints over HTTP (LAN or Tailscale address, e.g. `http://studio.local:7788`). Every call is
+/// signed with the token's key (`VaultRequestSignature`), never sent with the token, and never follows a redirect.
 public struct HTTPUploadEndpoint: UploadEndpoint {
     public var base: URL
+    /// Kept on this Mac: it never goes on the network.
     public var token: String?
     public var session: URLSession
-    /// Proves the base (`POST /v1/hello`) before the token goes out (`VaultTrust`); `pinnedBaseId` is the base this Mac
-    /// paired with.
+    /// Proves the base (`POST /v1/hello`) before anything goes to it, and signs each call (`VaultTrust`); `pinnedBaseId`
+    /// is the base this Mac paired with.
     let proof: VaultBaseProof?
 
-    public init(base: URL, token: String? = nil, pinnedBaseId: String? = nil, session: URLSession = .shared) {
+    public init(base: URL, token: String? = nil, tokenId: String? = nil, pinnedBaseId: String? = nil, session: URLSession = .shared) {
         self.base = base; self.token = token; self.session = session
-        proof = token.map { VaultBaseProof(base: base, token: $0, pinnedBaseId: pinnedBaseId) }
+        proof = token.map { VaultBaseProof(base: base, token: $0, tokenId: tokenId, pinnedBaseId: pinnedBaseId) }
     }
 
     /// The base signs this Mac's receipts with its token's key.
@@ -210,9 +212,10 @@ public struct HTTPUploadEndpoint: UploadEndpoint {
         try await call("POST", "v1/uploads", body: try IngestWire.encoder.encode(request), json: true)
     }
 
+    /// The chunk's signature covers its `X-Chunk-SHA256` (the base checks the bytes against it), so it isn't hashed twice.
     public func putChunk(uploadId: String, index: Int, data: Data, sha256: String) async throws -> UploadStatus {
         try await call("PUT", "v1/uploads/\(uploadId)/chunks/\(index)", body: data, json: false,
-                       headers: [IngestWire.chunkHashHeader: sha256])
+                       headers: [IngestWire.chunkHashHeader: sha256], bodySHA256: sha256)
     }
 
     public func finish(uploadId: String, _ request: UploadFinishRequest) async throws -> UploadStatus {
@@ -223,8 +226,9 @@ public struct HTTPUploadEndpoint: UploadEndpoint {
         try await call("GET", "v1/uploads/\(uploadId)", body: nil, json: false)
     }
 
-    private func call(_ method: String, _ path: String, body: Data?, json: Bool, headers: [String: String] = [:]) async throws -> UploadStatus {
-        // Nothing (not the token, not a byte of footage) goes to something that hasn't proved it's this Mac's base. It
+    private func call(_ method: String, _ path: String, body: Data?, json: Bool, headers: [String: String] = [:],
+                      bodySHA256: String? = nil) async throws -> UploadStatus {
+        // Nothing (not a request, not a byte of footage) goes to something that hasn't proved it's this Mac's base. It
         // waits and tries again (the trip stays queued): away from home, the base's Tailscale address answers.
         do { try await proof?.ensure(session: session) } catch let error as VaultError {
             throw UploadError.transient(error.message)
@@ -234,21 +238,28 @@ public struct HTTPUploadEndpoint: UploadEndpoint {
         request.timeoutInterval = 120
         if json { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         else if body != nil { request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type") }
-        if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
-        let data: Data, response: URLResponse
         do {
-            if let body { (data, response) = try await session.upload(for: request, from: body) }
-            else { (data, response) = try await session.data(for: request) }
+            try proof?.sign(&request, bodySHA256: bodySHA256 ?? body.map(VaultHash.data) ?? VaultRequestSignature.emptyBodySHA256)
+        } catch let error as VaultError {
+            throw UploadError.transient(error.message)
+        }
+        let data: Data, response: HTTPURLResponse
+        do {
+            (data, response) = try await VaultHTTP.send(session, request, body: body)
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as URLError where error.code == .cancelled {
             throw CancellationError()
+        } catch let error as VaultError {
+            // Redirected: whatever answers there now isn't to be trusted; prove the base again first next time.
+            proof?.forget()
+            throw UploadError.transient(error.message)
         } catch {
             proof?.forget()
             throw UploadError.transient("Can't reach the home base (\(error.localizedDescription)).")
         }
-        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let code = response.statusCode
         if (200..<300).contains(code) {
             do { return try IngestWire.decoder.decode(UploadStatus.self, from: data) }
             catch { throw UploadError.transient("The home base sent an answer FindGood couldn't read.") }
@@ -260,9 +271,11 @@ public struct HTTPUploadEndpoint: UploadEndpoint {
         if problem?.error == "not_yours" { throw UploadError.notYours(why) }
         switch code {
         case 400, 403, 409, 413: throw UploadError.refused(why)
-        // Not the file's fault: the trip waits (nothing is failed) until this Mac is paired again, then carries on, or
-        // is offered to be sent again if the base won't let the new pass carry it on.
-        case 401: throw UploadError.transient("The home base didn't accept this Mac's pass. Pair it again in Settings › Home base.")
+        // Not the file's fault: the trip waits (nothing is failed) and the base is proved again before the next try.
+        // Nothing proves who refused, so the words never say to pair again; a clock that's off says so.
+        case 401:
+            proof?.forget()
+            throw UploadError.transient(problem?.error == "clock_skew" ? why : VaultBaseProof.unconfirmed.message)
         case 404: throw UploadError.notFound(why)
         case 422: throw UploadError.chunkRejected(why)
         default: throw UploadError.transient(why)

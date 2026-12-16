@@ -20,7 +20,7 @@ enum VaultCommands {
       findgood mcp [--library <folder>]... [--state <folder>]
           MCP over stdio for an agent: claude mcp add findgood -- findgood mcp
           Talks to a base with FINDGOOD_URL and FINDGOOD_TOKEN set, else reads the libraries here (--library, or FindGood's).
-      findgood tokens add --name "CutGood on the Air" --scopes read,preview,original
+      findgood tokens add --name "CutGood on the Air" --scopes read,preview,original [--kind app|device]
       findgood tokens list
       findgood tokens revoke <id or name>
       findgood tokens rebind <id or name> [--location <loc_…>] [--device <dev_…|any>]
@@ -124,16 +124,20 @@ enum VaultCommands {
                     guard let scopes = VaultScope.parse(option("--scopes") ?? "read") else {
                         return fail(command, "Scopes are read, preview, original, intake, suggest, mirror and admin, with commas between.")
                     }
-                    let (secret, token) = try tokens.add(name: name, scopes: scopes)
-                    print("\(token.id) “\(token.name)”: \(token.scopes.map(\.rawValue).joined(separator: ", "))")
+                    guard let kind = VaultTokens.Kind(rawValue: option("--kind") ?? "app") else {
+                        return fail(command, "A token's kind is app (it may also be sent as Bearer) or device (it must sign every request).")
+                    }
+                    let (secret, token) = try tokens.add(name: name, scopes: scopes, kind: kind)
+                    print("\(token.id) “\(token.name)” (\(kind.rawValue)): \(token.scopes.map(\.rawValue).joined(separator: ", "))")
                     print(secret)
-                    print("Shown once: keep it in the app or device it's for.")
+                    print("Shown once: keep it in the app or device it's for."
+                          + (kind == .app ? " It works as Bearer, so send it only over Tailscale or this Mac; signing (docs/API.md) is better." : " Sign every request with it (docs/API.md)."))
                 case "list":
                     let list = tokens.list()
                     if list.isEmpty { print("No tokens.") }
                     let formatter = ISO8601DateFormatter()
                     for token in list {
-                        print("\(token.id)  \(token.name)  [\(token.scopes.map(\.rawValue).joined(separator: ","))]  made \(formatter.string(from: token.created))"
+                        print("\(token.id)  \(token.name)  \(token.effectiveKind.rawValue)  [\(token.scopes.map(\.rawValue).joined(separator: ","))]  made \(formatter.string(from: token.created))"
                               + (token.lastUsed.map { "  last used \(formatter.string(from: $0))" } ?? "")
                               + (token.locationId.map { "  drive \($0)" } ?? "")
                               + (token.deviceId.map { "  Mac \($0)" } ?? ""))

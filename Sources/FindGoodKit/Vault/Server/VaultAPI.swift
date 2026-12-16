@@ -316,26 +316,6 @@ public struct VaultIntakeResult: Codable, Equatable, Sendable {
     public var existed: Bool
 }
 
-/// `POST /v1/pair`.
-public struct VaultPairRequest: Codable, Equatable, Sendable {
-    public var code: String
-    public var deviceName: String?
-    /// The scopes the device wants (`VaultTokens.granted`): nil takes what the code allows, but never `mirror`, which
-    /// only a device that asks for it by name gets.
-    public var scopes: [VaultScope]?
-    public init(code: String, deviceName: String? = nil, scopes: [VaultScope]? = nil) { self.code = code; self.deviceName = deviceName; self.scopes = scopes }
-}
-
-public struct VaultPairResult: Codable, Equatable, Sendable {
-    public var token: String
-    public var tokenId: String
-    public var name: String
-    public var scopes: [VaultScope]
-    public var base: String
-    /// The base's own id (`POST /v1/hello` says it again): the client keeps it and trusts no other base with its token.
-    public var baseId: String?
-}
-
 // MARK: - Handlers other parts provide
 
 /// Takes trip uploads (the ingest part's `IngestReceiver` implements it), in the ingest wire shapes

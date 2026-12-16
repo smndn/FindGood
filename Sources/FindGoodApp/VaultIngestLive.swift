@@ -50,22 +50,22 @@ import FindGoodKit
         self.deviceId = deviceId; self.watchConnection = watchConnection
     }
 
-    /// The app's: the home base on this Mac, else the paired one. (Tests pass their own link, base and folders.)
+    /// The app's: the home base on this Mac, else the paired one. (Tests pass their own link, base and folders.) The
+    /// receipts are kept sealed with this Mac's own key (`VaultLink.clearanceBook`) unless a book is given.
     static func app(link: VaultLink = .shared, homeBase: HomeBase = .shared, isBase: @escaping () -> Bool = { HomeBaseSettings.load().isOn },
-                    stateURL: URL = UploadQueue.defaultStateURL, clearance: ClearanceBook = ClearanceBook(),
+                    stateURL: URL = UploadQueue.defaultStateURL, clearance: ClearanceBook? = nil,
                     deviceId: @escaping () -> String = { VaultLink.device().id }, watchConnection: Bool = true) -> VaultIngestLive {
         VaultIngestLive(destination: {
             if isBase(), let receiver = await homeBase.receiver() {
                 return Destination(endpoint: LocalUploadEndpoint(receiver: receiver), name: "this Mac", route: "on this Mac", client: nil,
                                    key: "this Mac")
             }
-            guard let base = link.base, let token = link.secrets.token() else { return nil }
+            guard let base = link.base, let token = link.secrets.token(), let endpoint = link.uploadEndpoint(), let client = link.client() else { return nil }
             // The pass itself never leaves this Mac; a short fingerprint of it tells a new pairing from the old.
             let pass = String(IngestHash.sha256(Data(token.utf8)).prefix(12))
-            return Destination(endpoint: HTTPUploadEndpoint(base: base.url, token: token, pinnedBaseId: base.baseId), name: base.name,
-                               route: VaultLink.route(base.url), client: VaultClient(base: base.url, token: token, pinnedBaseId: base.baseId),
+            return Destination(endpoint: endpoint, name: base.name, route: VaultLink.route(base.url), client: client,
                                key: base.url.absoluteString + "#" + pass)
-        }, stateURL: stateURL, clearance: clearance, deviceId: deviceId, watchConnection: watchConnection)
+        }, stateURL: stateURL, clearance: clearance ?? link.clearanceBook(), deviceId: deviceId, watchConnection: watchConnection)
     }
 
     /// At launch: a trip left sending (saved in the queue, not finished) carries on in the background, without

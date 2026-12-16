@@ -32,11 +32,27 @@ public enum VaultScope: String, Codable, CaseIterable, Comparable, Sendable {
 /// The base's tokens, kept as JSON in FindGood's Application Support (`vault-tokens.json`): each with a name and scopes,
 /// stored only as the SHA-256 of the token, so the file never holds one that works. Pairing codes live there too
 /// (hashed, 10 minutes, single use), so `findgood pair-code` and a running `findgood serve` share them.
+///
+/// **How a token may be presented** (docs/API.md, "Signed requests"): every token may sign its requests
+/// (`FindGood-HMAC`, `VaultRequestSignature`), so it never travels. Only a token made for an outside app (CutGood,
+/// PilotGood, an agent), `kind: app`, may also be sent as it is (`Authorization: Bearer`). A FindGood device's token
+/// (`kind: device`, what pairing makes, and every token from before kinds existed) is **never** taken as Bearer: if it
+/// ever crossed a network as it is, whoever saw it could sign receipts with it.
 public final class VaultTokens: @unchecked Sendable {
+    /// Who a token is for, which decides how it may be presented.
+    public enum Kind: String, Codable, CaseIterable, Sendable {
+        /// FindGood on one of Simon's Macs: signs every request; never accepted as Bearer.
+        case device
+        /// An outside app or agent: may sign, and may also send the token itself as Bearer (until it signs).
+        case app
+    }
+
     public struct Token: Codable, Equatable, Sendable {
         public var id: String
         public var name: String
         public var scopes: [VaultScope]
+        /// Nil: made before kinds existed, and taken as `device` (must sign).
+        public var kind: Kind?
         /// SHA-256 (hex) of the token itself.
         public var hash: String
         public var created: Date
@@ -48,6 +64,24 @@ public final class VaultTokens: @unchecked Sendable {
         /// id its journals may name, until an admin rebinds it.
         public var deviceId: String?
         public func allows(_ scope: VaultScope) -> Bool { scopes.contains(.admin) || scopes.contains(scope) }
+        /// `kind`, with a token from before kinds counted as a device's.
+        public var effectiveKind: Kind { kind ?? .device }
+        /// Only an app's token may be sent as Bearer.
+        public var mayUseBearer: Bool { effectiveKind == .app }
+    }
+
+    /// The parts of a request a signature covers, as the base received them.
+    public struct SignedRequest: Sendable {
+        public var method: String
+        /// The path and query as they came on the request line.
+        public var target: String
+        /// The body's SHA-256 (hex) as the request declared it (`X-Content-SHA256`, a chunk's `X-Chunk-SHA256`), or
+        /// SHA-256 of nothing for a request without a body; nil when a body came without one.
+        public var bodySHA256: String?
+        public var now: Date
+        public init(method: String, target: String, bodySHA256: String?, now: Date = Date()) {
+            self.method = method; self.target = target; self.bodySHA256 = bodySHA256; self.now = now
+        }
     }
 
     struct PairCode: Codable, Equatable {
@@ -73,6 +107,10 @@ public final class VaultTokens: @unchecked Sendable {
     public let url: URL
     private let lock = NSLock()
     private var cached: (file: File, stamp: Stamp?)?
+    /// Nonces of signed requests taken lately (`tokenId nonce` → when), so a request sent again is refused.
+    private let nonceLock = NSLock()
+    private var seenNonces: [String: Date] = [:]
+    private var prunedAt = Date.distantPast
 
     /// What the tokens file is on disk now: a new one (written by this process or another) always has a new inode.
     private struct Stamp: Equatable {
@@ -99,13 +137,14 @@ public final class VaultTokens: @unchecked Sendable {
 
     // MARK: Tokens
 
-    /// A new token: the secret is returned once and never kept.
-    public func add(name: String, scopes: [VaultScope]) throws -> (secret: String, token: Token) {
+    /// A new token: the secret is returned once and never kept. `kind`: `app` (the default, for `findgood tokens add`:
+    /// CutGood, PilotGood, an agent) may be sent as Bearer; `device` must sign every request.
+    public func add(name: String, scopes: [VaultScope], kind: Kind = .app) throws -> (secret: String, token: Token) {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { throw VaultError.badRequest("Give the token a name (the Mac or app it's for).") }
         guard !scopes.isEmpty else { throw VaultError.badRequest("Give the token at least one scope.") }
         let secret = Self.makeSecret()
-        let token = Token(id: VaultID.make("tok"), name: name, scopes: Array(Set(scopes)).sorted(), hash: Self.hash(secret), created: Date())
+        let token = Token(id: VaultID.make("tok"), name: name, scopes: Array(Set(scopes)).sorted(), kind: kind, hash: Self.hash(secret), created: Date())
         try change { $0.tokens.append(token) }
         return (secret, token)
     }
@@ -130,7 +169,15 @@ public final class VaultTokens: @unchecked Sendable {
         let found: Token? = lock.withLock {
             load().tokens.first { Self.same($0.hash, hash) }
         }
-        guard var token = found else { return nil }
+        return found.map(noteUsed)
+    }
+
+    /// The token with this id, or nil.
+    public func token(id: String) -> Token? { list().first { $0.id == id } }
+
+    /// Notes when `token` was last used (at most once a minute, so reads stay reads).
+    private func noteUsed(_ token: Token) -> Token {
+        var token = token
         if (token.lastUsed.map { Date().timeIntervalSince($0) > 60 } ?? true) {
             token.lastUsed = Date()
             try? change { file in
@@ -140,15 +187,70 @@ public final class VaultTokens: @unchecked Sendable {
         return token
     }
 
-    /// The token from `Authorization: Bearer …`: 401 without one or with one that doesn't work, 403 without the scope.
-    public func authorize(_ header: String?, scope: VaultScope) -> Result<Token, VaultError> {
-        guard let header, header.lowercased().hasPrefix("bearer ") else { return .failure(.unauthorized()) }
-        let secret = header.dropFirst(7).trimmingCharacters(in: .whitespaces)
-        guard let token = check(secret) else { return .failure(.unauthorized("That token doesn't work here: it was revoked, or is for another base.")) }
+    /// The token a request's `Authorization` speaks for, by the rule above: a signature (`FindGood-HMAC`, checked against
+    /// `request`) for any token, or `Bearer <token>` for an app's token only. 401 without one, or with one that doesn't
+    /// work, is off the clock, was seen before, or is a device's token sent as it is; 403 without the scope.
+    public func authorize(_ header: String?, scope: VaultScope, request: SignedRequest? = nil) -> Result<Token, VaultError> {
+        guard let header else { return .failure(.unauthorized()) }
+        let token: Token
+        if header.lowercased().hasPrefix("bearer ") {
+            let secret = header.dropFirst(7).trimmingCharacters(in: .whitespaces)
+            guard let found = check(secret) else { return .failure(.unauthorized("That token doesn't work here: it was revoked, or is for another base.")) }
+            guard found.mayUseBearer else {
+                return .failure(.unauthorized("“\(found.name)” is FindGood on a Mac, which signs every request and never sends its pass as it is, "
+                    + "so a Bearer token for it is refused. If it was sent like this, remove it on the base and pair that Mac again."))
+            }
+            token = found
+        } else if let signature = VaultRequestSignature.parse(header) {
+            guard let request else { return .failure(.unauthorized("This base can't check a signed request here.")) }
+            switch verify(signature, request) {
+            case .success(let found): token = found
+            case .failure(let error): return .failure(error)
+            }
+        } else if VaultRequestSignature.isSigned(header) {
+            return .failure(.unauthorized("That request's signature couldn't be read: it needs id, ts, nonce and sig."))
+        } else {
+            return .failure(.unauthorized())
+        }
         guard token.allows(scope) else {
             return .failure(.forbidden("The token “\(token.name)” can't do that: it needs the \(scope.rawValue) scope, and has \(token.scopes.map(\.rawValue).joined(separator: ", ")))."))
         }
         return .success(token)
+    }
+
+    /// A signed request: its token by id, its time within `VaultRequestSignature.window` of this Mac's clock, its
+    /// signature made with that token's key over exactly this request, and its nonce not seen in the last
+    /// `VaultRequestSignature.nonceMemory`. The nonce is remembered only once all of that checks.
+    private func verify(_ signature: VaultRequestSignature, _ request: SignedRequest) -> Result<Token, VaultError> {
+        guard let found = token(id: signature.tokenId), let key = VaultTrust.key(hash: found.hash) else {
+            return .failure(.unauthorized("That pass doesn't work here: it was revoked, or is for another base."))
+        }
+        guard abs(request.now.timeIntervalSince1970 - Double(signature.ts)) <= VaultRequestSignature.window else {
+            return .failure(VaultError(status: 401, code: "clock_skew",
+                                       message: "This Mac's clock and the home base's are more than 5 minutes apart, so the base refused the request. "
+                                           + "Turn on Set time automatically on both (System Settings › General › Date & Time)."))
+        }
+        guard let body = request.bodySHA256?.lowercased(), VaultHash.isHex(body) else {
+            return .failure(.badRequest("Say the body's SHA-256 in \(VaultRequestSignature.bodyHeader) (64 hex characters): the signature covers it."))
+        }
+        guard signature.checks(key: key, method: request.method, target: request.target, bodySHA256: body) else {
+            return .failure(.unauthorized("That request's signature doesn't check: it was changed on the way, or signed with another pass."))
+        }
+        let seen = "\(found.id) \(signature.nonce)"
+        let fresh: Bool = nonceLock.withLock {
+            if request.now.timeIntervalSince(prunedAt) > 60 {
+                seenNonces = seenNonces.filter { request.now.timeIntervalSince($0.value) < VaultRequestSignature.nonceMemory }
+                prunedAt = request.now
+            }
+            guard seenNonces[seen] == nil else { return false }
+            seenNonces[seen] = request.now
+            return true
+        }
+        guard fresh else {
+            return .failure(VaultError(status: 401, code: "replayed",
+                                       message: "That request was already taken once (a copy of it was sent again), so the base refused it."))
+        }
+        return .success(noteUsed(found))
     }
 
     // MARK: A device's own drive
@@ -292,20 +394,42 @@ public final class VaultTokens: @unchecked Sendable {
     /// particular, everything the code allows but `mirror`. A mirror's scope decides Simon's ratings and reviews, so only
     /// FindGood on his own Macs, which asks for it by name, ever gets it; an app like CutGood pairing with the same code
     /// doesn't.
-    public static func granted(code: [VaultScope], asking: [VaultScope]?) -> [VaultScope] {
-        let allowed = Set(code)
+    /// An app's token (`kind: app`) never gets `mirror`.
+    public static func granted(code: [VaultScope], asking: [VaultScope]?, kind: Kind = .device) -> [VaultScope] {
+        let allowed = kind == .app ? Set(code).subtracting([.mirror]) : Set(code)
         let wanted = asking.map(Set.init) ?? allowed.subtracting([.mirror])
         return Array(allowed.intersection(wanted)).sorted()
     }
 
-    /// Trades a code for a new token, once. Wrong codes count: after `maxWrongCodes` every waiting code is dropped.
-    /// `asking`: the scopes the device wants (`granted`).
-    public func pair(code: String, deviceName: String?, asking: [VaultScope]? = nil, now: Date = Date()) throws -> (secret: String, token: Token) {
+    /// Trades a code for a new token, once, on the base itself (over the network a device proves the code instead:
+    /// `pair(codeProof:…)`). Wrong codes count: after `maxWrongCodes` every waiting code is dropped. `asking`: the scopes
+    /// the device wants (`granted`).
+    public func pair(code: String, deviceName: String?, asking: [VaultScope]? = nil, kind: Kind = .device, now: Date = Date()) throws -> (secret: String, token: Token) {
         let digits = code.filter(\.isNumber)
-        var result: Result<(String, Token), VaultError> = .failure(.forbidden("That code doesn't work. Make a new one on the base."))
+        let wanted = Self.hash(digits)
+        let made = try pair(deviceName: deviceName, asking: asking, kind: kind, now: now) { hash in digits.count == 6 && Self.same(hash, wanted) }
+        return (made.secret, made.token)
+    }
+
+    /// Trades a code the device proved it knows (`VaultPairing.codeProof` over `nonce` and what it asked for) for a new
+    /// token, once. Returns the code's key too (C, SHA-256 of its digits), which seals the token in the answer.
+    public func pair(codeProof: String, nonce: String, deviceName: String?, asking: [VaultScope]?, kind: Kind,
+                     now: Date = Date()) throws -> (secret: String, token: Token, codeKey: Data) {
+        let message = VaultPairing.requestMessage(nonce: nonce, kind: kind, scopes: asking, deviceName: deviceName)
+        let proof = codeProof.lowercased()
+        return try pair(deviceName: deviceName, asking: asking, kind: kind, now: now) { hash in
+            guard let key = VaultTrust.key(hash: hash) else { return false }
+            return Self.same(VaultTrust.mac(key: key, message), proof)
+        }
+    }
+
+    /// The waiting code `matches` picks (by its hash: SHA-256 of the digits, hex), traded for a token once.
+    private func pair(deviceName: String?, asking: [VaultScope]?, kind: Kind, now: Date,
+                      matches: (String) -> Bool) throws -> (secret: String, token: Token, codeKey: Data) {
+        var result: Result<(String, Token, Data), VaultError> = .failure(.forbidden("That code doesn't work. Make a new one on the base."))
         try change { file in
             file.pairCodes.removeAll { $0.expires <= now }
-            guard digits.count == 6, let at = file.pairCodes.firstIndex(where: { Self.same($0.hash, Self.hash(digits)) }) else {
+            guard let at = file.pairCodes.firstIndex(where: { matches($0.hash) }), let codeKey = VaultTrust.key(hash: file.pairCodes[at].hash) else {
                 file.wrongCodes += 1
                 if file.wrongCodes >= Self.maxWrongCodes {
                     file.pairCodes = []
@@ -315,7 +439,7 @@ public final class VaultTokens: @unchecked Sendable {
                 return
             }
             let pairing = file.pairCodes[at]
-            let scopes = Self.granted(code: pairing.scopes, asking: asking)
+            let scopes = Self.granted(code: pairing.scopes, asking: asking, kind: kind)
             guard !scopes.isEmpty else {
                 result = .failure(.forbidden("That code doesn't let a device do what this one asked for. Make a new one on the base."))
                 return
@@ -324,9 +448,9 @@ public final class VaultTokens: @unchecked Sendable {
             file.wrongCodes = 0
             let secret = Self.makeSecret()
             let name = deviceName?.trimmingCharacters(in: .whitespacesAndNewlines).vaultNonEmpty ?? pairing.name
-            let token = Token(id: VaultID.make("tok"), name: name, scopes: scopes, hash: Self.hash(secret), created: now)
+            let token = Token(id: VaultID.make("tok"), name: name, scopes: scopes, kind: kind, hash: Self.hash(secret), created: now)
             file.tokens.append(token)
-            result = .success((secret, token))
+            result = .success((secret, token, codeKey))
         }
         return try result.get()
     }

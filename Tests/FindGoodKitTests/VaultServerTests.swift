@@ -156,19 +156,23 @@ final class VaultServerTests: XCTestCase {
         let code = try tokens.makePairCode(name: "iPad", scopes: [.read, .preview])
         XCTAssertEqual(code.count, 6)
         XCTAssertTrue(code.allSatisfy(\.isNumber))
-        var (status, data, _) = try await call("POST", "/v1/pair", body: try VaultJSON.encoder.encode(VaultPairRequest(code: code, deviceName: "Simon's iPad")))
-        XCTAssertEqual(status, 201)
-        let paired = try VaultJSON.decoder.decode(VaultPairResult.self, from: data)
+        let paired = try await VaultClient.pair(base: base, code: code, deviceName: "Simon's iPad", session: session)
         XCTAssertEqual(paired.scopes, [.read, .preview])
         XCTAssertEqual(paired.name, "Simon's iPad")
-        (status, _, _) = try await call("GET", "/v1/libraries", token: paired.token)
-        XCTAssertEqual(status, 200)
-        (status, _, _) = try await call("GET", "/v1/clips/\(clipId!)/original", token: paired.token)
-        XCTAssertEqual(status, 403)
+        XCTAssertEqual(paired.kind, .device)
+        // A device's pass signs its calls (it's never sent as Bearer).
+        let device = VaultClient(base: base, token: paired.token, pinnedBaseId: paired.baseId, session: session)
+        _ = try await device.libraries()
+        do {
+            _ = try await device.download(clip: clipId!, to: folder.appendingPathComponent("not-allowed.mov"))
+            XCTFail("a pass without original got the original")
+        } catch let error as VaultError { XCTAssertEqual(error.status, 403) }
 
         // Used once: never again.
-        (status, data, _) = try await call("POST", "/v1/pair", body: try VaultJSON.encoder.encode(VaultPairRequest(code: code)))
-        XCTAssertEqual(status, 403)
+        do {
+            _ = try await VaultClient.pair(base: base, code: code, deviceName: nil, session: session)
+            XCTFail("a code worked twice")
+        } catch let error as VaultError { XCTAssertEqual(error.status, 403) }
 
         // Ten minutes, then gone.
         let old = try tokens.makePairCode(scopes: [.read], now: Date().addingTimeInterval(-11 * 60))

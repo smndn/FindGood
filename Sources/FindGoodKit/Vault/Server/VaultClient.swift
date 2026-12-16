@@ -26,25 +26,33 @@ public struct VaultDownload: Sendable, Equatable {
 /// the speed of each transfer measured (for routes). Used by the app, the mirror and ingest parts, and `findgood mcp`.
 public final class VaultClient: VaultCalls, @unchecked Sendable {
     public let base: URL
+    /// Kept on this Mac: it never goes on the network. Each request is signed with its key instead (`VaultRequestSignature`).
     public let token: String?
     /// The base id this Mac was paired with (`VaultPairResult.baseId`): a base that says another is refused.
     public let pinnedBaseId: String?
     let session: URLSession
-    /// Proves the base (`POST /v1/hello`) before the token goes anywhere; nil without a token.
+    /// Proves the base (`POST /v1/hello`) before anything goes to it, and signs each request; nil without a token.
     let proof: VaultBaseProof?
 
     /// With a token, every call first proves the base holds the token's key (and, with `pinnedBaseId`, is the one this
-    /// Mac paired with), once per `VaultBaseProof.lifetime` and again after a call that couldn't reach it (`VaultTrust`).
-    public init(base: URL, token: String?, pinnedBaseId: String? = nil, session: URLSession = URLSession(configuration: .ephemeral)) {
+    /// Mac paired with), once per `VaultBaseProof.lifetime` on the network it was proved on, and again after a call that
+    /// couldn't reach it (`VaultTrust`); then it's signed. `tokenId` (from pairing) is learned from the hello when not given.
+    /// No call follows a redirect (`VaultHTTP`).
+    public init(base: URL, token: String?, tokenId: String? = nil, pinnedBaseId: String? = nil, session: URLSession = URLSession(configuration: .ephemeral)) {
         self.base = base; self.token = token; self.pinnedBaseId = pinnedBaseId; self.session = session
-        proof = token.map { VaultBaseProof(base: base, token: $0, pinnedBaseId: pinnedBaseId) }
+        proof = token.map { VaultBaseProof(base: base, token: $0, tokenId: tokenId, pinnedBaseId: pinnedBaseId) }
     }
 
-    /// From `FINDGOOD_URL`, `FINDGOOD_TOKEN` and (to pin it) `FINDGOOD_BASE_ID`; nil without the address.
+    /// From `FINDGOOD_URL`, `FINDGOOD_TOKEN`, and optionally `FINDGOOD_TOKEN_ID` and (to pin it) `FINDGOOD_BASE_ID`; nil
+    /// without the address.
     public static func fromEnvironment(_ environment: [String: String] = ProcessInfo.processInfo.environment) -> VaultClient? {
         guard let text = environment["FINDGOOD_URL"], let url = URL(string: text), url.scheme != nil else { return nil }
-        return VaultClient(base: url, token: environment["FINDGOOD_TOKEN"], pinnedBaseId: environment["FINDGOOD_BASE_ID"])
+        return VaultClient(base: url, token: environment["FINDGOOD_TOKEN"], tokenId: environment["FINDGOOD_TOKEN_ID"],
+                           pinnedBaseId: environment["FINDGOOD_BASE_ID"])
     }
+
+    /// The base id the last good hello proved (nil before one).
+    public var provedBaseId: String? { proof?.provedBaseId }
 
     /// Proves the base before the token is sent (no-op without a token, or when proved lately).
     func proveBase() async throws {
@@ -60,10 +68,10 @@ public final class VaultClient: VaultCalls, @unchecked Sendable {
         return components.url!
     }
 
+    /// A request for `path`. It's signed when it's sent (`raw`, `uploadFile`, `download`), once the base is proved.
     func request(_ method: String, _ path: String, query: [String: String] = [:]) -> URLRequest {
         var request = URLRequest(url: url(path, query: query))
         request.httpMethod = method
-        if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         return request
     }
 
@@ -84,16 +92,25 @@ public final class VaultClient: VaultCalls, @unchecked Sendable {
 
     func raw(_ request: URLRequest, body: Data? = nil) async throws -> (Data, HTTPURLResponse) {
         try await proveBase()
+        var request = request
+        try proof?.sign(&request, bodySHA256: body.map(VaultHash.data) ?? VaultRequestSignature.emptyBodySHA256)
+        return try await sent { try await VaultHTTP.send(self.session, request, body: body) }
+    }
+
+    /// Runs a send: a redirect, or a call that couldn't reach the base, means the network may have changed, so the
+    /// base is proved again before anything goes out next.
+    private func sent(_ send: () async throws -> (Data, HTTPURLResponse), what: String? = nil) async throws -> (Data, HTTPURLResponse) {
         do {
-            let result: (Data, URLResponse) = if let body { try await session.upload(for: request, from: body) } else { try await session.data(for: request) }
-            guard let http = result.1 as? HTTPURLResponse else { throw VaultError.unavailable("The base didn't answer in HTTP.") }
-            return (result.0, http)
+            let (data, response) = try await send()
+            if response.statusCode == 401 { proof?.forget() }
+            return (data, response)
         } catch let error as VaultError {
+            proof?.forget()
             throw error
         } catch {
-            // The network may have changed: prove the base again before the token goes out next.
             proof?.forget()
-            throw VaultError.unavailable("Couldn't reach the base at \(base.absoluteString): \(error.localizedDescription)")
+            throw VaultError.unavailable(what.map { "Couldn't send \($0) to the base: " } ?? "Couldn't reach the base at \(base.absoluteString): "
+                + error.localizedDescription)
         }
     }
 
@@ -106,12 +123,33 @@ public final class VaultClient: VaultCalls, @unchecked Sendable {
 
     public func health() async throws -> VaultHealth { try await send(request("GET", "/v1/health"), as: VaultHealth.self) }
 
-    /// Trades a pairing code (shown on the base) for a token. No token needed. `scopes`: what this device wants (nil: what
-    /// the code allows, never `mirror`; FindGood on a Mac that keeps a mirror asks for it).
-    public static func pair(base: URL, code: String, deviceName: String?, scopes: [VaultScope]? = nil,
+    /// Trades a pairing code (shown on the base) for a token, without the code or the token crossing the network
+    /// (`VaultPairing`): it sends a proof of the code, and opens the token the base sealed with a key only the code gives.
+    /// An answer that doesn't prove the base knew the code is refused ("Couldn't confirm this is your home base…").
+    /// `scopes`: what this device wants (nil: what the code allows, never `mirror`; FindGood on a Mac that keeps a mirror
+    /// asks for it). `kind`: `device` (FindGood: signs every request) or `app`.
+    public static func pair(base: URL, code: String, deviceName: String?, scopes: [VaultScope]? = nil, kind: VaultTokens.Kind = .device,
                             session: URLSession = URLSession(configuration: .ephemeral)) async throws -> VaultPairResult {
-        try await VaultClient(base: base, token: nil, session: session).send("POST", "/v1/pair", json: VaultPairRequest(code: code, deviceName: deviceName, scopes: scopes),
-                                                                             as: VaultPairResult.self)
+        let codeKey = VaultPairing.codeKey(code)
+        let nonce = VaultTrust.makeNonce()
+        let ask = VaultPairRequest(nonce: nonce, codeProof: VaultPairing.codeProof(codeKey: codeKey, nonce: nonce, kind: kind, scopes: scopes, deviceName: deviceName),
+                                   deviceName: deviceName, scopes: scopes, kind: kind)
+        let client = VaultClient(base: base, token: nil, session: session)
+        var request = client.request("POST", "/v1/pair")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let (data, response) = try await client.raw(request, body: try VaultJSON.encoder.encode(ask))
+        guard (200..<300).contains(response.statusCode) else { throw error(data, status: response.statusCode) }
+        guard let answer = try? VaultJSON.decoder.decode(VaultPairAnswer.self, from: data), VaultTrust.isNonce(answer.nonce) else {
+            throw VaultPairing.unproved
+        }
+        let transcript = VaultPairing.transcript(deviceNonce: nonce, baseNonce: answer.nonce, baseId: answer.baseId, tokenId: answer.tokenId,
+                                                 kind: answer.kind, scopes: answer.scopes, name: answer.name, base: answer.base)
+        guard let token = VaultPairing.open(sealed: answer.sealedToken, proof: answer.proof, codeKey: codeKey, deviceNonce: nonce,
+                                            baseNonce: answer.nonce, transcript: transcript) else {
+            throw VaultPairing.unproved
+        }
+        return VaultPairResult(token: token, tokenId: answer.tokenId, name: answer.name, scopes: answer.scopes, base: answer.base,
+                               baseId: answer.baseId, kind: answer.kind)
     }
 
     public func libraries() async throws -> [VaultLibrarySummary] { try await send(request("GET", "/v1/libraries"), as: [VaultLibrarySummary].self) }
@@ -148,12 +186,13 @@ public final class VaultClient: VaultCalls, @unchecked Sendable {
 
     public func job(_ id: String) async throws -> VaultJob { try await send(request("GET", "/v1/jobs/\(Self.segment(id))"), as: VaultJob.self) }
 
-    /// Sends the file as the whole body (streamed from disk) with its provenance in a header.
+    /// Sends the file as the whole body (streamed from disk) with its provenance in a header. The file is read once first
+    /// for the SHA-256 the request's signature covers.
     public func intake(file: URL, provenance: VaultIntakeProvenance) async throws -> VaultIntakeResult {
         var request = request("POST", "/v1/intake")
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         request.setValue(try VaultJSON.encoder.encode(provenance).base64EncodedString(), forHTTPHeaderField: "X-FindGood-Provenance")
-        let (data, response) = try await uploadFile(request, file: file)
+        let (data, response) = try await uploadFile(request, file: file, bodySHA256: try VaultHash.file(file).hex)
         guard (200..<300).contains(response.statusCode) else { throw Self.error(data, status: response.statusCode) }
         return try VaultJSON.decoder.decode(VaultIntakeResult.self, from: data)
     }
@@ -194,8 +233,10 @@ public final class VaultClient: VaultCalls, @unchecked Sendable {
             source = copy; scratch = copy
         }
         defer { if let scratch { try? FileManager.default.removeItem(at: scratch) } }
-        request.setValue(try VaultHash.file(source).hex, forHTTPHeaderField: "X-Chunk-SHA256")
-        let (data, response) = try await uploadFile(request, file: source)
+        // The chunk's SHA-256 is what its signature covers too.
+        let hash = try VaultHash.file(source).hex
+        request.setValue(hash, forHTTPHeaderField: IngestWire.chunkHashHeader)
+        let (data, response) = try await uploadFile(request, file: source, bodySHA256: hash)
         guard (200..<300).contains(response.statusCode) else { throw Self.error(data, status: response.statusCode) }
         return try VaultJSON.decoder.decode(UploadStatus.self, from: data)
     }
@@ -247,13 +288,23 @@ public final class VaultClient: VaultCalls, @unchecked Sendable {
         } else if have > 0 {
             request.setValue("bytes=\(first)-", forHTTPHeaderField: "Range")
         }
+        try proof?.sign(&request)
         let delegate = RangeDownload(file: file, offset: have, expectedStart: first, progress: progress)
         let downloads = URLSession(configuration: session.configuration, delegate: delegate, delegateQueue: nil)
         defer { downloads.finishTasksAndInvalidate() }
         let started = Date()
-        try await delegate.run(downloads.dataTask(with: request))
+        do { try await delegate.run(downloads.dataTask(with: request)) } catch {
+            // The network may have changed: prove the base again before anything goes out next.
+            proof?.forget()
+            throw error
+        }
         let seconds = Date().timeIntervalSince(started)
+        if let status = delegate.status, (300..<400).contains(status) {
+            proof?.forget()
+            throw VaultHTTP.redirected(host: base.host ?? base.absoluteString, status: status)
+        }
         if let status = delegate.status, !(200..<300).contains(status) {
+            if status == 401 { proof?.forget() }
             // A whole file asked for from where it already ends: nothing was missing.
             if status == 416, range == nil, have > 0, delegate.totalFromContentRange == have {
                 return try finish(file, transferred: 0, seconds: seconds, expectedSHA256: expectedSHA256)
@@ -284,19 +335,12 @@ public final class VaultClient: VaultCalls, @unchecked Sendable {
         value.addingPercentEncoding(withAllowedCharacters: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))) ?? value
     }
 
-    /// Uploads a file from disk (streamed by URLSession, never read whole).
-    func uploadFile(_ request: URLRequest, file: URL) async throws -> (Data, HTTPURLResponse) {
+    /// Uploads a file from disk (streamed by URLSession, never read whole), signed over `bodySHA256` (its SHA-256).
+    func uploadFile(_ request: URLRequest, file: URL, bodySHA256: String) async throws -> (Data, HTTPURLResponse) {
         try await proveBase()
-        do {
-            let (data, response) = try await session.upload(for: request, fromFile: file)
-            guard let http = response as? HTTPURLResponse else { throw VaultError.unavailable("The base didn't answer in HTTP.") }
-            return (data, http)
-        } catch let error as VaultError {
-            throw error
-        } catch {
-            proof?.forget()
-            throw VaultError.unavailable("Couldn't send \(file.lastPathComponent) to the base: \(error.localizedDescription)")
-        }
+        var request = request
+        try proof?.sign(&request, bodySHA256: bodySHA256)
+        return try await sent({ try await VaultHTTP.send(self.session, request, file: file) }, what: file.lastPathComponent)
     }
 
     static func copy(_ file: URL, range: Range<Int64>, to destination: URL) throws {
@@ -343,6 +387,12 @@ final class RangeDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable
             lock.withLock { self.continuation = continuation }
             task.resume()
         }
+    }
+
+    /// A redirect is never followed (`VaultHTTP`): the 3xx comes back as the answer, and `download` refuses it.
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,

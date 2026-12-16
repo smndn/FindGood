@@ -90,13 +90,21 @@ public final class VaultServer: @unchecked Sendable {
         let server = HTTPServer(router: routes(), options: options) { request, route in
             guard let scope = route.scope else { return nil }
             let header = request.header("authorization")
-            if route.tokenOptional {
-                if header != nil, case .success(let token) = tokens.authorize(header, scope: scope) { request.token = token }
+            // What a signature covers (`VaultRequestSignature`): the request line's target and the body's SHA-256 as the
+            // head declares it; a request with no body signs the empty one.
+            let declared = request.header(route.bodyHashHeader)?.lowercased()
+                ?? (request.bodyBytes == 0 ? VaultRequestSignature.emptyBodySHA256 : nil)
+            let signed = VaultTokens.SignedRequest(method: request.method, target: request.target, bodySHA256: declared)
+            let result: Result<VaultTokens.Token, VaultError> = header == nil && route.tokenOptional
+                ? .failure(.unauthorized()) : tokens.authorize(header, scope: scope, request: signed)
+            switch result {
+            case .success(let token):
+                request.token = token
+                // The body must then be the one signed (`HTTPConnection.bodyProblem`).
+                if VaultRequestSignature.isSigned(header) { request.expectedBodySHA256 = declared }
                 return nil
-            }
-            switch tokens.authorize(header, scope: scope) {
-            case .success(let token): request.token = token; return nil
-            case .failure(let error): return error
+            case .failure(let error):
+                return route.tokenOptional ? nil : error
             }
         }
         let port = try await server.start()
@@ -118,8 +126,9 @@ public final class VaultServer: @unchecked Sendable {
         let configuration = configuration
         var router = HTTPRouter()
         func add(_ method: String, _ pattern: String, _ scope: VaultScope?, tokenOptional: Bool = false, limit: Int64? = nil, streams: Bool = false,
-                 _ handler: @escaping @Sendable (HTTPRequest) async throws -> HTTPResponse) {
-            router.add(HTTPRoute(method, pattern, scope: scope, tokenOptional: tokenOptional, bodyLimit: limit ?? configuration.jsonLimit, streamsBody: streams, handler: handler))
+                 bodyHash: String = VaultRequestSignature.bodyHeader, _ handler: @escaping @Sendable (HTTPRequest) async throws -> HTTPResponse) {
+            router.add(HTTPRoute(method, pattern, scope: scope, tokenOptional: tokenOptional, bodyLimit: limit ?? configuration.jsonLimit, streamsBody: streams,
+                                 bodyHashHeader: bodyHash, handler: handler))
         }
         @Sendable func base(_ request: HTTPRequest) -> String? { request.header("host").map { "http://\($0)" } }
         @Sendable func clipId(_ request: HTTPRequest) -> String { request.params["id"] ?? "" }
@@ -127,21 +136,36 @@ public final class VaultServer: @unchecked Sendable {
         add("GET", "/v1/health", .read, tokenOptional: true) { request in
             .json(await service.health(scopes: request.token?.scopes))
         }
+        // Pairing (`VaultPairing`): the device proves it knows the code; the new token goes back sealed with a key only
+        // the code gives, with a proof over the exchange. Neither the code nor the token crosses the network.
         add("POST", "/v1/pair", nil, limit: 4096) { request in
+            if let fields = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any], fields["code"] != nil, fields["codeProof"] == nil {
+                throw VaultError.badRequest("This FindGood is older than the home base: update it, then pair again. (Pairing never sends the code itself now.)")
+            }
             let body = try request.json(VaultPairRequest.self)
-            let (secret, token) = try configuration.tokens.pair(code: body.code, deviceName: body.deviceName, asking: body.scopes)
-            return .json(VaultPairResult(token: secret, tokenId: token.id, name: token.name, scopes: token.scopes, base: configuration.name,
-                                         baseId: configuration.baseLocationId), status: 201)
+            guard VaultTrust.isNonce(body.nonce) else { throw VaultError.badRequest("nonce is 32 to 128 hex characters (lowercase).") }
+            guard VaultHash.isHex(body.codeProof) else { throw VaultError.badRequest("codeProof is 64 hex characters.") }
+            let kind = body.kind ?? .device
+            let (secret, token, codeKey) = try configuration.tokens.pair(codeProof: body.codeProof, nonce: body.nonce, deviceName: body.deviceName,
+                                                                          asking: body.scopes, kind: kind)
+            let baseNonce = VaultTrust.makeNonce()
+            let transcript = VaultPairing.transcript(deviceNonce: body.nonce, baseNonce: baseNonce, baseId: configuration.baseLocationId,
+                                                     tokenId: token.id, kind: kind, scopes: token.scopes, name: token.name, base: configuration.name)
+            let (sealed, proof) = try VaultPairing.seal(token: secret, codeKey: codeKey, deviceNonce: body.nonce, baseNonce: baseNonce, transcript: transcript)
+            return .json(VaultPairAnswer(tokenId: token.id, name: token.name, scopes: token.scopes, kind: kind, base: configuration.name,
+                                         baseId: configuration.baseLocationId, nonce: baseNonce, sealedToken: sealed, proof: proof), status: 201)
         }
-        // No token: a client proves the base before it sends one (`VaultTrust`).
+        // No token: a client proves the base before it sends anything (`VaultTrust`).
         add("POST", "/v1/hello", nil, limit: 4096) { request in
             let body = try request.json(VaultHelloRequest.self)
             guard VaultTrust.isNonce(body.nonce) else { throw VaultError.badRequest("nonce is 32 to 128 hex characters (lowercase).") }
-            guard VaultHash.isHex(body.keyId), let key = configuration.tokens.list().lazy
-                .compactMap({ VaultTrust.key(hash: $0.hash) }).first(where: { VaultTrust.same(VaultTrust.keyId(key: $0), body.keyId) }) else {
+            guard VaultHash.isHex(body.keyId), let (token, key) = configuration.tokens.list().lazy
+                .compactMap({ token in VaultTrust.key(hash: token.hash).map { (token, $0) } })
+                .first(where: { VaultTrust.same(VaultTrust.keyId(key: $0.1), body.keyId.lowercased()) }) else {
                 throw VaultError.unauthorized("That key isn't paired with this base.")
             }
-            return .json(VaultHelloResult(baseId: configuration.baseLocationId, proof: VaultTrust.proof(key: key, nonce: body.nonce)))
+            return .json(VaultHelloResult(baseId: configuration.baseLocationId, tokenId: token.id,
+                                          proof: VaultTrust.proof(key: key, nonce: body.nonce, baseId: configuration.baseLocationId, tokenId: token.id)))
         }
         add("GET", "/v1/libraries", .read) { _ in .json(try await service.libraries()) }
         add("POST", "/v1/search", .read) { request in .json(try await service.search(try request.json(VaultSearchRequest.self))) }
@@ -203,7 +227,9 @@ public final class VaultServer: @unchecked Sendable {
             guard let token = request.token else { throw VaultError.unauthorized() }
             return .json(Self.signed(try await uploads.start(try request.json(UploadCreateRequest.self), from: token), for: token), status: 201)
         }
-        add("PUT", "/v1/uploads/{id}/chunks/{n}", .intake, limit: configuration.chunkLimit, streams: true) { request in
+        // A chunk's signature covers its X-Chunk-SHA256 (checked against the bytes below), so it isn't hashed twice.
+        add("PUT", "/v1/uploads/{id}/chunks/{n}", .intake, limit: configuration.chunkLimit, streams: true,
+            bodyHash: IngestWire.chunkHashHeader) { request in
             guard let uploads = configuration.uploads else { throw VaultError.notYet() }
             guard let token = request.token else { throw VaultError.unauthorized() }
             guard let index = Int(request.params["n"] ?? ""), index >= 0 else { throw VaultError.badRequest("A chunk number is 0 or more.") }

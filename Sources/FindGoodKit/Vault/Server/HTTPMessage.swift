@@ -24,6 +24,11 @@ public struct HTTPRequest: @unchecked Sendable {
     public var token: VaultTokens.Token?
     /// Where it came from (`192.168.1.20`), when known.
     public var remote: String?
+    /// The path and query exactly as they came on the request line (what a signature covers).
+    public var target: String = ""
+    /// Set when the request was signed: the SHA-256 (hex) its head declared for the body, which the body must match
+    /// (checked once it's read, before the handler runs).
+    public var expectedBodySHA256: String?
 
     public init(method: String, path: String, query: [String: String] = [:], headers: [String: String] = [:], body: Data = Data(),
                 bodyFile: URL? = nil, bodySHA256: String? = nil, bodyBytes: Int64 = 0, remote: String? = nil) {
@@ -102,7 +107,10 @@ public struct HTTPResponse: Sendable {
     public static func error(_ error: Error) -> HTTPResponse {
         let vault = VaultError.from(error)
         var response = json(VaultErrorBody(error: vault.code, message: vault.message), status: vault.status)
-        if vault.status == 401 { response.headers.append(("WWW-Authenticate", "Bearer realm=\"FindGood\"")) }
+        if vault.status == 401 {
+            response.headers.append(("WWW-Authenticate", "\(VaultRequestSignature.scheme) realm=\"FindGood\""))
+            response.headers.append(("WWW-Authenticate", "Bearer realm=\"FindGood\""))
+        }
         return response
     }
 
@@ -203,7 +211,7 @@ public struct VaultError: Error, LocalizedError, Equatable, Sendable {
     public var errorDescription: String? { message }
 
     public static func badRequest(_ message: String) -> VaultError { VaultError(status: 400, code: "bad_request", message: message) }
-    public static func unauthorized(_ message: String = "This needs a token: Authorization: Bearer <token>.") -> VaultError {
+    public static func unauthorized(_ message: String = "This needs a token: a signed request (Authorization: FindGood-HMAC …), or Bearer <token> for an app's token.") -> VaultError {
         VaultError(status: 401, code: "unauthorized", message: message)
     }
     public static func forbidden(_ message: String) -> VaultError { VaultError(status: 403, code: "forbidden", message: message) }

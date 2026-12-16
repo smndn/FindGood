@@ -41,7 +41,8 @@ final class VaultTrustTests: XCTestCase {
         let libraries = try await client.libraries()
         XCTAssertFalse(libraries.isEmpty)
 
-        // The base's hello by hand: the proof is HMAC-SHA256(key: SHA-256(token), nonce).
+        // The base's hello by hand: the proof is HMAC-SHA256(key: SHA-256(token), "findgood-hello-v2\n" nonce, base id,
+        // token id), and it names the token to sign with.
         let key = VaultTrust.key(token: paired.token)
         let nonce = VaultTrust.makeNonce()
         var request = URLRequest(url: base.appendingPathComponent("v1/hello"))
@@ -50,7 +51,10 @@ final class VaultTrustTests: XCTestCase {
         XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
         let hello = try VaultJSON.decoder.decode(VaultHelloResult.self, from: data)
         XCTAssertEqual(hello.baseId, paired.baseId)
-        XCTAssertEqual(hello.proof, VaultTrust.proof(key: key, nonce: nonce))
+        XCTAssertEqual(hello.tokenId, paired.tokenId)
+        XCTAssertEqual(hello.proof, VaultTrust.proof(key: key, nonce: nonce, baseId: try XCTUnwrap(paired.baseId), tokenId: paired.tokenId))
+        XCTAssertNotEqual(hello.proof, VaultTrust.proof(key: key, nonce: nonce, baseId: "loc_someotherbasezzzzzzzzzzz", tokenId: paired.tokenId),
+                          "the proof doesn't speak for the base id")
 
         // Pinned to another base: refused in plain words, before anything else is sent.
         let other = VaultClient(base: base, token: paired.token, pinnedBaseId: "loc_someotherbasezzzzzzzzzzz", session: session)

@@ -358,4 +358,179 @@ final class VaultTrustRound3Tests: XCTestCase {
         XCTAssertNil(book.receipt(batchId: "bat_forged"), "a receipt signed \"x\" counted")
         XCTAssertNil(book.receipt(batchId: "bat_otherkey"), "a receipt the book can't check counted")
     }
+
+    /// The book seals what it keeps with its own key (the app's is in the Keychain): another key reads nothing back, a
+    /// sealed receipt changed on disk doesn't count, and a bare receipt from before the seal is taken in only when this
+    /// Mac's pass signed it (then sealed).
+    func testTheBookKeepsReceiptsOnlyUnderItsOwnSealAndTakesInOldOnesThePassSigned() throws {
+        let folder = root.appendingPathComponent("receipts", isDirectory: true)
+        let bookKey = Data(repeating: 1, count: 32), otherBookKey = Data(repeating: 2, count: 32)
+        let pass = VaultTrust.key(token: "fgt_laptop")
+        func receipt(_ batch: String) -> ArrivalReceipt {
+            ArrivalReceipt(batchId: batch, libraryId: "lib_x", locationId: "loc_x", fromDevice: "dev_laptop",
+                           files: [.init(sentPath: "a.mov", filedPath: "MAY-26/a.mov", bytes: 1, sha256: String(repeating: "a", count: 64))],
+                           verifiedAt: Date(timeIntervalSince1970: 1_790_000_000))
+        }
+        try ClearanceBook(folder: folder, key: bookKey).add(receipt("bat_kept").signed(key: pass), key: pass)
+        XCTAssertNotNil(ClearanceBook(folder: folder, key: bookKey).receipt(batchId: "bat_kept"), "kept across launches")
+        XCTAssertNil(ClearanceBook(folder: folder, key: otherBookKey).receipt(batchId: "bat_kept"), "another key read it back")
+
+        // Changed on disk (a file swapped in, or edited): its seal no longer checks.
+        let file = folder.appendingPathComponent("bat_kept.json")
+        let edited = String(decoding: try Data(contentsOf: file), as: UTF8.self).replacingOccurrences(of: String(repeating: "a", count: 64),
+                                                                                                    with: String(repeating: "c", count: 64))
+        try Data(edited.utf8).write(to: file)
+        XCTAssertNil(ClearanceBook(folder: folder, key: bookKey).receipt(batchId: "bat_kept"), "an edited receipt counted")
+
+        // From before the seal: a bare receipt the pass signed is taken in (and sealed); one it didn't sign isn't.
+        try IngestWire.encoder.encode(receipt("bat_old").signed(key: pass)).write(to: folder.appendingPathComponent("bat_old.json"))
+        try IngestWire.encoder.encode(receipt("bat_stray").signed(key: VaultTrust.key(token: "fgt_other"))).write(to: folder.appendingPathComponent("bat_stray.json"))
+        let adopting = ClearanceBook(folder: folder, key: bookKey, adopting: [pass])
+        XCTAssertNotNil(adopting.receipt(batchId: "bat_old"))
+        XCTAssertNil(adopting.receipt(batchId: "bat_stray"))
+        XCTAssertNotNil(ClearanceBook(folder: folder, key: bookKey).receipt(batchId: "bat_old"), "taken in, then sealed")
+    }
+
+    // MARK: Signed requests on the base
+
+    /// A request signed by hand, the way docs/API.md says, to `base`.
+    func signed(_ method: String, _ path: String, base: URL, tokenId: String, token: String, body: Data? = nil, now: Date = Date(),
+                declare: String? = nil) async throws -> (Int, Data) {
+        var request = URLRequest(url: base.appendingPathComponent(path))
+        request.httpMethod = method
+        VaultRequestSignature.sign(&request, key: VaultTrust.key(token: token), tokenId: tokenId,
+                                   bodySHA256: body.map(VaultHash.data) ?? VaultRequestSignature.emptyBodySHA256, now: now)
+        if let declare { request.setValue(declare.isEmpty ? nil : declare, forHTTPHeaderField: VaultRequestSignature.bodyHeader) }
+        let (data, response) = if let body { try await session.upload(for: request, from: body) } else { try await session.data(for: request) }
+        return ((response as? HTTPURLResponse)?.statusCode ?? 0, data)
+    }
+
+    func errorCode(_ data: Data) -> String? { try? VaultJSON.decoder.decode(VaultErrorBody.self, from: data).error }
+
+    func testASignedRequestOffTheClockIsRefusedInPlainWords() async throws {
+        let (_, realBase, tokens) = try await makeBase()
+        let (secret, token) = try tokens.add(name: "Laptop", scopes: [.read], kind: .device)
+        let (ok, _) = try await signed("GET", "v1/libraries", base: realBase, tokenId: token.id, token: secret)
+        XCTAssertEqual(ok, 200)
+        for skew in [-6.0 * 60, 6.0 * 60] {
+            let (status, data) = try await signed("GET", "v1/libraries", base: realBase, tokenId: token.id, token: secret, now: Date().addingTimeInterval(skew))
+            XCTAssertEqual(status, 401)
+            XCTAssertEqual(errorCode(data), "clock_skew")
+            XCTAssertTrue(String(decoding: data, as: UTF8.self).contains("5 minutes"))
+        }
+        let (near, _) = try await signed("GET", "v1/libraries", base: realBase, tokenId: token.id, token: secret, now: Date().addingTimeInterval(-4 * 60))
+        XCTAssertEqual(near, 200, "four minutes off is within the window")
+    }
+
+    func testABodyThatIsntTheOneSignedIsRefused() async throws {
+        let (_, realBase, tokens) = try await makeBase()
+        let (secret, token) = try tokens.add(name: "Laptop", scopes: [.read, .suggest], kind: .device)
+        let search = try VaultJSON.encoder.encode(VaultSearchRequest(text: "wing"))
+        let (good, _) = try await signed("POST", "v1/search", base: realBase, tokenId: token.id, token: secret, body: search)
+        XCTAssertEqual(good, 200)
+        // Signed over one body, another sent with the first one's hash declared: the head checks, the body doesn't.
+        var request = URLRequest(url: realBase.appendingPathComponent("v1/search"))
+        request.httpMethod = "POST"
+        VaultRequestSignature.sign(&request, key: VaultTrust.key(token: secret), tokenId: token.id, bodySHA256: VaultHash.data(search))
+        let (_, swapped) = try await session.upload(for: request, from: try VaultJSON.encoder.encode(VaultSearchRequest(text: "other")))
+        XCTAssertEqual((swapped as? HTTPURLResponse)?.statusCode, 422)
+        // A body with no hash declared can't be checked at the head: refused.
+        let (missing, data) = try await signed("POST", "v1/search", base: realBase, tokenId: token.id, token: secret, body: search, declare: "")
+        XCTAssertEqual(missing, 400, String(decoding: data, as: UTF8.self))
+        // Another path than the one signed: refused.
+        var moved = URLRequest(url: realBase.appendingPathComponent("v1/libraries"))
+        VaultRequestSignature.sign(&moved, key: VaultTrust.key(token: secret), tokenId: token.id, bodySHA256: VaultRequestSignature.emptyBodySHA256)
+        moved.url = realBase.appendingPathComponent("v1/backup")
+        let (_, elsewhere) = try await session.data(for: moved)
+        XCTAssertEqual((elsewhere as? HTTPURLResponse)?.statusCode, 401)
+    }
+
+    /// `findgood tokens add` makes app tokens (Bearer allowed); pairing makes device tokens; a token from before kinds
+    /// is a device's (it must sign). An app pairing never gets `mirror`.
+    func testTokenKindsDecideWhoMaySendBearer() async throws {
+        let (_, realBase, tokens) = try await makeBase()
+        XCTAssertEqual(try tokens.add(name: "CutGood", scopes: [.read]).token.kind, .app)
+        let device = try tokens.add(name: "Old Laptop", scopes: [.read], kind: .device)
+
+        // A tokens file from before kinds: the field isn't there.
+        let file = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: tokens.url)) as? [String: Any])
+        var list = try XCTUnwrap(file["tokens"] as? [[String: Any]])
+        for i in list.indices { list[i].removeValue(forKey: "kind") }
+        var older = file
+        older["tokens"] = list
+        try JSONSerialization.data(withJSONObject: older).write(to: tokens.url)
+        let legacy = VaultTokens(url: tokens.url)
+        XCTAssertTrue(legacy.list().allSatisfy { $0.kind == nil && $0.effectiveKind == .device && !$0.mayUseBearer })
+        XCTAssertEqual(legacy.authorize("Bearer \(device.secret)", scope: .read).failureStatus, 401)
+
+        // Signed, the same token works.
+        let (status, _) = try await signed("GET", "v1/libraries", base: realBase, tokenId: device.token.id, token: device.secret)
+        XCTAssertEqual(status, 200)
+
+        // An app pairing: kind app, never mirror, and Bearer works for it.
+        let code = try tokens.makePairCode(scopes: [.read, .mirror])
+        let app = try await VaultClient.pair(base: realBase, code: code, deviceName: "CutGood", scopes: [.read, .mirror], kind: .app, session: session)
+        XCTAssertEqual(app.kind, .app)
+        XCTAssertEqual(app.scopes, [.read])
+        var request = URLRequest(url: realBase.appendingPathComponent("v1/libraries"))
+        request.setValue("Bearer \(app.token)", forHTTPHeaderField: "Authorization")
+        let (_, response) = try await session.data(for: request)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+    }
+
+    /// Ten wrong codes still cancel every waiting code, and a pairing request carrying the code itself (an older
+    /// FindGood) is refused without using it up.
+    func testPairingKeepsTheLockOutAndRefusesTheCodeInTheClear() async throws {
+        let (_, realBase, tokens) = try await makeBase()
+        let code = try tokens.makePairCode(scopes: [.read])
+        var old = URLRequest(url: realBase.appendingPathComponent("v1/pair"))
+        old.httpMethod = "POST"
+        let (oldData, oldResponse) = try await session.upload(for: old, from: Data(#"{"code":"\#(code)","deviceName":"Old"}"#.utf8))
+        XCTAssertEqual((oldResponse as? HTTPURLResponse)?.statusCode, 400)
+        XCTAssertTrue(String(decoding: oldData, as: UTF8.self).contains("update it"))
+
+        let wrong = code == "000000" ? "000001" : "000000"
+        var statuses: [Int] = []
+        for _ in 0..<VaultTokens.maxWrongCodes {
+            do { _ = try await VaultClient.pair(base: realBase, code: wrong, deviceName: "Laptop", session: session) } catch let error as VaultError {
+                statuses.append(error.status)
+            }
+        }
+        XCTAssertEqual(statuses, Array(repeating: 403, count: VaultTokens.maxWrongCodes - 1) + [429])
+        do {
+            _ = try await VaultClient.pair(base: realBase, code: code, deviceName: "Laptop", session: session)
+            XCTFail("a code still worked after ten wrong ones")
+        } catch let error as VaultError { XCTAssertEqual(error.status, 403) }
+    }
+
+    // MARK: F14: a proof holds on the network it was made on
+
+    func testAProofIsForgottenWhenTheNetworkChangesOrACallCantGetThrough() async throws {
+        let (_, realBase, tokens) = try await makeBase()
+        let mac = try await pairedMac(base: realBase, tokens: tokens)
+        let seen = Seen()
+        let relay = try await impostor(seen) { request in try await Self.forward(request, to: realBase) }
+        let client = VaultClient(base: relay, token: mac.token, pinnedBaseId: mac.baseId, session: URLSession(configuration: .ephemeral))
+        func hellos() -> Int { seen.calls.filter { $0 == "POST /v1/hello" }.count }
+        _ = try await client.libraries()
+        _ = try await client.libraries()
+        XCTAssertEqual(hellos(), 1, "proved once while on the same network")
+        XCTAssertEqual(client.provedBaseId, Self.baseId)
+        VaultNetworkWatch.shared.noteChange()
+        _ = try await client.libraries()
+        XCTAssertEqual(hellos(), 2, "the network changed, so the base was proved again first")
+        XCTAssertTrue(try XCTUnwrap(client.proof).isProved)
+
+        // A download that can't get through (the relay is gone) forgets the proof too.
+        servers.forEach { $0.stop() }
+        do {
+            _ = try await client.download(clip: "fg1-0123456789abcdef01234567", to: root.appendingPathComponent("got.mov"))
+            XCTFail("a download from nowhere worked")
+        } catch {}
+        XCTAssertFalse(try XCTUnwrap(client.proof).isProved)
+    }
+}
+
+private extension Result {
+    var failureStatus: Int? { if case .failure(let error) = self { (error as? VaultError)?.status } else { nil } }
 }
