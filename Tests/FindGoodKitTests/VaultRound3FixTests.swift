@@ -309,6 +309,54 @@ final class VaultRound3FixTests: XCTestCase {
         XCTAssertNil(ledger.budgetRoom(for: 2000, budget: 1500, now: now), "never fits")
     }
 
+    // MARK: F8. Needs a Look's Delete checks rule 3 right before the Trash, under the applier's lock
+
+    func testF8_DeleteRefusesTheOnlyVerifiedCopyAndKeepsTheRequest() throws {
+        let library = Library(root: root.appendingPathComponent("StudioSSD/B-Roll", isDirectory: true))
+        let info = try library.label(.broll, name: "B-roll")
+        let libraryId = try XCTUnwrap(info.id)
+        let here = VaultLocation(name: "Studio SSD", kind: .volume, role: .mirror, root: library.root.path)
+        let travel = VaultLocation(name: "Travel SSD", kind: .volume, role: .mirror, root: "/Volumes/TravelSSD/B-Roll")
+        let raid = VaultLocation(name: "LocalRAID", kind: .volume, role: .master, root: root.appendingPathComponent("RAID").path, addOnly: true)
+        try library.saveLocations(LocationRegistry(locations: [here, travel, raid]))
+        let rel = "MAY-26/IMG_0001.MOV"
+        let media = library.root.appendingPathComponent(rel)
+        try FileManager.default.createDirectory(at: media.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("only-copy".utf8).write(to: media)
+        let hash = String(repeating: "d", count: 64)
+        var record = ClipRecord(id: "fg1-r3needsalook0000000000001", source: .init(root: library.root.path, relativePath: rel, byteSize: 9, modified: Date()))
+        record.library = .init(relativePath: rel, copiedAt: Date())
+        record.sha256 = hash
+        // Verified here and on the travel SSD that asked to delete it (which may already have let its copy go).
+        record.locations = [ClipLocation(at: here.id, role: .original, sha256: hash, bytes: 9, verified: Date()),
+                            ClipLocation(at: travel.id, role: .original, sha256: hash, bytes: 9, verified: Date())]
+        try library.save(record, sidecar: false)
+        let stamp = VaultStamp(ms: 1_778_000_000_000, counter: 1, device: "dev_laptop")
+        try FileIO.writeAtomically(try FileIO.encoder.encode(PendingDeleteList(requests: [
+            DeleteRequest(id: "del_only", libraryId: libraryId, clipId: record.id, fromDevice: "dev_laptop", entrySeq: 1, stamp: stamp, reason: "Blurry")
+        ])), to: VaultNeedsALook.pendingDeletesURL(in: library))
+
+        XCTAssertThrowsError(try VaultNeedsALook.resolveDelete(id: "del_only", delete: true, in: library)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("only verified copy"), error.localizedDescription)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: media.path), "the only verified copy went to the Trash")
+        XCTAssertEqual(try VaultNeedsALook.loadDeleteRequests(in: library).map(\.id), ["del_only"], "a refused request stays")
+        XCTAssertEqual(try library.record(record.id)?.locations?.count, 2)
+
+        // A request the applier adds meanwhile is kept when another is resolved (one list, one lock).
+        let applier = JournalApplier(library: library)
+        _ = try applier.apply(entries: [JournalEntry(seq: 7, stamp: stamp, libraryId: libraryId, clipId: record.id, baseRev: nil, op: .requestDelete(reason: "Again"))],
+                              from: "dev_laptop", journal: VaultID.make("jnl"))
+        XCTAssertEqual(try VaultNeedsALook.loadDeleteRequests(in: library).count, 2)
+
+        // Once it is on the master, verified, the copy here may go.
+        _ = try library.update(record.id, sidecar: false) { $0.setLocation(ClipLocation(at: raid.id, role: .original, sha256: hash, bytes: 9, verified: Date())) }
+        try VaultNeedsALook.resolveDelete(id: "del_only", delete: true, in: library)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: media.path))
+        XCTAssertEqual(try VaultNeedsALook.loadDeleteRequests(in: library).count, 1, "the applier's request survived")
+        XCTAssertEqual(Set(try library.record(record.id)?.locations?.map(\.at) ?? []), [travel.id, raid.id])
+    }
+
     // MARK: F13. The status probe never makes a run say "already running"
 
     func testF13_ARunWaitsOutAStatusProbe() throws {

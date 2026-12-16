@@ -329,6 +329,11 @@ final class VaultHomeBaseSettingsTests: XCTestCase {
         record.library = .init(relativePath: rel, copiedAt: Date())
         record.review = .init(decision: .keep)
         record.rating = 3
+        // Filed into the master too (rule 3: another verified copy), so the mirror's copy may go.
+        let hash = String(repeating: "c", count: 64)
+        record.sha256 = hash
+        record.locations = [ClipLocation(at: mirrorLoc.id, role: .original, sha256: hash, bytes: 11, verified: Date()),
+                            ClipLocation(at: masterLoc.id, role: .original, sha256: hash, bytes: 11, verified: Date())]
         try mirror.save(record, sidecar: false)
 
         let stamp = VaultStamp(ms: 1_778_000_000_000, counter: 1, device: "dev_laptop")
@@ -374,6 +379,8 @@ final class VaultHomeBaseSettingsTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: sidecar.path))
         XCTAssertTrue(try VaultNeedsALook.loadDeleteRequests(in: mirror).isEmpty)
         XCTAssertEqual(VaultNeedsALook.count(in: mirror), 0)
+        XCTAssertEqual(try mirror.record(record.id)?.locations?.map(\.at), [masterLoc.id], "the mirror's copy is off the record")
+        XCTAssertEqual(try mirror.record(record.id)?.rating, 5, "the record was changed in place, not saved over")
 
         // 2. On a master location: delete MUST be refused and the file must stay untouched.
         let masterLib = Library(root: scratch.appendingPathComponent("MasterOverlay", isDirectory: true))

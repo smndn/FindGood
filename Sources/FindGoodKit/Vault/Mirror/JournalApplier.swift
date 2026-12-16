@@ -629,6 +629,19 @@ public final class JournalApplier: @unchecked Sendable {
         try lock.withLock { try loadPendingDeletesLocked().requests }
     }
 
+    /// Resolves a pending delete request under the applier's lock (the one `apply` writes the list under), so a request
+    /// arriving meanwhile is never lost and a resolved one never comes back. `act` runs first with the request (Keep:
+    /// nothing; Delete: the checks and the Trash); when it throws, the request stays.
+    public func resolvePendingDelete(id: String, _ act: (DeleteRequest) throws -> Void) throws {
+        try exclusively {
+            var list = try loadPendingDeletesLocked()
+            guard let index = list.requests.firstIndex(where: { $0.id == id }) else { return }
+            try act(list.requests[index])
+            list.requests.remove(at: index)
+            try savePendingDeletesLocked(list)
+        }
+    }
+
     /// Resolves a **Needs a look** item: `keepMirror = true` applies the mirror's value; `false` keeps the master's.
     public func resolveNeedsALook(id: String, keepMirror: Bool, at stamp: VaultStamp) throws {
         try exclusively {
