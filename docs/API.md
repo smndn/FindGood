@@ -21,20 +21,25 @@ trip uploads into `--master`, mirrors' journals, the `--drive` backup. `--settin
   to-index list of arrived videos, `identity.json` with the base's location id, `settings.json`) lives in
   `~/Library/Application Support/FindGood/HomeBase/` (`--state` to move it). In a library it writes only what's below
   (a use, an intake into `Found/intake/` of the Overlay library, suggestion lines, a mirror's applied journal, arrivals
-  and Drive copies onto records), its registry (`locations.json`: the master, the Drive mirror, the base's addresses),
-  its id once (`library.json`) and its revision counter (`revision.json`). On the master it only files trips.
+  and Drive copies onto records, a hash its own background check learned), its registry (`locations.json`: the master,
+  the Drive mirror, the base's addresses), its id once (`library.json`) and its revision counter (`revision.json`). On
+  the master it only files trips. A `revision.json` it can't read stops it from starting (`cant_start`, in plain
+  words): a base counting from a guess would never tell mirrors what changed.
 
 ## Tokens and scopes
 
-Every call except `GET /v1/health` (short answer) and `POST /v1/pair` needs `Authorization: Bearer <token>`.
+Every call except `GET /v1/health` (short answer), `POST /v1/pair` and `POST /v1/hello` needs
+`Authorization: Bearer <token>`. FindGood's own client sends it only to a base that has proved itself first (see
+[Trust](#trust-hello-pinning-signed-receipts)).
 
 | Scope | Allows |
 |---|---|
 | `read` | Search, facets, clips, sheets, transcripts, resolve, jobs, changes, libraries, backup status, `POST /mcp` |
 | `preview` | `GET /v1/clips/{id}/preview` |
 | `original` | `GET /v1/clips/{id}/original`, exports and their files |
-| `intake` | `POST /v1/intake`, trip uploads, a mirror's journal |
+| `intake` | `POST /v1/intake`, trip uploads |
 | `suggest` | Suggestions and recording a use |
+| `mirror` | A mirror's journal (`POST /v1/journal`): Simon's ratings, reviews and tags made on another of his Macs, and that Mac's own drive's copies. For FindGood on his own Macs only |
 | `admin` | Everything |
 
 Tokens live in `~/Library/Application Support/FindGood/vault-tokens.json`, which keeps only each token's SHA-256: the
@@ -45,23 +50,47 @@ change holds a lock (`vault-tokens.json.lock`), so `findgood tokens` beside a ru
 findgood tokens add --name "CutGood on the Air" --scopes read,preview,original
 findgood tokens list
 findgood tokens revoke <id or name>
+findgood tokens rebind <id or name> [--location loc_…] [--device dev_…|any]
 findgood pair-code --scopes read,preview --name "iPad"     # 6 digits, 10 minutes, one use
 ```
 
-A device without a token pairs with a code shown on the base: `POST /v1/pair {"code": "123456", "deviceName": "iPad"}`
-→ `201 {token, tokenId, name, scopes, base}`. A code works once. Ten wrong codes in a row cancel every waiting code.
+A device without a token pairs with a code shown on the base: `POST /v1/pair {"code": "123456", "deviceName": "iPad",
+"scopes": [...]?}` → `201 {token, tokenId, name, scopes, base, baseId}`. A code works once. Ten wrong codes in a row
+cancel every waiting code. `scopes` is what the device asks for: it gets those the code allows. Asking for nothing in
+particular gets everything the code allows **except `mirror`**, which only a device that names it gets: Settings › Home
+base › Add a Device makes codes that allow `mirror`, FindGood on a Mac asks for it, and an app like CutGood pairing with
+the same code doesn't. `baseId` is the base's own id: keep it, and trust no other base with the token.
+
+A token speaks for one Mac and one mirror drive: the first journal it sends binds it to that batch's `deviceId`, and the
+first naming a drive binds it to that `locationId` (`findgood tokens list` shows both). `findgood tokens rebind` moves or
+frees them (say, after a Mac was paired again).
 
 Errors are JSON, `{"error": "<code>", "message": "<plain words>"}`: `401 unauthorized` (no token, or one that doesn't
-work), `403 forbidden` (the token lacks the scope, or a path leads outside its library), `404 not_found`,
-`409 conflict` (the bytes aren't the ones asked for; a job isn't done), `413 too_large`, `416 range_not_satisfiable`,
-`422 unprocessable` (a damaged chunk, something that isn't media), `501 not_available` ("This base can't do that yet.":
-a part this base doesn't have), `503 unavailable` (a drive isn't attached).
+work), `403 forbidden` (the token lacks the scope, speaks for another Mac or drive, or a path leads outside its
+library), `404 not_found`, `409 conflict` (the bytes aren't the ones asked for; a job isn't done), `409 not_checked_yet`
+(resolve: the base hasn't read those bytes yet; ask again in a few minutes), `413 too_large`,
+`416 range_not_satisfiable`, `422 unprocessable` (a damaged chunk, something that isn't media), `501 not_available`
+("This base can't do that yet.": a part this base doesn't have), `503 unavailable` (a drive isn't attached). FindGood's
+client adds `421 not_your_base` of its own: the Mac at that address didn't prove it's the paired base, and nothing was
+sent to it.
 
 Dates are ISO-8601. HTTP/1.1 with keep-alive. Bodies need a `Content-Length` (no chunked encoding).
 
 ## Endpoints
 
 In the examples, `B=http://127.0.0.1:7788` and `T=<token>`.
+
+### `POST /v1/hello` (no token)
+
+`{nonce, keyId}` → `{baseId, proof}`. `nonce`: 32 to 128 lowercase hex characters (FindGood sends 64, from 32 random
+bytes). `keyId`: hex SHA-256 of the token's key, where the key is the 32 bytes of SHA-256(token): it names which token's
+key to prove without giving the token away. `proof` = hex HMAC-SHA256(key: SHA-256(token), message: the nonce's UTF-8
+bytes). The base keeps only SHA-256(token), so it can answer; something else answering at the address can't. A key the
+base doesn't know is `401`. See [Trust](#trust-hello-pinning-signed-receipts).
+
+```
+curl -s $B/v1/hello -d '{"nonce":"<64 hex>","keyId":"<64 hex>"}'
+```
 
 ### `GET /v1/health` (no token; more with `read`)
 
@@ -135,7 +164,10 @@ The file, sent from disk a megabyte at a time, with `Range` (`206` and `Content-
 source; only a regular media file whose real path (every symlink followed) is inside its folder. A path that leads
 outside is refused with 403. The preview is the original for now (a browse-copy maker plugs in as `PreviewMaking`).
 `/original` names the file in `Content-Disposition`: `filename` in plain ASCII and `filename*=UTF-8''…` exactly (no
-character of a file's name can reach the headers raw). A contact sheet (`/sheet/{page}.jpg`) is sent only from the
+character of a file's name can reach the headers raw). Only the library's own places are ever read: its folder, and the
+drives its `locations.json` lists that are attached to the base (the master). A record's paths are never trusted as
+places: a source anywhere else is a 403, and a clip a mirror told the base about (`addClip`; its source root is
+`mirror:<location id>`, no path) is served once its trip arrives. A contact sheet (`/sheet/{page}.jpg`) is sent only from the
 library's own `.findgood/sheets` (a sheet linked elsewhere is a 403).
 
 ```
@@ -147,8 +179,11 @@ curl -s $B/v1/clips/fg1-…/original -H "Authorization: Bearer $T" -H "Range: by
 `{clipId, sha256?, rendition: original|preview, startSec?, endSec?}` → a `RouteChoice`: `{clipId, routes: [{kind,
 locationId, address, canSendSection, bytes, estimatedSeconds}], unavailable}`, fastest first by the speeds the base has
 measured (`RoutePlanner` + `RouteSpeeds`): the copies on drives attached to the base (real paths), the base's API, and
-the Google Drive mirror when the base backs up to it. With `sha256`, the record's hash decides (a record without one has
-the copy here read in full first): when the id matches but the bytes don't, **409** and nothing is offered.
+the Google Drive mirror when the base backs up to it. With `sha256`, only a hash already known decides (the record's, or
+what the base's own background check found for the file as it is now): when the id matches but the bytes don't,
+**409 `conflict`** and nothing is offered. A clip whose bytes haven't been checked yet is **409 `not_checked_yet`**: the
+base reads it in the background (one file at a time, on a queue of its own, at most 64 waiting; more is "ask again
+later") and writes the hash itself. A reader's call never reads an original and never writes the catalogue.
 
 ```
 curl -s $B/v1/resolve -H "Authorization: Bearer $T" -d '{"clipId":"fg1-…","sha256":"<64 hex>","startSec":10,"endSec":14}'
@@ -183,7 +218,9 @@ library's `.findgood/suggestions.jsonl` (`findgood.suggestion.v1`, with the toke
 
 `{since, rev, changes: [{rev, at, libraryId, clipId, what: added|changed, record?}], more, after?}`. A change is a
 record whose revision (`ClipRecord.rev`) is after `since`: the base gives a record the library's next revision whenever
-it saves a change to it, whoever made it (an API call, a mirror's journal, an arrival, a backup, the app). Each library
+it saves a change to it, whoever made it (an API call, a mirror's journal, an arrival, a backup, the app). It never
+skips one: the newest revision whose record is written is read (under the catalogue's lock) before the records, and
+nothing past it is sent; a record saved meanwhile comes with the next ask. Each library
 counts its own revisions, so follow one with `library`. `since=0` lists every record (one from before the base counted
 has revision 0, `what: added`). `detail=1` puts each whole record in (`record`, catalogue fields too; at most 500 a
 page). Ask again with `since` set to the answer's `rev`; when `more`, add `after` from the answer as well.
@@ -219,7 +256,7 @@ The ingest part's shapes (Vault/Ingest/UploadEndpoint.swift; `HTTPUploadEndpoint
 |---|---|
 | `POST /v1/uploads` | `UploadCreateRequest {uploadId, batchId, tripFolder, batchFiles, fromDevice, sentPath, destinationPath, bytes, chunkSize, sha256?, restart}` → `201 UploadStatus`; the same upload again answers where it got to |
 | `PUT /v1/uploads/{id}/chunks/{n}` | The chunk's bytes, with `X-Chunk-SHA256: <64 hex>`; a chunk whose bytes don't match is refused (422) before the receiver sees it. An empty file's one chunk is an empty body (`Content-Length: 0`) |
-| `POST /v1/uploads/{id}/finish` | `UploadFinishRequest {sha256, batchFiles?}` → `UploadStatus` (filed, what's missing, or why not) with the `ArrivalReceipt` once the whole batch is filed and checked |
+| `POST /v1/uploads/{id}/finish` | `UploadFinishRequest {sha256, batchFiles?}` → `UploadStatus` (filed, what's missing, or why not) with the `ArrivalReceipt` once the whole batch is filed and checked, **signed** (`signature`, below) |
 | `GET /v1/uploads/{id}` | → `UploadStatus {uploadId, batchId, state: receiving\|checking\|filed\|mismatch, chunkCount, chunksReceived, missingChunks, filedPath, sha256, problem, receipt}` |
 
 An upload and its batch belong to the token that began them: to any other token (admin too) the `{id}` calls answer 404
@@ -232,14 +269,31 @@ anything is made or written.
 Once a batch's receipt is written, clips the library already has get their verified master copy, and the other videos
 wait on the to-index list for `findgood vault-index-arrivals`.
 
-### `POST /v1/journal` (`intake`; a `JournalApplier` per library)
+Every receipt the base sends carries `signature`: hex HMAC-SHA256 over its canonical JSON, with the uploading token's
+key (SHA-256 of the token). The canonical JSON is `{batchId, files, fromDevice, libraryId, locationId, schema,
+verifiedAt}` with sorted keys and no spaces, `files` in order of `sentPath` (then `filedPath`), each file
+`{bytes, filedPath, sentPath, sha256}`, `verifiedAt` in whole seconds since 1970, and no `signature`
+(`ArrivalReceipt.canonicalData`). The app keeps a receipt (and says Safe to clear) only when its signature checks.
 
-`{deviceId, entries: [JournalEntry], locationId?}` → `{appliedThrough, needsALook, rev, applied, refused}`. Entries go to
-their library's applier (`libraryId`); one for a library the base doesn't have is refused. `locationId` is the mirror's
-own location (a rename changes only its path there). The first batch a token sends naming one binds the token to it;
-after that the token's renames, evictions and new copies count only there (a batch naming another location has those
-entries refused; naming none means the token's own). `findgood tokens rebind` moves it. `rev` is the newest revision
-after applying them.
+### `POST /v1/journal` (`mirror`; a `JournalApplier` per library)
+
+`{deviceId, journalId, entries: [JournalEntry], locationId?, continuesDevice?}` → `{appliedThrough, needsALook, rev,
+applied, refused}`. Entries go to their library's applier (`libraryId`); one for a library the base doesn't have is
+refused. A token without `mirror` is refused whole (403), so an app that files footage in can't decide ratings,
+reviews or tags.
+
+- `journalId` (`jnl_…`, required: 400 without one) is the mirror journal's own id (`MirrorJournal.identity`): a seq is
+  a duplicate only of the same journal's from the same device, so a second or re-made mirror drive on one Mac, or a
+  Migration Assistant copy (each its own journal id), is never swallowed. `continuesDevice`: a journal kept before
+  journals had ids, which carries on from the device's old seqs once.
+- `deviceId`: the first journal a token sends binds the token to it; a batch naming another Mac, or a Mac another token
+  holds, is refused whole (403, saying whose it is).
+- `locationId` is the mirror's own location, a location id (`loc_` and 26 letters and digits), never a path. The first
+  batch a token sends naming one binds the token to it; after that the token's renames, evictions and new copies count
+  only there (a batch naming another location has those entries refused; naming none means the token's own).
+  `findgood tokens rebind` moves it.
+
+`rev` is the newest revision after applying them.
 
 ### `GET /v1/backup` (`read`; `DriveBackup` behind `HomeBase` with a Drive remote)
 
@@ -258,8 +312,8 @@ claude mcp add findgood -- findgood mcp
 ```
 
 `findgood mcp` speaks MCP over stdio. With `FINDGOOD_URL` and `FINDGOOD_TOKEN` set it talks to a base
-(`claude mcp add findgood -e FINDGOOD_URL=http://studio:7788 -e FINDGOOD_TOKEN=fgt_… -- findgood mcp`); otherwise it
-reads the libraries on this Mac (`--library <folder>`, or FindGood's own).
+(`claude mcp add findgood -e FINDGOOD_URL=http://studio:7788 -e FINDGOOD_TOKEN=fgt_… -- findgood mcp`), proving it first
+(`FINDGOOD_BASE_ID` pins it); otherwise it reads the libraries on this Mac (`--library <folder>`, or FindGood's own).
 
 | Tool | Does | Scope |
 |---|---|---|
@@ -277,9 +331,30 @@ reads the libraries on this Mac (`--library <folder>`, or FindGood's own).
 
 Answers are short (ids, times, one line each); `detail: true` on `findgood_search` and `findgood_clip` gives the full JSON.
 
+## Trust: hello, pinning, signed receipts
+
+The base answers on a LAN address or a Tailscale one, over plain HTTP. On another network (hotel Wi-Fi), something else
+can hold the base's name or address. So FindGood's clients (`VaultClient`, the trip uploads' `HTTPUploadEndpoint`):
+
+1. **Pin the base.** At pairing the base says its `baseId`; the app keeps it with the address (`PairedBase.baseId`).
+2. **Prove it before the token goes out.** Before a call with the bearer token, to a base not proved in the last two
+   minutes (or since a call that couldn't reach it), the client sends `POST /v1/hello` with a fresh nonce and no token,
+   and checks the `proof` with its own key, and the `baseId` against the pinned one. On a mismatch it stops with
+   `not_your_base`, in plain words, having sent nothing else. Trip uploads wait and try again (the trip stays queued).
+3. **Count only signed receipts.** `ClearanceBook.add(_:key:)` keeps a receipt only when its `signature` checks with the
+   uploading token's key (`UploadEndpoint.receiptKey`); receipts saved without one are not read back. A device echoing
+   the app's own hashes back can't make Safe to clear appear.
+4. **Warn about the address.** Pairing with an address that is neither on a private network (10/8, 172.16/12,
+   192.168/16, fc00::/7, a `.local` or one-word name), link-local (169.254/16, fe80::/10), this Mac, nor Tailscale
+   (100.64/10, `fd7a:115c:a1e0::/48`, `*.ts.net`) shows a warning under the connection (`VaultTrust.addressWarning`).
+
+What it doesn't do: encrypt. Footage and the token cross the network in plain HTTP; away from home, use the base's
+Tailscale address (encrypted by Tailscale). A machine able to reach the real base *and* sit in the path could relay a
+hello; on the LAN and the tailnet that is Simon's own network.
+
 ## The client
 
-`VaultClient(base:token:)` has a typed call for every endpoint, `download(clip:rendition:to:range:resume:expectedSHA256:progress:)`
+`VaultClient(base:token:pinnedBaseId:)` has a typed call for every endpoint (each proving the base first, above), `download(clip:rendition:to:range:resume:expectedSHA256:progress:)`
 (Range downloads into a file that pick up where they stopped, with bytes per second reported as they go, for route
 speeds), `downloadJobResult`, `intake(file:provenance:)` (streamed from disk), `sendChunk` (with its SHA-256) and
-`VaultClient.pair(base:code:deviceName:)`. Errors come back as `VaultError` with the base's status, code and words.
+`VaultClient.pair(base:code:deviceName:scopes:)` (→ `baseId` to pin). Errors come back as `VaultError` with the base's status, code and words.
