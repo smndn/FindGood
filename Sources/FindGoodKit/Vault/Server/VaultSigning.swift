@@ -11,9 +11,11 @@ import Network
 ///
 ///     Authorization: FindGood-HMAC id=<token id>, ts=<unix seconds>, nonce=<random hex>, sig=<hex>
 ///
-/// where `sig` = HMAC-SHA256(K, METHOD \n path+query \n ts \n nonce \n SHA-256 of the body), the body's SHA-256 (hex)
-/// also going in `X-Content-SHA256` (a trip chunk's is its `X-Chunk-SHA256`), so the base checks the signature as soon
-/// as the head arrives and the body against it once it's read. The base refuses a `ts` more than five minutes off its
+/// where `sig` = HMAC-SHA256(K, METHOD \n path+query \n ts \n nonce \n SHA-256 of the body \n the signed headers), the
+/// body's SHA-256 (hex) also going in `X-Content-SHA256` (a trip chunk's is its `X-Chunk-SHA256`), so the base checks
+/// the signature as soon as the head arrives and the body against it once it's read. The signed headers are every header
+/// the base acts on (`signedHeaders`): `Content-Type`, `Range` and every `X-FindGood-*`, so a request carrying an
+/// `X-FindGood-*` header its sender didn't sign never checks. The base refuses a `ts` more than five minutes off its
 /// clock and a nonce it has seen in the last ten minutes. Something that sees the request (a relay, hotel Wi-Fi) learns
 /// neither the token nor K, so it can't sign a request or a receipt of its own, and can't change or replay this one.
 public struct VaultRequestSignature: Equatable, Sendable {
@@ -36,22 +38,41 @@ public struct VaultRequestSignature: Equatable, Sendable {
         self.tokenId = tokenId; self.ts = ts; self.nonce = nonce; self.sig = sig
     }
 
-    /// What `sig` covers: `METHOD \n path+query \n ts \n nonce \n body SHA-256`, UTF-8.
-    public static func message(method: String, target: String, ts: Int64, nonce: String, bodySHA256: String) -> Data {
-        Data("\(method.uppercased())\n\(target)\n\(ts)\n\(nonce)\n\(bodySHA256.lowercased())".utf8)
+    /// What `sig` covers: `METHOD \n path+query \n ts \n nonce \n body SHA-256 \n signedHeaders(headers)`, UTF-8.
+    public static func message(method: String, target: String, ts: Int64, nonce: String, bodySHA256: String, headers: [String: String]) -> Data {
+        Data("\(method.uppercased())\n\(target)\n\(ts)\n\(nonce)\n\(bodySHA256.lowercased())\n\(signedHeaders(headers))".utf8)
     }
 
-    /// A fresh signature for a request.
-    public static func make(key: Data, tokenId: String, method: String, target: String, bodySHA256: String, now: Date = Date(),
-                            nonce: String = VaultTrust.makeNonce()) -> VaultRequestSignature {
+    /// The headers a request's signature covers, in one fixed form: a `content-type:<value>` line and a `range:<value>`
+    /// line (the value empty when the header isn't there), then one `x-findgood-…:<value>` line for every `X-FindGood-*`
+    /// header there is, sorted by name. Names are lowercased; values have the spaces and tabs around them taken off (as
+    /// the base reads them); a name given twice has its values joined with `", "` (as the base joins them). The lines
+    /// are joined with `\n`.
+    public static func signedHeaders(_ headers: [String: String]) -> String {
+        var named: [String: String] = [:]
+        for (name, value) in headers {
+            let lower = name.lowercased()
+            guard lower == "content-type" || lower == "range" || lower.hasPrefix("x-findgood-") else { continue }
+            let trimmed = value.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+            named[lower] = named[lower].map { $0 + ", " + trimmed } ?? trimmed
+        }
+        let findgood = named.keys.filter { $0.hasPrefix("x-findgood-") }.sorted()
+        return (["content-type", "range"] + findgood).map { "\($0):\(named[$0] ?? "")" }.joined(separator: "\n")
+    }
+
+    /// A fresh signature for a request with these headers (`signedHeaders`).
+    public static func make(key: Data, tokenId: String, method: String, target: String, bodySHA256: String, headers: [String: String],
+                            now: Date = Date(), nonce: String = VaultTrust.makeNonce()) -> VaultRequestSignature {
         let ts = Int64(now.timeIntervalSince1970.rounded(.down))
         return VaultRequestSignature(tokenId: tokenId, ts: ts, nonce: nonce,
-                                     sig: VaultTrust.mac(key: key, message(method: method, target: target, ts: ts, nonce: nonce, bodySHA256: bodySHA256)))
+                                     sig: VaultTrust.mac(key: key, message(method: method, target: target, ts: ts, nonce: nonce, bodySHA256: bodySHA256,
+                                                                           headers: headers)))
     }
 
-    /// Whether it was made with `key` for exactly this request.
-    public func checks(key: Data, method: String, target: String, bodySHA256: String) -> Bool {
-        VaultTrust.same(sig.lowercased(), VaultTrust.mac(key: key, Self.message(method: method, target: target, ts: ts, nonce: nonce, bodySHA256: bodySHA256)))
+    /// Whether it was made with `key` for exactly this request, these headers included.
+    public func checks(key: Data, method: String, target: String, bodySHA256: String, headers: [String: String]) -> Bool {
+        VaultTrust.same(sig.lowercased(), VaultTrust.mac(key: key, Self.message(method: method, target: target, ts: ts, nonce: nonce, bodySHA256: bodySHA256,
+                                                                               headers: headers)))
     }
 
     /// The `Authorization` header's value.
@@ -84,12 +105,21 @@ public struct VaultRequestSignature: Equatable, Sendable {
         return path + "?" + query
     }
 
-    /// Signs `request` (its method and URL as they stand) with `key`, and says the body's SHA-256 in `X-Content-SHA256`.
-    public static func sign(_ request: inout URLRequest, key: Data, tokenId: String, bodySHA256: String, now: Date = Date()) {
-        let signature = make(key: key, tokenId: tokenId, method: request.httpMethod ?? "GET", target: target(of: request.url!),
-                             bodySHA256: bodySHA256, now: now)
+    /// Signs `request` (its method, URL and headers as they stand: set every header first) with `key`, and says the
+    /// body's SHA-256 in `X-Content-SHA256`. A request that may carry a body and says no `Content-Type` is given
+    /// `application/octet-stream` first, so what goes on the wire is what was signed (URLSession would add one of its
+    /// own). Returns the signature (its nonce names the answer, `VaultAnswerSignature`).
+    @discardableResult
+    public static func sign(_ request: inout URLRequest, key: Data, tokenId: String, bodySHA256: String, now: Date = Date()) -> VaultRequestSignature {
+        let method = (request.httpMethod ?? "GET").uppercased()
+        if !["GET", "HEAD"].contains(method), request.value(forHTTPHeaderField: "Content-Type") == nil {
+            request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        }
+        let signature = make(key: key, tokenId: tokenId, method: method, target: target(of: request.url!), bodySHA256: bodySHA256,
+                             headers: request.allHTTPHeaderFields ?? [:], now: now)
         request.setValue(signature.header, forHTTPHeaderField: "Authorization")
         request.setValue(bodySHA256.lowercased(), forHTTPHeaderField: bodyHeader)
+        return signature
     }
 }
 

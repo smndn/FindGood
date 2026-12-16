@@ -256,13 +256,14 @@ public final class VaultBaseProof: @unchecked Sendable {
         }
     }
 
-    /// Signs `request` (as it stands) for the proved base: `Authorization: FindGood-HMAC …` and `X-Content-SHA256`. Call
-    /// after `ensure`.
-    public func sign(_ request: inout URLRequest, bodySHA256: String = VaultRequestSignature.emptyBodySHA256) throws {
+    /// Signs `request` (as it stands, every header set) for the proved base: `Authorization: FindGood-HMAC …` and
+    /// `X-Content-SHA256`. Call after `ensure`. Returns the signature, whose nonce the base's answer names.
+    @discardableResult
+    public func sign(_ request: inout URLRequest, bodySHA256: String = VaultRequestSignature.emptyBodySHA256) throws -> VaultRequestSignature {
         guard let tokenId, !tokenId.isEmpty else {
             throw VaultError.unavailable("The home base didn't say which pass this is: update FindGood on the base.")
         }
-        VaultRequestSignature.sign(&request, key: key, tokenId: tokenId, bodySHA256: bodySHA256)
+        return VaultRequestSignature.sign(&request, key: key, tokenId: tokenId, bodySHA256: bodySHA256)
     }
 
     /// When nothing proves the refusal came from the base.

@@ -105,8 +105,15 @@ X-Content-SHA256: <64 hex: SHA-256 of the body; of no bytes when there is none>
 ```
 
 - K = SHA-256 of the token's text (32 bytes): the base keeps exactly that, the device works it out.
-- `sig` = hex HMAC-SHA256(K, `METHOD` `\n` `path+query` `\n` `ts` `\n` `nonce` `\n` `body SHA-256 hex`), UTF-8, where
-  `path+query` is the request target exactly as sent on the request line (percent-encoded, `?query` included).
+- `sig` = hex HMAC-SHA256(K, `METHOD` `\n` `path+query` `\n` `ts` `\n` `nonce` `\n` `body SHA-256 hex` `\n` `signed
+  headers`), UTF-8, where `path+query` is the request target exactly as sent on the request line (percent-encoded,
+  `?query` included).
+- The signed headers are every header the base acts on, in one fixed form: a line `content-type:<value>`, a line
+  `range:<value>` (each with an empty value when the header isn't sent), then a line `x-findgood-…:<value>` for every
+  `X-FindGood-*` header sent, sorted by name; names lowercased, values with the spaces and tabs around them taken off,
+  the lines joined with `\n`. So a request carrying an `X-FindGood-*` header it didn't sign, or with its `Range` or
+  `Content-Type` changed on the way, never checks (401). Send a `Content-Type` with every body (FindGood's clients send
+  `application/octet-stream` when there is no other), or the HTTP library may add one after you signed.
 - `id` is the token's id (`tok_…`): pairing returns it, `findgood tokens add` prints it, and `POST /v1/hello` says it.
 - A trip chunk (`PUT /v1/uploads/{id}/chunks/{n}`) signs its `X-Chunk-SHA256` (already checked against the bytes), so it
   needs no `X-Content-SHA256`.
@@ -120,8 +127,9 @@ X-Content-SHA256: <64 hex: SHA-256 of the body; of no bytes when there is none>
 ts=$(date +%s); nonce=$(openssl rand -hex 32); body='{"text":"wing"}'
 bh=$(printf %s "$body" | shasum -a 256 | cut -c1-64)
 K=$(printf %s "$T" | shasum -a 256 | cut -c1-64)
-sig=$(printf 'POST\n/v1/search\n%s\n%s\n%s' "$ts" "$nonce" "$bh" | openssl dgst -sha256 -mac HMAC -macopt hexkey:$K | awk '{print $NF}')
-curl -s $B/v1/search -H "Authorization: FindGood-HMAC id=$ID, ts=$ts, nonce=$nonce, sig=$sig" -H "X-Content-SHA256: $bh" -d "$body"
+sig=$(printf 'POST\n/v1/search\n%s\n%s\n%s\ncontent-type:application/json\nrange:' "$ts" "$nonce" "$bh" | openssl dgst -sha256 -mac HMAC -macopt hexkey:$K | awk '{print $NF}')
+curl -s $B/v1/search -H "Authorization: FindGood-HMAC id=$ID, ts=$ts, nonce=$nonce, sig=$sig" -H "X-Content-SHA256: $bh" \
+  -H "Content-Type: application/json" -d "$body"
 ```
 
 No FindGood client follows an HTTP redirect from a base: the 3xx is an error in plain words, and nothing is sent where it

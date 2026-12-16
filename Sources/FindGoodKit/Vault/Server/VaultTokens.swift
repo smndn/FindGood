@@ -78,9 +78,12 @@ public final class VaultTokens: @unchecked Sendable {
         /// The body's SHA-256 (hex) as the request declared it (`X-Content-SHA256`, a chunk's `X-Chunk-SHA256`), or
         /// SHA-256 of nothing for a request without a body; nil when a body came without one.
         public var bodySHA256: String?
+        /// The request's headers as they arrived (names lowercased): the ones a signature covers are taken from these
+        /// (`VaultRequestSignature.signedHeaders`), so one added or changed on the way never checks.
+        public var headers: [String: String]
         public var now: Date
-        public init(method: String, target: String, bodySHA256: String?, now: Date = Date()) {
-            self.method = method; self.target = target; self.bodySHA256 = bodySHA256; self.now = now
+        public init(method: String, target: String, bodySHA256: String?, headers: [String: String] = [:], now: Date = Date()) {
+            self.method = method; self.target = target; self.bodySHA256 = bodySHA256; self.headers = headers; self.now = now
         }
     }
 
@@ -237,7 +240,7 @@ public final class VaultTokens: @unchecked Sendable {
         guard let body = request.bodySHA256?.lowercased(), VaultHash.isHex(body) else {
             return .failure(.badRequest("Say the body's SHA-256 in \(VaultRequestSignature.bodyHeader) (64 hex characters): the signature covers it."))
         }
-        guard signature.checks(key: key, method: request.method, target: request.target, bodySHA256: body) else {
+        guard signature.checks(key: key, method: request.method, target: request.target, bodySHA256: body, headers: request.headers) else {
             return .failure(.unauthorized("That request's signature doesn't check: it was changed on the way, or signed with another pass."))
         }
         let seen = "\(found.id) \(signature.nonce)"

@@ -304,8 +304,8 @@ Trust (docs/API.md, "Trust"): the base keeps K = SHA-256 of each token, and Find
 after pairing:
 
 - **Signed requests.** Every call carries `Authorization: FindGood-HMAC id=<token id>, ts=, nonce=, sig=` (HMAC-SHA256
-  with K over method, path and query, time, nonce and the body's SHA-256, which goes in `X-Content-SHA256`; a chunk's is
-  its `X-Chunk-SHA256`). The base refuses a time more than five minutes off its clock and a nonce seen in ten minutes,
+  with K over method, path and query, time, nonce, the body's SHA-256, which goes in `X-Content-SHA256` (a chunk's is
+  its `X-Chunk-SHA256`), and the headers the base acts on: `Content-Type`, `Range` and every `X-FindGood-*`). The base refuses a time more than five minutes off its clock and a nonce seen in ten minutes,
   so a relay can't learn K, change a request or send it again.
 - **No redirects.** No vault call follows one; a 3xx is an error in plain words (an impostor's redirect of the hello to
   the real base is how round 3 got the token, F1).

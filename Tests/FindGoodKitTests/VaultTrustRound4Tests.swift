@@ -206,6 +206,52 @@ final class VaultTrustRound4Tests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: overlay.root.appendingPathComponent("Found/intake/Renamed by relay.mov").path))
     }
 
+    /// The signed headers' one form, pinned: Content-Type and Range always (empty when absent), then every X-FindGood-*
+    /// by name; names lowercased, values trimmed; nothing else.
+    func testTheSignedHeadersHaveOneForm() {
+        let headers = ["Content-Type": " application/json ", "X-FindGood-Provenance": "eyJmIjoxfQ==", "x-findgood-b": "2",
+                       "Accept": "*/*", "User-Agent": "FindGood", "X-Content-SHA256": String(repeating: "a", count: 64)]
+        XCTAssertEqual(VaultRequestSignature.signedHeaders(headers),
+                       "content-type:application/json\nrange:\nx-findgood-b:2\nx-findgood-provenance:eyJmIjoxfQ==")
+        XCTAssertEqual(VaultRequestSignature.signedHeaders([:]), "content-type:\nrange:")
+        let message = VaultRequestSignature.message(method: "get", target: "/v1/clips/x/original", ts: 1_790_000_000, nonce: String(repeating: "0", count: 64),
+                                                    bodySHA256: VaultRequestSignature.emptyBodySHA256, headers: ["Range": "bytes=0-9"])
+        XCTAssertEqual(String(decoding: message, as: UTF8.self),
+                       "GET\n/v1/clips/x/original\n1790000000\n\(String(repeating: "0", count: 64))\n\(VaultRequestSignature.emptyBodySHA256)\ncontent-type:\nrange:bytes=0-9")
+    }
+
+    /// A request signed with its headers, sent with one of them changed, or with an X-FindGood-* header added that it
+    /// didn't sign: refused (401), the body never read. As signed: taken.
+    func testAChangedOrAddedHeaderIsRefused() async throws {
+        let bytes = Data((0..<4000).map { UInt8(truncatingIfNeeded: $0) })
+        let (base, tokens) = try await makeBase()
+        let id = try clip(bytes)
+        let (secret, token) = try tokens.add(name: "Laptop", scopes: [.read, .original], kind: .device)
+        func send(_ path: String, method: String = "GET", body: Data? = nil, headers: [String: String], after: [String: String] = [:]) async throws -> Int {
+            var request = URLRequest(url: base.appendingPathComponent(path))
+            request.httpMethod = method
+            for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+            VaultRequestSignature.sign(&request, key: VaultTrust.key(token: secret), tokenId: token.id,
+                                       bodySHA256: body.map(VaultHash.data) ?? VaultRequestSignature.emptyBodySHA256)
+            for (name, value) in after { request.setValue(value, forHTTPHeaderField: name) }
+            let (_, response) = if let body { try await session.upload(for: request, from: body) } else { try await session.data(for: request) }
+            return (response as? HTTPURLResponse)?.statusCode ?? 0
+        }
+        let original = "v1/clips/\(id)/original"
+        let asSigned = try await send(original, headers: ["Range": "bytes=0-9"])
+        XCTAssertEqual(asSigned, 206)
+        let otherRange = try await send(original, headers: ["Range": "bytes=0-9"], after: ["Range": "bytes=10-3999"])
+        XCTAssertEqual(otherRange, 401, "a Range changed on the way was taken")
+        let added = try await send(original, headers: [:], after: ["X-FindGood-Library": "Overlay"])
+        XCTAssertEqual(added, 401, "an X-FindGood-* header that wasn't signed was taken")
+        let search = try VaultJSON.encoder.encode(VaultSearchRequest(text: "wing"))
+        let json = try await send("v1/search", method: "POST", body: search, headers: ["Content-Type": "application/json"])
+        XCTAssertEqual(json, 200)
+        let retyped = try await send("v1/search", method: "POST", body: search, headers: ["Content-Type": "application/json"],
+                                     after: ["Content-Type": "multipart/form-data; boundary=x"])
+        XCTAssertEqual(retyped, 401, "a Content-Type changed on the way was taken")
+    }
+
     // MARK: M1. The base signs its answers; FindGood takes no answer it didn't sign
 
     /// The reviewer's R4: a relay passes the hello on (so the base is proved), then answers the change feed itself with a

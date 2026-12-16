@@ -94,11 +94,12 @@ public final class VaultServer: @unchecked Sendable {
         let server = HTTPServer(router: routes(), options: options) { request, route in
             guard let scope = route.scope else { return nil }
             let header = request.header("authorization")
-            // What a signature covers (`VaultRequestSignature`): the request line's target and the body's SHA-256 as the
-            // head declares it; a request with no body signs the empty one.
+            // What a signature covers (`VaultRequestSignature`): the request line's target, the body's SHA-256 as the head
+            // declares it (a request with no body signs the empty one), and the headers the base acts on (Content-Type,
+            // Range, every X-FindGood-*), so one a relay added or changed never checks.
             let declared = request.header(route.bodyHashHeader)?.lowercased()
                 ?? (request.bodyBytes == 0 ? VaultRequestSignature.emptyBodySHA256 : nil)
-            let signed = VaultTokens.SignedRequest(method: request.method, target: request.target, bodySHA256: declared)
+            let signed = VaultTokens.SignedRequest(method: request.method, target: request.target, bodySHA256: declared, headers: request.headers)
             let result: Result<VaultTokens.Token, VaultError> = header == nil && route.tokenOptional
                 ? .failure(.unauthorized()) : tokens.authorize(header, scope: scope, request: signed)
             switch result {
