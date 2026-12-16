@@ -64,18 +64,22 @@ public enum VaultInit {
                 out.append("  \(masterIsNew ? "+" : "=") master  \(master.name)  \(master.root ?? "")  add-only" + (master.volumeUUID.map { "  (drive \($0))" } ?? "")
                            + (masterAttached ? "" : "  · not attached, so its files aren't checked"))
             }
-            out.append("Clips: \(recordsRead) records" + (unreadable > 0 ? ", \(unreadable) couldn't be read (left alone)" : "") + ".")
-            out.append("  \(copies) copies in this library get their location" + (copiesMissing > 0 ? "; \(copiesMissing) listed copies aren't in the folder" : "") + ".")
+            out.append("Clips: " + count(recordsRead, "record") + (unreadable > 0 ? ", \(count(unreadable, "record")) can't be read (left alone)" : "") + ".")
+            out.append("  " + count(copies, "copy", "copies") + " in this library " + (copies == 1 ? "gets its" : "get their") + " location"
+                       + (copiesMissing > 0 ? "; " + count(copiesMissing, "listed copy", "listed copies") + (copiesMissing == 1 ? " isn't" : " aren't") + " in the folder" : "") + ".")
             if master != nil {
-                out.append("  \(masterEntries) get the master's location" + (masterAttached ? "" : " (not checked)")
-                           + (masterMissing > 0 ? "; \(masterMissing) aren't on the master" : "")
-                           + (notFromMaster > 0 ? "; \(notFromMaster) came from another folder" : "") + ".")
+                out.append("  " + count(masterEntries, "clip") + (masterEntries == 1 ? " gets" : " get") + " the master's location" + (masterAttached ? "" : " (not checked)")
+                           + (masterMissing > 0 ? "; " + count(masterMissing, "clip") + (masterMissing == 1 ? " isn't" : " aren't") + " on the master" : "")
+                           + (notFromMaster > 0 ? "; " + count(notFromMaster, "clip") + " came from another folder" : "") + ".")
             }
-            if alreadyThere > 0 { out.append("  \(alreadyThere) locations were already there.") }
+            if alreadyThere > 0 { out.append("  " + count(alreadyThere, "location") + (alreadyThere == 1 ? " was" : " were") + " already there.") }
             out.append("None is verified yet: a copy counts once it has been read in full and its hash matches.")
             return out
         }
     }
+
+    /// "1 copy", "3 copies".
+    static func count(_ n: Int, _ one: String, _ many: String? = nil) -> String { "\(n) " + (n == 1 ? one : many ?? one + "s") }
 
     public struct Done: Equatable, Sendable {
         public var infoWritten: Bool
