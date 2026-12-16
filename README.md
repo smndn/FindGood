@@ -100,6 +100,18 @@ files them into the RAID with an arrival receipt, applies changes made on travel
 to Google Drive, and answers CutGood, PilotGood, PackGood and agents over HTTP and MCP. The design is
 [docs/VAULT.md](docs/VAULT.md); the API is [docs/API.md](docs/API.md); Drive backup is [docs/BACKUP.md](docs/BACKUP.md).
 
+### Setting it up
+
+1. **Pick the libraries.** In FindGood, choose your B-roll, Overlay and Music folders (or make libraries on the
+   Libraries page). The home base serves those.
+2. **Set where trips go.** On the Studio, in Settings › Home base, set **Trips go to** to the RAID's RawFootage folder.
+3. **Turn on the home base** on the Studio: Settings › Home base › **This Mac is the home base**. Leave the Studio on.
+4. **Pair the laptop.** On the Studio, click **Show a Code**. On the laptop, in Settings › Home base, type the
+   Studio's address and the 6 digits. The code works once, for 10 minutes. The laptop keeps to its own travel drive.
+5. **Optional, Google Drive backup.** Install rclone (`brew install rclone`), run `rclone config` once to connect
+   Google Drive, then in Settings › Backup type the Drive folder (like `gdrive:FlightFormula/RawFootage`) and start it.
+   It copies a little each night and never deletes anything.
+
 ```bash
 # Bring a library into the vault: its permanent id, its organisation, the RAID as its add-only master (dry run without --yes).
 findgood vault-init --library <folder> --org "Flight Formula" --name "Flight Formula B-roll" --master /Volumes/LocalRAID/FlightFormula/RawFootage --yes
