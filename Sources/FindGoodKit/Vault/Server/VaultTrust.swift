@@ -11,7 +11,12 @@ import CryptoKit
 /// - **Hello.** Before a client sends anything to a base it hasn't proved on this network lately, it sends
 ///   `POST /v1/hello {nonce, keyId}`. The base answers `{baseId, tokenId, proof}`, where `proof` is
 ///   HMAC-SHA256(K, `findgood-hello-v2 \n nonce \n baseId \n tokenId`). A Mac that merely answers at the typed address
-///   (another device holding `studio.local` on hotel Wi-Fi) can't make it, so it never gets a request or footage.
+///   (another device holding `studio.local` on hotel Wi-Fi) can't make it, so nothing is sent to it. (A relay that passes
+///   the hello on to the real base is proved with it, and then sees requests and answers in plain HTTP; it can't change
+///   either, below.)
+/// - **Signed answers.** The base signs each answer to a signed request (`VaultAnswerSignature`), and a client takes no
+///   answer it didn't sign for that request (`VaultBaseProof.accept`): a relay can't make up or change the change feed,
+///   a job, a receipt or a download.
 /// - **No redirects.** A redirect is never followed (`VaultHTTP`): that's how an impostor would pass a hello on.
 /// - **Pinning.** At pairing the base says its `baseId`; the client keeps it and refuses a base that says another.
 /// - **Signed receipts.** Each `ArrivalReceipt` the base sends is signed (HMAC-SHA256 over its canonical JSON) with the
@@ -114,20 +119,43 @@ public enum VaultTrust {
 // MARK: - Signed receipts
 
 extension ArrivalReceipt {
-    /// What a receipt's signature covers, the same on both sides: its fields as JSON with sorted keys and no spaces, its
-    /// files in order of their sent path, `verifiedAt` in whole seconds since 1970, and no signature.
+    /// What a receipt's signature covers, the same on both sides whatever Foundation's `JSONEncoder` does: a fixed set of
+    /// fields written out by hand as JSON with no spaces, keys in byte order
+    /// (`batchId, files, fromDevice, libraryId, locationId, schema, verifiedAt`; each file's
+    /// `bytes, filedPath, sentPath, sha256`), files in order of their sent path then filed path (by UTF-8 bytes), numbers
+    /// as plain decimal integers, `verifiedAt` as whole seconds since 1970, and strings escaped only where JSON must be
+    /// (`\"`, `\\`, `\b \f \n \r \t`, other controls as `\u00xx`; everything else, `/` and non-ASCII included, as its
+    /// UTF-8). No signature. A field a newer base adds isn't covered, so it can't make an older Mac's check fail.
     public func canonicalData() -> Data {
-        struct Canonical: Encodable {
-            var schema: String, batchId: String, libraryId: String, locationId: String, fromDevice: String
-            var files: [File]
-            var verifiedAt: Int64
+        func string(_ text: String) -> String {
+            var out = "\""
+            for scalar in text.unicodeScalars {
+                switch scalar {
+                case "\"": out += "\\\""
+                case "\\": out += "\\\\"
+                case "\u{08}": out += "\\b"
+                case "\u{0C}": out += "\\f"
+                case "\n": out += "\\n"
+                case "\r": out += "\\r"
+                case "\t": out += "\\t"
+                case _ where scalar.value < 0x20: out += String(format: "\\u%04x", scalar.value)
+                default: out.unicodeScalars.append(scalar)
+                }
+            }
+            return out + "\""
         }
-        let canonical = Canonical(schema: schema, batchId: batchId, libraryId: libraryId, locationId: locationId, fromDevice: fromDevice,
-                                  files: files.sorted { ($0.sentPath, $0.filedPath) < ($1.sentPath, $1.filedPath) },
-                                  verifiedAt: Int64(verifiedAt.timeIntervalSince1970.rounded(.down)))
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        return (try? encoder.encode(canonical)) ?? Data()
+        let sorted = files.sorted { a, b in
+            let (sa, sb) = (Array(a.sentPath.utf8), Array(b.sentPath.utf8))
+            if sa != sb { return sa.lexicographicallyPrecedes(sb) }
+            return Array(a.filedPath.utf8).lexicographicallyPrecedes(Array(b.filedPath.utf8))
+        }
+        let fileText = sorted.map { file in
+            "{\"bytes\":\(file.bytes),\"filedPath\":\(string(file.filedPath)),\"sentPath\":\(string(file.sentPath)),\"sha256\":\(string(file.sha256))}"
+        }.joined(separator: ",")
+        let seconds = Int64(verifiedAt.timeIntervalSince1970.rounded(.down))
+        let text = "{\"batchId\":\(string(batchId)),\"files\":[\(fileText)],\"fromDevice\":\(string(fromDevice)),\"libraryId\":\(string(libraryId)),"
+            + "\"locationId\":\(string(locationId)),\"schema\":\(string(schema)),\"verifiedAt\":\(seconds)}"
+        return Data(text.utf8)
     }
 
     /// The receipt signed with `key` (the uploading token's, `VaultTrust.key`), its time to the whole second.
@@ -256,16 +284,35 @@ public final class VaultBaseProof: @unchecked Sendable {
         }
     }
 
-    /// Signs `request` (as it stands) for the proved base: `Authorization: FindGood-HMAC …` and `X-Content-SHA256`. Call
-    /// after `ensure`.
-    public func sign(_ request: inout URLRequest, bodySHA256: String = VaultRequestSignature.emptyBodySHA256) throws {
+    /// Signs `request` (as it stands, every header set) for the proved base: `Authorization: FindGood-HMAC …` and
+    /// `X-Content-SHA256`. Call after `ensure`. Returns the signature, whose nonce the base's answer names.
+    @discardableResult
+    public func sign(_ request: inout URLRequest, bodySHA256: String = VaultRequestSignature.emptyBodySHA256) throws -> VaultRequestSignature {
         guard let tokenId, !tokenId.isEmpty else {
             throw VaultError.unavailable("The home base didn't say which pass this is: update FindGood on the base.")
         }
-        VaultRequestSignature.sign(&request, key: key, tokenId: tokenId, bodySHA256: bodySHA256)
+        return VaultRequestSignature.sign(&request, key: key, tokenId: tokenId, bodySHA256: bodySHA256)
     }
 
-    /// When nothing proves the refusal came from the base.
+    /// Whether an answer is the base's own to the request `signature` signed: its `X-FindGood-Answer` (`header`) made with
+    /// this token's key over that request's nonce, this status, the SHA-256 of the body that arrived and `contentRange`.
+    public func answerChecks(status: Int, header: String?, contentRange: String?, bodySHA256: String, for signature: VaultRequestSignature) -> Bool {
+        guard let answer = VaultAnswerSignature.parse(header) else { return false }
+        return answer.checks(key: key, nonce: signature.nonce, status: status, bodySHA256: bodySHA256, contentRange: contentRange)
+    }
+
+    /// Takes an answer only when the base signed it for the request `signature` signed (`answerChecks`). Anything else
+    /// (made up or changed on the way, or from something that isn't the base) throws `not_your_base` in FindGood's own
+    /// words, never the answer's, and the proof is forgotten, so the base is proved again before anything goes out.
+    public func accept(_ response: HTTPURLResponse, body: Data, for signature: VaultRequestSignature) throws {
+        guard answerChecks(status: response.statusCode, header: response.value(forHTTPHeaderField: VaultAnswerSignature.header),
+                           contentRange: response.value(forHTTPHeaderField: "Content-Range"), bodySHA256: VaultHash.data(body), for: signature) else {
+            forget()
+            throw Self.unconfirmed
+        }
+    }
+
+    /// When nothing proves the answer or the refusal came from the base.
     static let unconfirmed = notYourBase("Couldn't confirm this is your home base. Check you're on your home network or Tailscale.")
 
     static func notYourBase(_ words: String) -> VaultError { VaultError(status: 421, code: "not_your_base", message: words) }

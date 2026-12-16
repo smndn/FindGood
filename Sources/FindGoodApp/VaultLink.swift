@@ -20,10 +20,16 @@ protocol VaultSecretStore: AnyObject {
     func token() -> String?
     func setToken(_ token: String) throws
     func removeToken()
-    /// The key this Mac seals the receipts it keeps with (`ClearanceBook`), made the first time it's asked for and kept
-    /// for good (forgetting the base doesn't change it). Nil when it can't be kept: then receipts count only until quit.
-    func receiptsKey() -> Data?
+    /// The key this Mac seals the receipts it keeps with (`ClearanceBook`), made the first time it's asked for (when it
+    /// isn't there at all) and kept for good (forgetting the base doesn't change it). Throws, in plain words, when it
+    /// can't be read now (the keychain locked, access refused): never a new key in its place, which would void every
+    /// receipt kept.
+    func receiptsKey() throws -> Data
 }
+
+/// A secret store handed to a `ClearanceBook`, which reads its receipts key from any thread (each store keeps that
+/// read safe: `VaultKeychain` under a lock, the Keychain itself is thread-safe).
+struct UncheckedSecrets: @unchecked Sendable { let store: VaultSecretStore }
 
 /// A generic password in the login Keychain, service "org.cutgood.findgood.base".
 final class VaultKeychain: VaultSecretStore {
@@ -67,38 +73,86 @@ final class VaultKeychain: VaultSecretStore {
     private var receiptsQuery: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: Self.service, kSecAttrAccount as String: "receipts"]
     }
+    private let receiptsLock = NSLock()
     private var cachedReceiptsKey: Data?
 
-    func receiptsKey() -> Data? {
-        if let cachedReceiptsKey { return cachedReceiptsKey }
-        var q = receiptsQuery
-        q[kSecReturnData as String] = true
-        q[kSecMatchLimit as String] = kSecMatchLimitOne
-        var item: CFTypeRef?
-        if SecItemCopyMatching(q as CFDictionary, &item) == errSecSuccess, let data = item as? Data, data.count == 32 {
-            cachedReceiptsKey = data
-            return data
+    func receiptsKey() throws -> Data {
+        try receiptsLock.withLock {
+            if let cachedReceiptsKey { return cachedReceiptsKey }
+            var q = receiptsQuery
+            q[kSecReturnData as String] = true
+            q[kSecMatchLimit as String] = kSecMatchLimitOne
+            var item: CFTypeRef?
+            let status = SecItemCopyMatching(q as CFDictionary, &item)
+            switch Self.receiptsKeyRead(status: status, data: item as? Data) {
+            case .found(let data):
+                cachedReceiptsKey = data
+                return data
+            case .failed(let words):
+                throw FindGoodError.invalid(words)
+            case .missing:
+                let made = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
+                var add = receiptsQuery
+                add[kSecValueData as String] = made
+                add[kSecAttrLabel as String] = "FindGood arrival receipts"
+                let added = SecItemAdd(add as CFDictionary, nil)
+                guard added == errSecSuccess else { throw FindGoodError.invalid(Self.receiptsKeyWords(added)) }
+                cachedReceiptsKey = made
+                return made
+            }
         }
-        let made = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
-        SecItemDelete(receiptsQuery as CFDictionary)
-        var add = receiptsQuery
-        add[kSecValueData as String] = made
-        add[kSecAttrLabel as String] = "FindGood arrival receipts"
-        guard SecItemAdd(add as CFDictionary, nil) == errSecSuccess else { return nil }
-        cachedReceiptsKey = made
-        return made
+    }
+
+    enum ReceiptsKeyRead: Equatable {
+        case found(Data)
+        /// Not in the Keychain at all: the first time, so it's made.
+        case missing
+        case failed(String)
+    }
+
+    /// What a Keychain read of the receipts key means: only `errSecItemNotFound` makes a new key; anything else (locked,
+    /// access refused, a damaged item) is a problem to show and try again, never a reason to replace the key.
+    static func receiptsKeyRead(status: OSStatus, data: Data?) -> ReceiptsKeyRead {
+        switch status {
+        case errSecSuccess:
+            guard let data, data.count == 32 else {
+                return .failed("FindGood's key for arrival receipts in the Keychain isn't the one it made, so it can't check which recordings arrived. "
+                    + "Nothing shows as Safe to clear until it can.")
+            }
+            return .found(data)
+        case errSecItemNotFound:
+            return .missing
+        default:
+            return .failed(receiptsKeyWords(status))
+        }
+    }
+
+    static func receiptsKeyWords(_ status: OSStatus) -> String {
+        let why = (SecCopyErrorMessageString(status, nil) as String?) ?? "error \(status)"
+        return "FindGood can't read its key for arrival receipts in the Keychain right now (\(why)), so nothing shows as Safe to clear. "
+            + "It tries again on its own; unlock the login keychain if this stays."
     }
 }
 
-/// For tests and snapshots: never touches the Keychain.
-final class VaultMemorySecrets: VaultSecretStore {
+/// For tests and snapshots: never touches the Keychain. `receiptsKeyProblem` makes the receipts key unreadable (as a
+/// locked keychain would) until it's cleared.
+final class VaultMemorySecrets: VaultSecretStore, @unchecked Sendable {
     private var value: String?
     private let receipts = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
+    private let lock = NSLock()
+    private var problem: String?
+    var receiptsKeyProblem: String? {
+        get { lock.withLock { problem } }
+        set { lock.withLock { problem = newValue } }
+    }
     init(_ value: String? = nil) { self.value = value }
     func token() -> String? { value }
     func setToken(_ token: String) throws { value = token }
     func removeToken() { value = nil }
-    func receiptsKey() -> Data? { receipts }
+    func receiptsKey() throws -> Data {
+        if let problem = receiptsKeyProblem { throw FindGoodError.invalid(problem) }
+        return receipts
+    }
 }
 
 @MainActor final class VaultLink: ObservableObject {
@@ -134,11 +188,13 @@ final class VaultMemorySecrets: VaultSecretStore {
     }
 
     /// The receipts this Mac keeps (Safe to clear), sealed with this Mac's own key from the Keychain so a file put in the
-    /// folder by anything else never counts. Receipts from before the seal are taken in when the paired pass's key
-    /// signed them.
+    /// folder by anything else never counts. Receipts from before the seal were signed with a pass from before signed
+    /// requests, so they're never taken in.
+    /// A Keychain that can't be read right now is a problem the Ingest page shows (`ClearanceBook.problem`), tried again
+    /// as the book is used, never a silent empty book or a new key.
     func clearanceBook(folder: URL = ClearanceBook.defaultFolder) -> ClearanceBook {
-        ClearanceBook(folder: folder, key: secrets.receiptsKey() ?? ClearanceBook.runKey,
-                      adopting: secrets.token().map { [VaultTrust.key(token: $0)] } ?? [])
+        let secrets = UncheckedSecrets(store: secrets)
+        return ClearanceBook(folder: folder) { try secrets.store.receiptsKey() }
     }
 
     /// Plain words when `typed` isn't an address on this network, link-local or the tailnet; nil when it is.

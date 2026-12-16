@@ -211,11 +211,16 @@ upload's copy (and hashed again) before the call returns. An upload and its batc
 refused before anything is made; a move the base was cut off in the middle of counts only once the file at its place
 reads back with the checked SHA-256. **Safe to clear** (`ClearanceBook`) is asked per batch and dropped folder, and needs
 each trip file still at the size and date it had when it was hashed, and it keeps only receipts the base signed (HMAC-SHA256
-over the receipt's canonical JSON with the uploading token's key, `ArrivalReceipt.signed`; the base signs every receipt
+over the receipt's canonical JSON, written by hand so it never depends on `JSONEncoder`: keys in byte order, files by sent
+path, whole numbers and seconds, strings escaped only where JSON must be; with the uploading token's key, `ArrivalReceipt.signed`; the base signs every receipt
 it sends, a `LocalUploadEndpoint` with a key of its own). What it keeps on disk it seals with its own key (the app's is in
 the Keychain, `VaultLink.clearanceBook`), and at launch it reads back only receipts whose seal checks: a receipt file put
 in `Application Support/FindGood/ingest/receipts` by anything else never counts. A bare receipt from before the seal
-counts only if the paired pass's key signed it (then it is sealed).
+never counts: it was signed with a pass from before signed requests, which crossed the network as it was (its trip is
+sent again; files already on the base are checked there, not sent twice). When the Keychain can't give the book's key
+right now (locked, access refused), the Ingest page says so and nothing shows as Safe to clear: the book reads and
+writes nothing until the key reads again (it asks again every few seconds while it's used), keeps the receipts the base
+signed meanwhile in memory, and never makes a new key in its place (only a key that isn't there at all is made).
 The page asks it through `TripCheck`: every recording
 found on the dropped folder *now* (`TripScan`: a walk and a `stat` per file, nothing read whole), each file judged in the
 newest batch of that folder that has it; a file in no batch is new (sent by dropping the folder again, as a new batch); a
@@ -268,10 +273,15 @@ master (`HomeBase.backupFolders`).
 
 `findgood serve` (and the app's home base mode, which runs the same `VaultServer`): HTTP on the Mac's LAN and
 Tailscale addresses, default port 7788. Tokens per device/app with scopes `read`, `preview`, `original`,
-`intake`, `suggest`, `mirror` (a FindGood Mac's journal; a pairing gives it only to a device that asks for it, never to
-an app), `admin`, and a kind: `device` (FindGood on a Mac: made by pairing; signs every request, never accepted as
-Bearer) or `app` (`findgood tokens add`: CutGood, PilotGood, an agent; may also be sent as Bearer until it signs). A
-token from before kinds counts as `device`. The open-source default listens only on 127.0.0.1.
+`intake`, `suggest`, `mirror` (a FindGood Mac's journal; only a code made for a Mac gives it, and only to a Mac that
+asks for it), `admin`, and a kind: `device` (FindGood on a Mac: signs every request, never accepted as Bearer) or `app`
+(CutGood, PilotGood, an agent; may also be sent as Bearer until it signs). A pairing code says which when it's made
+(Settings › Home base › Add a Device asks: "This is another Mac with FindGood" or "This is an app: CutGood, PilotGood, an
+agent"; `findgood pair-code --for mac|app`), and the base gives the token that kind, whatever the device says.
+`findgood tokens add` makes `app` tokens. A token from before kinds counts as `device` and is marked `legacy`: it was
+made before signed requests, when a Mac's pass crossed the network as it was, so it can't send trips or footage in and
+the base signs no receipt with it ("Pair this Mac again: its pass is from before FindGood stopped sending it.") until
+that Mac is paired again. The open-source default listens only on 127.0.0.1.
 
 State: the base's identity (`identity.json`) and its settings stay in the fixed folder,
 `Application Support/FindGood/HomeBase/`, beside the tokens. Settings › Home base › Base state folder moves only the
@@ -302,9 +312,10 @@ Trust (docs/API.md, "Trust"): the base keeps K = SHA-256 of each token, and Find
 after pairing:
 
 - **Signed requests.** Every call carries `Authorization: FindGood-HMAC id=<token id>, ts=, nonce=, sig=` (HMAC-SHA256
-  with K over method, path and query, time, nonce and the body's SHA-256, which goes in `X-Content-SHA256`; a chunk's is
-  its `X-Chunk-SHA256`). The base refuses a time more than five minutes off its clock and a nonce seen in ten minutes,
-  so a relay can't learn K, change a request or send it again.
+  with K over method, path and query, time, nonce, the body's SHA-256, which goes in `X-Content-SHA256` (a chunk's is
+  its `X-Chunk-SHA256`), and the headers the base acts on: `Content-Type`, `Range` and every `X-FindGood-*`). The base refuses a time more than five minutes off its clock and a
+  nonce seen in ten minutes (kept on disk beside the tokens, so a restart or the other server sharing them refuses it
+  too), so a relay can't learn K, change a request or send it again.
 - **No redirects.** No vault call follows one; a 3xx is an error in plain words (an impostor's redirect of the hello to
   the real base is how round 3 got the token, F1).
 - **Hello.** Before anything goes to a base not proved lately on this network, `POST /v1/hello {nonce, keyId}` →
@@ -316,6 +327,10 @@ after pairing:
   code is the weak point (a recorded exchange can be broken by trying a million codes), so pair at home or over Tailscale.
   A Mac already paired refuses a base with another id (Forget first to set up a new base). A refusal nothing proves says
   "Couldn't confirm this is your home base. Check you're on your home network or Tailscale." and never "pair again".
+- **Signed answers.** The base signs every answer to a signed request (`X-FindGood-Answer`: HMAC under K over the
+  request's nonce, the status, the body's SHA-256 and `Content-Range`), and FindGood's clients take no answer it didn't
+  sign for that request: a forged change feed, export job, upload status or download is refused in FindGood's own words
+  (never the answer's), and a download's bytes from it aren't kept.
 - Receipts are signed with K, and kept sealed on the Mac (above). Pairing with an address off the local network,
   link-local and the tailnet shows a warning under the connection.
 
@@ -410,14 +425,15 @@ The vault pages run on the real kit; made-up data only with `--vault-fixture` an
   (`VaultIngestLive.resumeAtLaunch`) without Ingest being opened, when this Mac is the base (once it takes trips in) or
   is paired with one; the device id it is sent under is `VaultDevice.current()`.
 - **Settings › Home base** (`VaultBaseLive`): the switch saves `HomeBaseSettings` and starts or stops `HomeBase.shared`
-  (at launch only when left on); devices are its tokens; Add a Device makes a pairing code (one at a time: a new code, or
-  Cancel, stops the one shown from working, `VaultTokens.cancelPairCode`). Another Mac pairs with the
+  (at launch only when left on); devices are its tokens; Add a Device asks whether it's another Mac with FindGood or an
+  app and makes a pairing code for that (one at a time: a new code, or Cancel, stops the one shown from working,
+  `VaultTokens.cancelPairCode`). Another Mac pairs with the
   base's address and a code (`VaultLink`: address in the setting `vault.base`, token in the Keychain, service
   `org.cutgood.findgood.base`).
 - **Settings › Backup** (`VaultBackupLive`): `HomeBase.shared.backup()` on the base; the paired base's `GET /v1/backup`,
   read only, elsewhere. FindGood never runs `rclone config`: Open Terminal copies the command.
-- **Pairing** (`VaultLink`): FindGood asks for the `mirror` scope by name (`VaultLink.wantedScopes`) and a `device`
-  token; the base's id and the token's id come back and are kept with the address (`PairedBase.baseId`, `tokenId`), and
+- **Pairing** (`VaultLink`): FindGood asks for the `mirror` scope by name (`VaultLink.wantedScopes`) and says it is a
+  `device`, so a code made for an app is refused in plain words; the base's id and the token's id come back and are kept with the address (`PairedBase.baseId`, `tokenId`), and
   every client the app makes for the base (`VaultClient`, the trip uploads' `HTTPUploadEndpoint`, both from `VaultLink`)
   proves it before sending anything and signs every request. Pairing again with a base that has another id is refused
   (Forget first). A pairing from before base ids is pinned to the id the first good hello proves (`VaultLink.check`).

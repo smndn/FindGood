@@ -6,10 +6,12 @@ import FindGoodKit
 /// its tokens; Add a Device makes a pairing code. On a Mac that isn't the base, a code typed here pairs it with the base
 /// (`VaultLink`).
 @MainActor final class VaultBaseLive: VaultBaseService {
-    /// What a paired device may do (Add a Device): search, previews, originals, send trips in, suggest, and sync its
-    /// mirror drive. `mirror` goes only to a device that asks for it by name (FindGood on a Mac, `VaultLink.wantedScopes`),
-    /// never to an app like CutGood pairing with the same code (`VaultTokens.granted`).
-    static let pairingScopes: [VaultScope] = [.read, .preview, .original, .intake, .suggest, .mirror]
+    /// What a paired device may do (Add a Device): search, previews, originals, send trips in, suggest, and, for another
+    /// Mac with FindGood only, sync its mirror drive. A code made for an app never gives `mirror` (`VaultTokens.granted`),
+    /// and the base gives the token the kind the code was made for, whatever the device says.
+    nonisolated static func pairingScopes(for kind: VaultTokens.Kind) -> [VaultScope] {
+        kind == .device ? [.read, .preview, .original, .intake, .suggest, .mirror] : [.read, .preview, .original, .intake, .suggest]
+    }
 
     private weak var model: VaultBaseModel?
     private let link: VaultLink
@@ -113,6 +115,9 @@ import FindGoodKit
             : homeBase.stateFolder
         let masterPath = s.masterRoot?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let master = masterPath.isEmpty ? nil : URL(fileURLWithPath: (masterPath as NSString).expandingTildeInPath, isDirectory: true)
+        // Measured off the main thread, so an older measurement can finish after a newer one: only the newest lands.
+        sizeGeneration += 1
+        let generation = sizeGeneration
         Task { [weak self] in
             let bytes = await Task.detached(priority: .utility) { HomeBaseHousekeeping.folderSize(folder) }.value
             // Free space on the two drives the base writes most to (a master whose drive is off shows nothing).
@@ -120,11 +125,15 @@ import FindGoodKit
                 let onMaster = master.flatMap { FileManager.default.fileExists(atPath: $0.path) ? DiskSpace.readSystem($0) : nil }
                 return (DiskSpace.readSystem(folder), onMaster)
             }.value
-            self?.model?.stateFolderBytes = bytes
-            self?.model?.stateVolume = stateVolume
-            self?.model?.masterVolume = masterVolume
+            guard let self, generation == self.sizeGeneration else { return }
+            self.model?.stateFolderBytes = bytes
+            self.model?.stateVolume = stateVolume
+            self.model?.masterVolume = masterVolume
         }
     }
+
+    /// Goes up with every state-folder measurement asked for (`refreshStateFolderSize`).
+    private var sizeGeneration = 0
 
     /// Starts the base as the settings are now (stopping it first), or stops it when they say off. One at a time.
     private func restart(then: (@MainActor () -> Void)? = nil) {
@@ -217,13 +226,17 @@ import FindGoodKit
         model?.mirrorDrives = drives
         model?.clients = homeBase.tokens.list().map { token in
             let driveName = token.locationId.map { driveNames[$0] ?? $0 }
-            return BaseClient(id: token.id, name: token.name, kind: Self.kind(token.name), scopes: token.scopes.map(\.rawValue),
+            return BaseClient(id: token.id, name: token.name, kind: Self.kind(token.name, token: token.effectiveKind), scopes: token.scopes.map(\.rawValue),
                               lastSeen: token.lastUsed, driveId: token.locationId, driveName: driveName)
         }
     }
 
-    static func kind(_ name: String) -> BaseClient.Kind {
+    /// How the list shows it: by what its pass is for (an app's pass is never shown as a Mac), then by its name.
+    static func kind(_ name: String, token: VaultTokens.Kind? = nil) -> BaseClient.Kind {
         let lower = name.lowercased()
+        if token == .app {
+            return lower.contains("claude") || lower.contains("agent") || lower.contains("codex") ? .agent : .app
+        }
         if lower.contains("iphone") || lower.contains("ipad") { return .iphone }
         if ["cutgood", "pilotgood", "packgood", "writegood"].contains(where: lower.contains) { return .app }
         if lower.contains("claude") || lower.contains("agent") || lower.contains("codex") { return .agent }
@@ -250,13 +263,14 @@ import FindGoodKit
         refreshClients()
     }
 
-    func startPairing() {
+    func startPairing(for kind: VaultTokens.Kind) {
         // One code at a time: the one shown before stops working.
         if let old = model?.pairing?.code { _ = try? homeBase.tokens.cancelPairCode(old) }
+        let scopes = Self.pairingScopes(for: kind)
         do {
-            let code = try homeBase.tokens.makePairCode(name: "Paired device", scopes: Self.pairingScopes)
+            let code = try homeBase.tokens.makePairCode(name: kind == .device ? "Paired Mac" : "Paired app", scopes: scopes, kind: kind)
             model?.pairing = PairingCode(code: code, expires: Date().addingTimeInterval(VaultTokens.codeLifetime),
-                                         scopes: Self.pairingScopes.map(\.rawValue))
+                                         scopes: scopes.map(\.rawValue), kind: kind)
         } catch {
             model?.problem = "Couldn't make a code: \(error.localizedDescription)"
         }

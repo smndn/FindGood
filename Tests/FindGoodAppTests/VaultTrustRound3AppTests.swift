@@ -48,12 +48,12 @@ final class VaultTrustRound3AppTests: XCTestCase {
         let (studioTokens, studioPort) = try await base("Studio", id: "loc_studiobasezzzzzzzzzzzzzz")
         let (otherTokens, otherPort) = try await base("Studio", id: "loc_impostorbasezzzzzzzzzzz")
         let link = link()
-        let first = try await link.pair(address: "127.0.0.1:\(studioPort)", code: try studioTokens.makePairCode(scopes: [.read, .intake]), deviceName: "Laptop")
+        let first = try await link.pair(address: "127.0.0.1:\(studioPort)", code: try studioTokens.makePairCode(scopes: [.read, .intake], kind: .device), deviceName: "Laptop")
         XCTAssertEqual(first.baseId, "loc_studiobasezzzzzzzzzzzzzz")
         let token = link.secrets.token()
 
         do {
-            _ = try await link.pair(address: "127.0.0.1:\(otherPort)", code: try otherTokens.makePairCode(scopes: [.read, .intake]), deviceName: "Laptop")
+            _ = try await link.pair(address: "127.0.0.1:\(otherPort)", code: try otherTokens.makePairCode(scopes: [.read, .intake], kind: .device), deviceName: "Laptop")
             XCTFail("this Mac switched to another base by pairing")
         } catch {
             let words = error.localizedDescription
@@ -63,12 +63,12 @@ final class VaultTrustRound3AppTests: XCTestCase {
         XCTAssertEqual(link.secrets.token(), token, "the pass changed")
 
         // The same base again (a new code, say after its pass was taken back) is fine.
-        let again = try await link.pair(address: "127.0.0.1:\(studioPort)", code: try studioTokens.makePairCode(scopes: [.read, .intake]), deviceName: "Laptop")
+        let again = try await link.pair(address: "127.0.0.1:\(studioPort)", code: try studioTokens.makePairCode(scopes: [.read, .intake], kind: .device), deviceName: "Laptop")
         XCTAssertEqual(again.baseId, "loc_studiobasezzzzzzzzzzzzzz")
 
         // After Forget, another base can be paired on purpose.
         link.forget()
-        let other = try await link.pair(address: "127.0.0.1:\(otherPort)", code: try otherTokens.makePairCode(scopes: [.read, .intake]), deviceName: "Laptop")
+        let other = try await link.pair(address: "127.0.0.1:\(otherPort)", code: try otherTokens.makePairCode(scopes: [.read, .intake], kind: .device), deviceName: "Laptop")
         XCTAssertEqual(other.baseId, "loc_impostorbasezzzzzzzzzzz")
     }
 
@@ -80,7 +80,7 @@ final class VaultTrustRound3AppTests: XCTestCase {
         let defaults = UserDefaults(suiteName: name)!
         let secrets = VaultMemorySecrets()
         let first = VaultLink(defaults: defaults, secrets: secrets)
-        var paired = try await first.pair(address: "127.0.0.1:\(port)", code: try tokens.makePairCode(scopes: [.read]), deviceName: "Laptop")
+        var paired = try await first.pair(address: "127.0.0.1:\(port)", code: try tokens.makePairCode(scopes: [.read], kind: .device), deviceName: "Laptop")
         paired.baseId = nil
         defaults.set(try JSONEncoder().encode(paired), forKey: VaultLink.baseKey)
 

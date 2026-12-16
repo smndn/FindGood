@@ -35,12 +35,18 @@ two ways:
   token can sign; FindGood's own clients always do, and only to a base that has proved itself first (see
   [Trust](#trust-hello-signed-requests-pinning-signed-receipts)).
 - **`Authorization: Bearer <token>`**: only for a token made for an outside app (`kind: app`: CutGood, PilotGood, an
-  agent). A FindGood device's token (`kind: device`) is **never** taken as Bearer (401), because anyone who saw it on
-  the network could then sign receipts with it.
+  agent). A FindGood device's token (`kind: device`) is **never** taken as Bearer (401, and not noted as used), because
+  anyone who saw it on the network could then sign receipts with it. Answers to Bearer requests aren't signed.
 
-Each token has a kind. `findgood tokens add` makes `app` tokens (`--kind device` for one that must sign); pairing makes
-`device` tokens (an app pairing may ask for `app`, and then never gets `mirror`). A token made before kinds existed has
-none and counts as `device`: an outside tool that used such a token as Bearer needs a new `app` token.
+Each token has a kind. `findgood tokens add` makes `app` tokens (`--kind device` for one that must sign). A pairing
+makes the kind its code was made for: Settings › Home base › Add a Device asks ("This is another Mac with FindGood" makes
+a `device` code, "This is an app: CutGood, PilotGood, an agent" an `app` code), and so does `findgood pair-code --for
+mac|app`. The base takes the kind from the code, never from the request; an `app` token never gets `mirror`. A token made
+before kinds existed has none and counts as `device`: an outside tool that used such a token as Bearer needs a new `app`
+token. Such a token is also marked `legacy` (`findgood tokens list` says so): it was made before signed requests, when a
+Mac's pass crossed the network as it was, so `intake` calls with it (intake, trip uploads) are refused with
+`403 legacy_pass` ("Pair this Mac again: its pass is from before FindGood stopped sending it.") and the base signs no
+receipt with it, until that Mac is paired again.
 
 **CutGood** (and PilotGood, agents) use an `app` token with Bearer until they adopt signing; send it only over Tailscale
 or on the base itself (it crosses the network in plain HTTP). Signing is a few lines (below) and then the token never
@@ -65,15 +71,20 @@ findgood tokens add --name "CutGood on the Air" --scopes read,preview,original [
 findgood tokens list
 findgood tokens revoke <id or name>
 findgood tokens rebind <id or name> [--location loc_…] [--device dev_…|any]
-findgood pair-code --scopes read,preview --name "iPad"     # 6 digits, 10 minutes, one use
+findgood pair-code --for app --scopes read,preview --name "CutGood"   # 6 digits, 10 minutes, one use; --for mac|app
 ```
 
 A device without a token pairs with a code shown on the base ([Pairing](#pairing), below): the code and the new token
-never cross the network. A code works once. Ten wrong codes in a row cancel every waiting code. `scopes` is what the
+never cross the network. A code works once. Wrong codes never cancel a waiting code (a stranger on the LAN can't kill
+the one Simon just made): each address gets five, then waits longer after each (5 s, 10 s, 20 s … up to five minutes,
+`429`), right codes included, and past 30 wrong codes in a minute from everywhere every address waits out the minute.
+Only the base itself cancels codes (Settings › Home base, or `findgood` with the tokens file). `scopes` is what the
 device asks for: it gets those the code allows. Asking for nothing in particular gets everything the code allows
-**except `mirror`**, which only a device that names it gets: Settings › Home base › Add a Device makes codes that allow
-`mirror`, FindGood on a Mac asks for it, and an app like CutGood pairing with the same code doesn't (an `app` pairing
-never gets it). `baseId` is the base's own id: keep it, and trust no other base with the token.
+**except `mirror`**, which only a device that names it gets, and only with a code made for a Mac: Add a Device's code
+for a Mac allows `mirror` and FindGood on a Mac asks for it; a code for an app never gives it. `kind` in the request is
+what the device says it is: a request that says another kind than the code was made for is refused (`403 wrong_kind`,
+in plain words) without using the code up, and without it the token is the code's kind. `baseId` is the base's own id:
+keep it, and trust no other base with the token.
 
 A token speaks for one Mac and one mirror drive: the first journal it sends binds it to that batch's `deviceId`, and the
 first naming a drive binds it to that `locationId` (`findgood tokens list` shows both). `findgood tokens rebind` moves or
@@ -100,23 +111,33 @@ X-Content-SHA256: <64 hex: SHA-256 of the body; of no bytes when there is none>
 ```
 
 - K = SHA-256 of the token's text (32 bytes): the base keeps exactly that, the device works it out.
-- `sig` = hex HMAC-SHA256(K, `METHOD` `\n` `path+query` `\n` `ts` `\n` `nonce` `\n` `body SHA-256 hex`), UTF-8, where
-  `path+query` is the request target exactly as sent on the request line (percent-encoded, `?query` included).
+- `sig` = hex HMAC-SHA256(K, `METHOD` `\n` `path+query` `\n` `ts` `\n` `nonce` `\n` `body SHA-256 hex` `\n` `signed
+  headers`), UTF-8, where `path+query` is the request target exactly as sent on the request line (percent-encoded,
+  `?query` included).
+- The signed headers are every header the base acts on, in one fixed form: a line `content-type:<value>`, a line
+  `range:<value>` (each with an empty value when the header isn't sent), then a line `x-findgood-…:<value>` for every
+  `X-FindGood-*` header sent, sorted by name; names lowercased, values with the spaces and tabs around them taken off,
+  the lines joined with `\n`. So a request carrying an `X-FindGood-*` header it didn't sign, or with its `Range` or
+  `Content-Type` changed on the way, never checks (401). Send a `Content-Type` with every body (FindGood's clients send
+  `application/octet-stream` when there is no other), or the HTTP library may add one after you signed.
 - `id` is the token's id (`tok_…`): pairing returns it, `findgood tokens add` prints it, and `POST /v1/hello` says it.
 - A trip chunk (`PUT /v1/uploads/{id}/chunks/{n}`) signs its `X-Chunk-SHA256` (already checked against the bytes), so it
   needs no `X-Content-SHA256`.
 - The base checks the signature as soon as the head arrives: a token it doesn't know, a `ts` more than 5 minutes off
   its clock (`clock_skew`), a wrong `sig`, or a nonce it has taken in the last 10 minutes (`replayed`) is a 401 before
   any body is read. Then the body must match the declared SHA-256 (422). A body sent without `X-Content-SHA256` is 400.
-- Nonces are remembered in memory: a base that restarts forgets them, so a request captured in the 5 minutes before a
-  restart could be taken once more after it.
+- Nonces are remembered on disk beside the tokens file (`vault-tokens.json.nonces`, yours alone), so a request captured
+  on the way is refused after the base restarts too, and by another server sharing the tokens (the app's base and
+  `findgood serve`). The file stays bounded: a nonce is forgotten 10 minutes after its `ts`, and past 50,000 the oldest
+  are forgotten and a request signed at or before them is refused as `replayed` too (it can't be checked).
 
 ```
 ts=$(date +%s); nonce=$(openssl rand -hex 32); body='{"text":"wing"}'
 bh=$(printf %s "$body" | shasum -a 256 | cut -c1-64)
 K=$(printf %s "$T" | shasum -a 256 | cut -c1-64)
-sig=$(printf 'POST\n/v1/search\n%s\n%s\n%s' "$ts" "$nonce" "$bh" | openssl dgst -sha256 -mac HMAC -macopt hexkey:$K | awk '{print $NF}')
-curl -s $B/v1/search -H "Authorization: FindGood-HMAC id=$ID, ts=$ts, nonce=$nonce, sig=$sig" -H "X-Content-SHA256: $bh" -d "$body"
+sig=$(printf 'POST\n/v1/search\n%s\n%s\n%s\ncontent-type:application/json\nrange:' "$ts" "$nonce" "$bh" | openssl dgst -sha256 -mac HMAC -macopt hexkey:$K | awk '{print $NF}')
+curl -s $B/v1/search -H "Authorization: FindGood-HMAC id=$ID, ts=$ts, nonce=$nonce, sig=$sig" -H "X-Content-SHA256: $bh" \
+  -H "Content-Type: application/json" -d "$body"
 ```
 
 No FindGood client follows an HTTP redirect from a base: the 3xx is an error in plain words, and nothing is sent where it
@@ -394,31 +415,56 @@ the trip uploads' `HTTPUploadEndpoint`, `findgood mcp` with `FINDGOOD_URL`, the 
 
 1. **Never send the token.** After pairing, every request is [signed](#signed-requests) with K = SHA-256(token). A relay
    or impostor that sees a request learns neither the token nor K, so it can't sign a request or a receipt of its own;
-   it can't change a request (the signature covers method, path, query and body) or send it again (time and nonce).
-2. **Never follow a redirect.** Every vault session's task refuses redirects, and a 3xx, or an answer from another
+   it can't change a request (the signature covers method, path, query, body and the headers the base acts on) or send
+   it again (time and nonce).
+2. **Take only the base's own answers.** The base signs every answer to a signed request ([below](#signed-answers)), and
+   the clients take no answer it didn't sign for that very request: the change feed, export jobs and their files,
+   resolve, upload status and receipts, downloads and every other call. An answer made up or changed on the way is
+   refused with `not_your_base` in FindGood's own words, never the answer's, and nothing of it is kept (a download's
+   bytes from it are thrown away).
+3. **Never follow a redirect.** Every vault session's task refuses redirects, and a 3xx, or an answer from another
    address than asked, is `not_your_base` in plain words with nothing more sent. (Round 3's F1: an impostor redirected
    the hello to the real base, was taken as proved, and then got the bearer token.)
-3. **Pin the base.** At pairing the base says its `baseId`; the app keeps it with the address (`PairedBase.baseId`), and
+4. **Pin the base.** At pairing the base says its `baseId`; the app keeps it with the address (`PairedBase.baseId`), and
    a Mac already paired refuses to pair with a base that has another id (Forget first, to set up a new base). A pairing
    from before ids is pinned to the id of the first good hello.
-4. **Prove it before anything goes out.** To a base not proved in the last two minutes on this network path (an
+5. **Prove it before anything goes out.** To a base not proved in the last two minutes on this network path (an
    `NWPathMonitor` change forgets every proof), or since a call that couldn't get through, was redirected or was refused,
    the client sends `POST /v1/hello` with a fresh nonce, and checks the `proof` with K and the `baseId` against the pinned
    one. On a mismatch it stops with `not_your_base`, in plain words, having sent nothing else. Trip uploads wait and try
    again (the trip stays queued). A refusal nothing proves (a 401 to the hello, or to a call) says "Couldn't confirm this
    is your home base. Check you're on your home network or Tailscale." and never tells Simon to pair again (pairing
    through an impostor would pin it).
-5. **Count only signed receipts.** `ClearanceBook.add(_:key:)` keeps a receipt only when its `signature` checks with the
+6. **Count only signed receipts.** `ClearanceBook.add(_:key:)` keeps a receipt only when its `signature` checks with the
    uploading token's K (`UploadEndpoint.receiptKey`), and what it keeps on disk it seals with this Mac's own key (in the
    Keychain), reading back at launch only what that seal checks. Neither a device echoing the app's own hashes back nor a
    file dropped into the receipts folder can make Safe to clear appear.
-6. **Warn about the address.** Pairing with an address that is neither on a private network (10/8, 172.16/12,
+7. **Warn about the address.** Pairing with an address that is neither on a private network (10/8, 172.16/12,
    192.168/16, fc00::/7, a `.local` or one-word name), link-local (169.254/16, fe80::/10), this Mac, nor Tailscale
    (100.64/10, `fd7a:115c:a1e0::/48`, `*.ts.net`) shows a warning under the connection (`VaultTrust.addressWarning`).
 
-What it doesn't do: encrypt. Footage crosses the network in plain HTTP (a relay can read it, though not change it or
-make the base's receipts); away from home, use the base's Tailscale address (encrypted by Tailscale). An `app` token
-sent as Bearer crosses as it is, so keep those to Tailscale or the base itself.
+What it doesn't do: encrypt. Footage and answers cross the network in plain HTTP, so anything in the path can read
+them. FindGood's own clients notice a change (requests and answers are both signed, so a changed one is refused), but a
+relay can still read everything, and can keep a request from arriving. Away from home, use the base's Tailscale address
+(encrypted by Tailscale). An `app` token sent as Bearer crosses as it is and its answers aren't signed, so keep those to
+Tailscale or the base itself.
+
+### Signed answers
+
+```
+X-FindGood-Answer: ts=<unix seconds>, sig=<64 hex>
+```
+
+- `sig` = hex HMAC-SHA256(K, `findgood-answer-v1` `\n` the request's nonce `\n` `ts` `\n` status `\n` SHA-256 of the
+  answer's body `\n` `content-range:<value>`), K the key of the token that signed the request, the `Content-Range` value
+  empty when there is none.
+- Every answer to a request whose signature checked carries one, refusals included (no scope, `clock_skew`,
+  `replayed`, a body that isn't the one signed, a drive that's full), so their words can be shown. An answer to an
+  unsigned request (Bearer, no token) or to a signature that doesn't check carries none.
+- A file's body is the bytes this answer sends: a Range answer (206) is signed over that part's own bytes and its
+  `Content-Range`. A whole export is signed with the SHA-256 its job worked out, a whole original with the one the base
+  already knows; anything else is read once to sign it (and kept while the file stays the same), so a large file the
+  base has no hash for yet can take a while to start.
 
 ## Pairing
 
@@ -426,10 +472,11 @@ The code and the new token never cross the network (`VaultPairing`). With C = SH
 exactly that for a waiting code):
 
 1. The device sends `POST /v1/pair {nonce, codeProof, deviceName?, scopes?, kind?}`: `nonce` 64 hex from 32 random
-   bytes, `kind` `device` (default) or `app`, and `codeProof` = hex HMAC-SHA256(C, `findgood-pair-v2 request` `\n` nonce
-   `\n` kind `\n` scopes `\n` deviceName), where scopes is the sorted list joined by commas, or `*` when not given.
-2. The base finds the waiting code whose C makes that proof (a wrong one counts toward the ten that cancel every code:
-   `403`, then `429`), makes the token, and answers `201 {tokenId, name, scopes, kind, base, baseId, nonce, sealedToken,
+   bytes, `kind` what the device is (`device` or `app`; left out, the code decides), and `codeProof` = hex
+   HMAC-SHA256(C, `findgood-pair-v2 request` `\n` nonce `\n` kind (`device` when left out) `\n` scopes `\n` deviceName),
+   where scopes is the sorted list joined by commas, or `*` when not given.
+2. The base finds the waiting code whose C makes that proof (a wrong one is `403`, and slows that address down: `429`,
+   never cancelling a code), makes the token, and answers `201 {tokenId, name, scopes, kind, base, baseId, nonce, sealedToken,
    proof}`. With the transcript T = `findgood-pair-v2` `\n` device nonce `\n` base nonce `\n` baseId `\n` tokenId `\n`
    kind `\n` scopes `\n` name `\n` base, and two keys from HKDF-SHA256(C, salt: device nonce + base nonce as text,
    info `findgood-pair-v2 seal` / `findgood-pair-v2 proof`, 32 bytes): `sealedToken` is base64 of AES-GCM's combined
@@ -440,6 +487,10 @@ exactly that for a waiting code):
    on your home network or Tailscale."
 
 A request carrying `code` itself (an older FindGood) is refused (400) without using the code.
+
+A refused pairing can't be signed (the device and the base share nothing yet), so FindGood's client shows its own words
+for it, chosen by the status and `error` code (a wrong code, a code for the other kind, too many tries), never the
+answer's `message`.
 
 **The weak point is the code.** Six digits are a million guesses: whoever records a pairing can try them all against
 the proof in about a second and open the token, and something sitting in the path *while Simon pairs* can answer as the

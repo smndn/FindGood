@@ -372,18 +372,19 @@ final class HTTPConnection: @unchecked Sendable {
         }
         // The gate knows how long the body will be (a signed request without one signs the empty body).
         request.bodyBytes = length
+        // From here a request whose signature checked has `answerKey`: every answer to it is signed, refusals too.
         if let refusal = server.gate(&request, route) {
-            answerOrRefuse(.error(refusal), bodyLength: length, keepAlive: keepAlive); return
+            answerOrRefuse(Self.signed(.error(refusal), for: request), bodyLength: length, keepAlive: keepAlive); return
         }
         guard length <= route.bodyLimit else {
-            refuse(.error(VaultError.tooLarge("That's \(length) bytes; \(path) takes at most \(route.bodyLimit).")), drain: length); return
+            refuse(Self.signed(.error(VaultError.tooLarge("That's \(length) bytes; \(path) takes at most \(route.bodyLimit).")), for: request), drain: length); return
         }
         // Room for it: a streamed body on the spool folder's drive, then whatever the route needs (its own drive).
         if route.streamsBody, length > 0, let full = options.space.refusal(length, at: options.spoolFolder) {
-            refuse(.error(full), drain: length); return
+            refuse(Self.signed(.error(full), for: request), drain: length); return
         }
         if let problem = route.beforeBody?(request) {
-            answerOrRefuse(.error(problem), bodyLength: length, keepAlive: keepAlive); return
+            answerOrRefuse(Self.signed(.error(problem), for: request), bodyLength: length, keepAlive: keepAlive); return
         }
         if length > 0, headers["expect"]?.lowercased() == "100-continue" {
             connection.send(content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), completion: .contentProcessed { _ in })
@@ -425,14 +426,20 @@ final class HTTPConnection: @unchecked Sendable {
         idle?.cancel()
         let handler = route.handler
         Task {
-            let response: HTTPResponse
+            var response: HTTPResponse
             if let problem = Self.bodyProblem(request) {
                 response = .error(problem)
             } else {
                 do { response = try await handler(request) } catch { response = .error(error) }
             }
+            response = Self.signed(response, for: request)
             self.queue.async { self.send(response, method: request.method, keepAlive: keepAlive && !self.peerDone, spooled: request.bodyFile) }
         }
+    }
+
+    /// `response` signed for `request` when its signature checked (`HTTPRequest.answerKey`); as it is otherwise.
+    static func signed(_ response: HTTPResponse, for request: HTTPRequest) -> HTTPResponse {
+        request.answerKey?.sign(response) ?? response
     }
 
     /// A signed request's body that isn't the one its head declared (and its signature covers): 422, and the handler never

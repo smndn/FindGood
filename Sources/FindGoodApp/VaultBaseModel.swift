@@ -44,6 +44,9 @@ struct PairingCode: Equatable {
     var expires: Date
     /// What the device it pairs may do (token scopes).
     var scopes: [String] = []
+    /// Who it's for, chosen when it was made: another Mac with FindGood (`device`) or an app (`app`). The base gives
+    /// the token this kind, whatever the device says.
+    var kind: VaultTokens.Kind = .device
     /// How long a code lasts.
     static let lasts: TimeInterval = VaultTokens.codeLifetime
 
@@ -79,7 +82,8 @@ enum BaseConnection: Equatable {
     func remove(client: String)
     /// Admin-only: moves a paired device's token to another mirror drive (or nil to pick the next drive it syncs with).
     func rebind(client: String, to locationId: String?)
-    func startPairing()
+    /// Shows a code for another Mac with FindGood (`device`) or for an app (`app`): the code decides the token's kind.
+    func startPairing(for kind: VaultTokens.Kind)
     func cancelPairing()
     func connect(code: String)
     func connect(accountBase: String)
@@ -197,7 +201,10 @@ enum VaultFixtures {
         model?.clients[i].driveId = locationId
         model?.clients[i].driveName = locationId.map { id in model?.mirrorDrives.first(where: { $0.id == id })?.name ?? id }
     }
-    func startPairing() { model?.pairing = PairingCode(code: "482913", expires: Date().addingTimeInterval(PairingCode.lasts)) }
+    func startPairing(for kind: VaultTokens.Kind) {
+        model?.pairing = PairingCode(code: "482913", expires: Date().addingTimeInterval(PairingCode.lasts),
+                                     scopes: VaultBaseLive.pairingScopes(for: kind).map(\.rawValue), kind: kind)
+    }
     func cancelPairing() { model?.pairing = nil }
     func connect(code: String) { model?.connection = .connected(name: GatherFixture.thisMac, route: "on this network") }
     func connect(accountBase: String) { model?.connection = .connected(name: GatherFixture.thisMac, route: "over Tailscale") }

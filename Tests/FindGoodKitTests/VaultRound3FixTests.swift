@@ -42,7 +42,7 @@ final class VaultRound3FixTests: XCTestCase {
         var settings = HomeBaseSettings(isOn: true, port: 0, listen: "local", libraryFolders: [library.root.path])
         let first = try await base.start(settings)
         let id1 = await base.service()?.configuration.baseLocationId
-        let code = try tokens.makePairCode(scopes: [.read, .intake])
+        let code = try tokens.makePairCode(scopes: [.read, .intake], kind: .device)
         let paired = try await VaultClient.pair(base: URL(string: "http://127.0.0.1:\(first.port ?? 0)")!, code: code, deviceName: "Laptop")
         XCTAssertEqual(paired.baseId, id1)
 

@@ -29,6 +29,9 @@ public struct HTTPRequest: @unchecked Sendable {
     /// Set when the request was signed: the SHA-256 (hex) its head declared for the body, which the body must match
     /// (checked once it's read, before the handler runs).
     public var expectedBodySHA256: String?
+    /// Set once the request's signature checked (even if it was refused after that): the base signs every answer to it
+    /// with this (`VaultAnswerKey`).
+    public var answerKey: VaultAnswerKey?
 
     public init(method: String, path: String, query: [String: String] = [:], headers: [String: String] = [:], body: Data = Data(),
                 bodyFile: URL? = nil, bodySHA256: String? = nil, bodyBytes: Int64 = 0, remote: String? = nil) {
@@ -80,6 +83,9 @@ public struct HTTPResponse: Sendable {
     public var body: Body
     /// Called once the whole response body has been handed to the network cleanly (never on error or early close).
     public var onSent: (@Sendable () -> Void)?
+    /// The SHA-256 (hex) of exactly the bytes a `.file` body sends (a part's own, for a Range answer), when known: what
+    /// the base signs the answer over (`VaultAnswerKey`).
+    public var bodySHA256: String?
 
     public init(status: Int, headers: [(String, String)] = [], body: Body = .none, onSent: (@Sendable () -> Void)? = nil) {
         self.status = status; self.headers = headers; self.body = body; self.onSent = onSent

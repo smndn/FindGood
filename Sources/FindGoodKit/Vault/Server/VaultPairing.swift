@@ -6,7 +6,8 @@ import CryptoKit
 ///
 /// 1. The device sends `{nonce, codeProof, deviceName, scopes, kind}` with `codeProof` = HMAC-SHA256(C, the request
 ///    line: `findgood-pair-v2 request \n nonce \n kind \n scopes \n deviceName`). Not the code.
-/// 2. The base finds the waiting code whose C makes that proof (ten wrong ones cancel every code), makes the token, and
+/// 2. The base finds the waiting code whose C makes that proof (wrong ones slow that address down, never cancel a code:
+///    `VaultTokens.PairingThrottle`), makes the token of the kind the code was made for, and
 ///    answers with its own `nonce`, the token **sealed** with AES-GCM under a key from HKDF-SHA256(C, salt: both nonces),
 ///    and a `proof` (HMAC with a second key from the same HKDF) over the transcript: both nonces, the base's id, the
 ///    token's id, kind, scopes and name, the base's name. The transcript is also the seal's authenticated data.
@@ -76,6 +77,24 @@ public enum VaultPairing {
     /// When a pairing's answer can't be proved.
     static let unproved = VaultError(status: 421, code: "not_your_base",
                                      message: "Couldn't confirm this is your home base. Check you're on your home network or Tailscale.")
+
+    /// A pairing refused, in FindGood's own words. Nothing is shared with the base yet, so nothing proves who refused:
+    /// the words are chosen by the answer's status and code, never taken from it (a relay's text never reaches the page
+    /// as the base's). `asked`: the kind this device said it is.
+    static func refusal(status: Int, code: String?, asked: VaultTokens.Kind?) -> VaultError {
+        switch (status, code) {
+        case (403, "wrong_kind"):
+            return VaultTokens.wrongKind(code: asked == .app ? .device : .app)
+        case (403, _):
+            return .forbidden("That code doesn't work. Make a new one on the base.")
+        case (429, _):
+            return .tooMany("Too many wrong codes were tried from here. Wait a minute, check the code on the base, and try again.")
+        case (400, _):
+            return .badRequest("The home base didn't understand this Mac's pairing: update FindGood on both, then try again.")
+        default:
+            return VaultError(status: status, code: "pair_refused", message: "The home base didn't pair this Mac (HTTP \(status)). Make a new code on the base and try again.")
+        }
+    }
 }
 
 /// `POST /v1/pair`: the device's half (`VaultPairing`). The code itself is never sent.
@@ -88,7 +107,10 @@ public struct VaultPairRequest: Codable, Equatable, Sendable {
     /// The scopes the device wants (`VaultTokens.granted`): nil takes what the code allows, but never `mirror`, which
     /// only a device that asks for it by name gets.
     public var scopes: [VaultScope]?
-    /// `device` (FindGood on a Mac: every request signed) or `app` (may also send its token as Bearer). Default `device`.
+    /// What the device says it is: `device` (FindGood on a Mac: every request signed) or `app` (may also send its token
+    /// as Bearer). The base never takes the kind from here: the token is the kind the code was made for, and a request
+    /// that says another is refused (`wrong_kind`). Nil: whatever the code was made for. (`codeProof` covers it as
+    /// `device` when nil.)
     public var kind: VaultTokens.Kind?
     public init(nonce: String, codeProof: String, deviceName: String? = nil, scopes: [VaultScope]? = nil, kind: VaultTokens.Kind? = nil) {
         self.nonce = nonce; self.codeProof = codeProof; self.deviceName = deviceName; self.scopes = scopes; self.kind = kind

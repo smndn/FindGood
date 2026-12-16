@@ -29,9 +29,10 @@ enum VaultCommands {
           id (any: the next one it sends a journal for).
           Scopes: read, preview, original, intake, suggest, mirror, admin. The token is shown once; only its hash is kept.
           mirror (a FindGood Mac syncing its mirror drive: it decides ratings, reviews and tags) is for Simon's own Macs.
-      findgood pair-code [--scopes read,preview] [--name "iPad"]
-          A 6-digit code, good for 10 minutes and one use, that a device trades for a token (POST /v1/pair).
-          A code with mirror gives it only to a device that asks for it (FindGood on a Mac), never to an app.
+      findgood pair-code --for mac|app [--scopes read,preview] [--name "iPad"]
+          A 6-digit code, good for 10 minutes and one use, that a device trades for a token (POST /v1/pair). The code
+          decides the token's kind: --for mac (another Mac with FindGood: a device token that signs, and mirror when
+          the scopes include it and the Mac asks) or --for app (CutGood, PilotGood, an agent: an app token, never mirror).
     """
 
     static func run(_ command: String, _ arguments: [String]) async -> Int32 {
@@ -144,7 +145,8 @@ enum VaultCommands {
                         print("\(token.id)  \(token.name)  \(token.effectiveKind.rawValue)  [\(token.scopes.map(\.rawValue).joined(separator: ","))]  made \(formatter.string(from: token.created))"
                               + (token.lastUsed.map { "  last used \(formatter.string(from: $0))" } ?? "")
                               + (token.locationId.map { "  drive \($0)" } ?? "")
-                              + (token.deviceId.map { "  Mac \($0)" } ?? ""))
+                              + (token.deviceId.map { "  Mac \($0)" } ?? "")
+                              + (token.isLegacy ? "  legacy: from before signing, can't send trips in; pair that Mac again" : ""))
                     }
                 case "revoke":
                     guard let which = args.first else { return fail(command, "Say which token: its id or name.") }
@@ -172,9 +174,16 @@ enum VaultCommands {
                 guard let scopes = VaultScope.parse(option("--scopes") ?? "read,preview") else {
                     return fail(command, "Scopes are read, preview, original, intake, suggest, mirror and admin, with commas between.")
                 }
-                let code = try tokens.makePairCode(name: option("--name") ?? "Paired device", scopes: scopes)
+                let kind: VaultTokens.Kind
+                switch option("--for")?.lowercased() {
+                case "mac": kind = .device
+                case "app": kind = .app
+                default: return fail(command, "Say who the code is for: --for mac (another Mac with FindGood) or --for app (CutGood, PilotGood, an agent).")
+                }
+                let code = try tokens.makePairCode(name: option("--name") ?? "Paired device", scopes: scopes, kind: kind)
+                let given = kind == .app ? scopes.filter { $0 != .mirror } : scopes
                 print("\(code.prefix(3)) \(code.suffix(3))")
-                print("Good for 10 minutes, once, for: \(scopes.map(\.rawValue).joined(separator: ", ")).")
+                print("Good for 10 minutes, once, for \(kind == .app ? "an app" : "a Mac with FindGood"): \(given.map(\.rawValue).joined(separator: ", ")).")
                 return 0
 
             default:

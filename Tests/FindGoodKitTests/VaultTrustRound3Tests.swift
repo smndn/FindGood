@@ -67,7 +67,7 @@ final class VaultTrustRound3Tests: XCTestCase {
 
     /// A FindGood Mac's pass, the way the app gets one: a code made on the base, traded through the pairing call.
     func pairedMac(base: URL, tokens: VaultTokens) async throws -> VaultPairResult {
-        let code = try tokens.makePairCode(scopes: [.read, .preview, .original, .intake, .suggest, .mirror])
+        let code = try tokens.makePairCode(scopes: [.read, .preview, .original, .intake, .suggest, .mirror], kind: .device)
         return try await VaultClient.pair(base: base, code: code, deviceName: "Laptop",
                                           scopes: [.read, .preview, .original, .intake, .suggest, .mirror], session: session)
     }
@@ -96,7 +96,7 @@ final class VaultTrustRound3Tests: XCTestCase {
     }
 
     /// Sends `request` on to `base` as it came (its method, path, query, headers and body, or `body` instead), and answers
-    /// with what the base said.
+    /// with what the base said, its headers included (a faithful relay: the base's signed answer goes back as it was).
     static func forward(_ request: HTTPRequest, to base: URL, body: Data? = nil, headers extra: [String: String] = [:]) async throws -> HTTPResponse {
         var components = URLComponents(url: base, resolvingAgainstBaseURL: false)!
         components.path = request.path
@@ -111,8 +111,13 @@ final class VaultTrustRound3Tests: XCTestCase {
         let relay = URLSession(configuration: .ephemeral)
         let (data, response) = request.method == "GET" ? try await relay.data(for: out) : try await relay.upload(for: out, from: payload)
         let http = response as! HTTPURLResponse
-        return HTTPResponse(status: http.statusCode, headers: [("Content-Type", http.value(forHTTPHeaderField: "Content-Type") ?? "application/json")],
-                            body: .data(data))
+        var headers: [(String, String)] = []
+        for (name, value) in http.allHeaderFields {
+            guard let name = name as? String, let value = value as? String,
+                  !["content-length", "connection", "keep-alive", "transfer-encoding"].contains(name.lowercased()) else { continue }
+            headers.append((name, value))
+        }
+        return HTTPResponse(status: http.statusCode, headers: headers, body: .data(data))
     }
 
     func createRequest(_ id: String, bytes: Data, batch: String = "bat_one", destination: String = "MAY-26/X/iPhone/IMG_1.MOV") -> UploadCreateRequest {
@@ -278,7 +283,7 @@ final class VaultTrustRound3Tests: XCTestCase {
         let (_, realBase, tokens) = try await makeBase()
         let seen = Seen()
         let relay = try await impostor(seen) { request in try await Self.forward(request, to: realBase) }
-        let code = try tokens.makePairCode(scopes: [.read, .intake])
+        let code = try tokens.makePairCode(scopes: [.read, .intake], kind: .device)
         let paired = try await VaultClient.pair(base: relay, code: code, deviceName: "Laptop", session: session)
         XCTAssertEqual(paired.baseId, Self.baseId)
         let sent = try XCTUnwrap(seen.all.first { $0.path == "/v1/pair" })
@@ -360,9 +365,9 @@ final class VaultTrustRound3Tests: XCTestCase {
     }
 
     /// The book seals what it keeps with its own key (the app's is in the Keychain): another key reads nothing back, a
-    /// sealed receipt changed on disk doesn't count, and a bare receipt from before the seal is taken in only when this
-    /// Mac's pass signed it (then sealed).
-    func testTheBookKeepsReceiptsOnlyUnderItsOwnSealAndTakesInOldOnesThePassSigned() throws {
+    /// sealed receipt changed on disk doesn't count, and a bare receipt from before the seal is never taken in, even when
+    /// this Mac's pass signed it (round 4, M2: that pass is from before signing, so anyone who saw it could have).
+    func testTheBookKeepsReceiptsOnlyUnderItsOwnSealAndNeverTakesInBareOnes() throws {
         let folder = root.appendingPathComponent("receipts", isDirectory: true)
         let bookKey = Data(repeating: 1, count: 32), otherBookKey = Data(repeating: 2, count: 32)
         let pass = VaultTrust.key(token: "fgt_laptop")
@@ -382,13 +387,12 @@ final class VaultTrustRound3Tests: XCTestCase {
         try Data(edited.utf8).write(to: file)
         XCTAssertNil(ClearanceBook(folder: folder, key: bookKey).receipt(batchId: "bat_kept"), "an edited receipt counted")
 
-        // From before the seal: a bare receipt the pass signed is taken in (and sealed); one it didn't sign isn't.
+        // From before the seal: a bare receipt isn't taken in, whoever signed it.
         try IngestWire.encoder.encode(receipt("bat_old").signed(key: pass)).write(to: folder.appendingPathComponent("bat_old.json"))
         try IngestWire.encoder.encode(receipt("bat_stray").signed(key: VaultTrust.key(token: "fgt_other"))).write(to: folder.appendingPathComponent("bat_stray.json"))
-        let adopting = ClearanceBook(folder: folder, key: bookKey, adopting: [pass])
-        XCTAssertNotNil(adopting.receipt(batchId: "bat_old"))
-        XCTAssertNil(adopting.receipt(batchId: "bat_stray"))
-        XCTAssertNotNil(ClearanceBook(folder: folder, key: bookKey).receipt(batchId: "bat_old"), "taken in, then sealed")
+        let book = ClearanceBook(folder: folder, key: bookKey)
+        XCTAssertNil(book.receipt(batchId: "bat_old"), "a bare receipt signed with a pass from before signing counted")
+        XCTAssertNil(book.receipt(batchId: "bat_stray"))
     }
 
     // MARK: Signed requests on the base
@@ -494,9 +498,9 @@ final class VaultTrustRound3Tests: XCTestCase {
         XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
     }
 
-    /// Ten wrong codes still cancel every waiting code, and a pairing request carrying the code itself (an older
-    /// FindGood) is refused without using it up.
-    func testPairingKeepsTheLockOutAndRefusesTheCodeInTheClear() async throws {
+    /// Wrong codes slow their sender down and never cancel the waiting code (round 4, L3), and a pairing request
+    /// carrying the code itself (an older FindGood) is refused without using it up.
+    func testPairingSlowsWrongCodesAndRefusesTheCodeInTheClear() async throws {
         let (_, realBase, tokens) = try await makeBase()
         let code = try tokens.makePairCode(scopes: [.read])
         var old = URLRequest(url: realBase.appendingPathComponent("v1/pair"))
@@ -507,16 +511,18 @@ final class VaultTrustRound3Tests: XCTestCase {
 
         let wrong = code == "000000" ? "000001" : "000000"
         var statuses: [Int] = []
-        for _ in 0..<VaultTokens.maxWrongCodes {
+        for _ in 0..<(VaultTokens.PairingThrottle.freeTries + 2) {
             do { _ = try await VaultClient.pair(base: realBase, code: wrong, deviceName: "Laptop", session: session) } catch let error as VaultError {
                 statuses.append(error.status)
             }
         }
-        XCTAssertEqual(statuses, Array(repeating: 403, count: VaultTokens.maxWrongCodes - 1) + [429])
+        XCTAssertEqual(statuses, Array(repeating: 403, count: VaultTokens.PairingThrottle.freeTries) + [429, 429])
+        // From here (waiting), even the right code waits; the code itself was never cancelled.
         do {
             _ = try await VaultClient.pair(base: realBase, code: code, deviceName: "Laptop", session: session)
-            XCTFail("a code still worked after ten wrong ones")
-        } catch let error as VaultError { XCTAssertEqual(error.status, 403) }
+            XCTFail("a code was tried from an address that has to wait")
+        } catch let error as VaultError { XCTAssertEqual(error.status, 429) }
+        XCTAssertNoThrow(try tokens.pair(code: code, deviceName: "Laptop"), "the waiting code was cancelled")
     }
 
     // MARK: F14: a proof holds on the network it was made on
