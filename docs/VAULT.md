@@ -307,6 +307,7 @@ address off the local network, link-local and the tailnet shows a warning under 
 | `POST /v1/journal` | A mirror's journal entries (scope `mirror`; `journalId` required) |
 | `POST /v1/uploads`, `PUT /v1/uploads/{id}/chunks/{n}`, `POST /v1/uploads/{id}/finish`, `GET /v1/uploads/{id}` | Resumable trip upload → `ArrivalReceipt` |
 | `GET /v1/jobs/{id}` | Job state |
+| `GET /v1/jobs/{id}/result` | The export, Range supported, as often as asked; kept a day after it was made, then 410 "expired" (never removed for being read) |
 | `POST /mcp` | MCP over streamable HTTP; `findgood mcp` gives the same over stdio |
 
 MCP tools (small results unless asked): `findgood_search`, `findgood_clip`, `findgood_sheet`, `findgood_transcript`,

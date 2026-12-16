@@ -106,6 +106,103 @@ final class VaultRound3FixTests: XCTestCase {
         held.release()
     }
 
+    // MARK: F3. Housekeeping deletes only what FindGood made
+
+    func testF3_HousekeepingLeavesWhatFindGoodNeverMade() throws {
+        let fm = FileManager.default
+        let state = root.appendingPathComponent("FolderSimonPicked", isDirectory: true)
+        let old = Date().addingTimeInterval(-10 * 24 * 3600)
+        func own(_ url: URL) throws {
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("Simon's own".utf8).write(to: url)
+            try fm.setAttributes([.modificationDate: old], ofItemAtPath: url.path)
+        }
+        // The reviewer's repro: a folder under uploads/ and one under jobs/ with no job.json.
+        let edit = state.appendingPathComponent("uploads/Bali edit/final.mov")
+        let notes = state.appendingPathComponent("jobs/invoices-2026/notes.txt")
+        // Look-alikes: a job_ folder that isn't a FindGood id, a spool name that isn't the server's, a body- with no uuid.
+        let lookalike = state.appendingPathComponent("jobs/job_mine/job.json")
+        let spoolish = state.appendingPathComponent("incoming-bodies/body-final.mov")
+        let mine = state.appendingPathComponent("incoming-bodies/Simon notes.txt")
+        for file in [edit, notes, lookalike, spoolish, mine] { try own(file) }
+        // A real FindGood job id whose job.json names another job.
+        let otherId = VaultID.make("job"), folderId = VaultID.make("job")
+        let job = VaultJob(id: otherId, kind: "export", clipId: nil, state: .done, created: old, finished: old)
+        let wrongName = state.appendingPathComponent("jobs/\(folderId)", isDirectory: true)
+        try fm.createDirectory(at: wrongName, withIntermediateDirectories: true)
+        try VaultJSON.encoder.encode(job).write(to: wrongName.appendingPathComponent("job.json"))
+        // Symlinks are never followed: a job folder and a spool that point at Simon's things.
+        let outside = root.appendingPathComponent("Elsewhere", isDirectory: true)
+        let linkedId = VaultID.make("job")
+        try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+        try VaultJSON.encoder.encode(VaultJob(id: linkedId, kind: "export", clipId: nil, state: .done, created: old, finished: old))
+            .write(to: outside.appendingPathComponent("job.json"))
+        try Data("keep".utf8).write(to: outside.appendingPathComponent("film.mov"))
+        try fm.createSymbolicLink(at: state.appendingPathComponent("jobs/\(linkedId)"), withDestinationURL: outside)
+        let target = outside.appendingPathComponent("film.mov")
+        let linkedSpool = state.appendingPathComponent("incoming-bodies/body-\(UUID().uuidString)")
+        try fm.createSymbolicLink(at: linkedSpool, withDestinationURL: target)
+
+        let report = HomeBaseHousekeeping.clean(stateFolder: state)
+        XCTAssertEqual(report.removedExports, [])
+        XCTAssertEqual(report.removedSpools, [])
+        for file in [edit, notes, lookalike, spoolish, mine, wrongName.appendingPathComponent("job.json"), target, outside.appendingPathComponent("job.json")] {
+            XCTAssertTrue(fm.fileExists(atPath: file.path), "\(file.path) was deleted")
+        }
+        // The server clearing its spools at start: its own files only.
+        let body = state.appendingPathComponent("incoming-bodies/body-\(UUID().uuidString)")
+        let intake = state.appendingPathComponent("incoming-bodies/intake-\(UUID().uuidString)")
+        for file in [body, intake] { try Data("x".utf8).write(to: file) }
+        HomeBaseHousekeeping.clearSpools(in: state.appendingPathComponent("incoming-bodies"))
+        XCTAssertFalse(fm.fileExists(atPath: body.path))
+        XCTAssertFalse(fm.fileExists(atPath: intake.path))
+        XCTAssertTrue(fm.fileExists(atPath: mine.path))
+        XCTAssertTrue(fm.fileExists(atPath: spoolish.path))
+        XCTAssertTrue(fm.fileExists(atPath: target.path), "a spool symlink's target was deleted")
+    }
+
+    // MARK: F4. Reading part of an export never deletes it; it expires after a day
+
+    func testF4_ARangeReadNeverDeletesTheExportAndAnExpiredOneSaysSo() async throws {
+        let library = Library(root: root.appendingPathComponent("BRoll", isDirectory: true))
+        try library.label(.broll, name: "B-roll")
+        let tokens = VaultTokens(url: root.appendingPathComponent("tokens.json"))
+        let state = root.appendingPathComponent("state", isDirectory: true)
+        let server = VaultServer(configuration: VaultServer.Configuration(libraries: [library], name: "Studio", version: "test", port: 0, listen: .local,
+                                                                          stateFolder: state, tokens: tokens))
+        let base = URL(string: "http://127.0.0.1:\(try await server.start())")!
+        servers.append(server)
+        let (secret, _) = try tokens.add(name: "CutGood", scopes: [.read, .original])
+        let job = server.service.jobs.start(kind: "export", clipId: nil, request: nil) { folder in
+            let file = folder.appendingPathComponent("clip 0.00-1.00 passthrough.mov")
+            try Data(repeating: 7, count: 100_000).write(to: file)
+            return (file, "video/quicktime", 1)
+        }
+        for _ in 0..<500 where server.service.jobs.job(job.id)?.state != .done { try await Task.sleep(for: .milliseconds(10)) }
+        let session = URLSession(configuration: .ephemeral)
+        func get(_ range: String?) async throws -> (Int, Data) {
+            var request = URLRequest(url: base.appendingPathComponent("v1/jobs/\(job.id)/result"))
+            request.setValue("Bearer \(secret)", forHTTPHeaderField: "Authorization")
+            if let range { request.setValue(range, forHTTPHeaderField: "Range") }
+            let (data, response) = try await session.data(for: request)
+            return ((response as? HTTPURLResponse)?.statusCode ?? 0, data)
+        }
+        let tail = try await get("bytes=99990-")
+        XCTAssertEqual(tail.0, 206)
+        try await Task.sleep(for: .milliseconds(300))
+        let whole = try await get(nil)
+        XCTAssertEqual(whole.0, 200, "the result was deleted after a 10-byte read of its end")
+        XCTAssertEqual(whole.1.count, 100_000)
+        let twice = try await get(nil)
+        XCTAssertEqual(twice.0, 200, "a second fetch of the whole result")
+
+        // A day later it has expired: 410 in plain words, not "isn't finished yet".
+        HomeBaseHousekeeping.clean(stateFolder: state, now: Date().addingTimeInterval(25 * 3600))
+        let gone = try await get(nil)
+        XCTAssertEqual(gone.0, 410)
+        XCTAssertTrue(String(decoding: gone.1, as: UTF8.self).contains("expired"), String(decoding: gone.1, as: UTF8.self))
+    }
+
     // MARK: F13. The status probe never makes a run say "already running"
 
     func testF13_ARunWaitsOutAStatusProbe() throws {

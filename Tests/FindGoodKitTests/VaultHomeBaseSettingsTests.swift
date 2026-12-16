@@ -173,15 +173,15 @@ final class VaultHomeBaseSettingsTests: XCTestCase {
         let oldDate = now.addingTimeInterval(-26 * 3600)
         let freshDate = now.addingTimeInterval(-1 * 3600)
 
-        let oldJobDir = state.appendingPathComponent("jobs/job_oldexportaaaaaaaaaaaaaaaa", isDirectory: true)
-        let freshJobDir = state.appendingPathComponent("jobs/job_freshexportaaaaaaaaaaaaaa", isDirectory: true)
+        let oldJobDir = state.appendingPathComponent("jobs/job_oldexportaaaaaaaaaaaaaaaaa", isDirectory: true)
+        let freshJobDir = state.appendingPathComponent("jobs/job_freshexportaaaaaaaaaaaaaaa", isDirectory: true)
         try FileManager.default.createDirectory(at: oldJobDir, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: freshJobDir, withIntermediateDirectories: true)
 
-        let oldJob = VaultJob(id: "job_oldexportaaaaaaaaaaaaaaaa", kind: "export", clipId: "fg1-a", state: .done, created: oldDate, finished: oldDate,
-                              result: VaultJob.Result(fileName: "old.mov", bytes: 4096, sha256: String(repeating: "a", count: 64), contentType: "video/quicktime", durationSec: 2, url: "/v1/jobs/job_oldexportaaaaaaaaaaaaaaaa/result"))
-        let freshJob = VaultJob(id: "job_freshexportaaaaaaaaaaaaaa", kind: "export", clipId: "fg1-b", state: .done, created: freshDate, finished: freshDate,
-                                result: VaultJob.Result(fileName: "fresh.mov", bytes: 4096, sha256: String(repeating: "b", count: 64), contentType: "video/quicktime", durationSec: 2, url: "/v1/jobs/job_freshexportaaaaaaaaaaaaaa/result"))
+        let oldJob = VaultJob(id: "job_oldexportaaaaaaaaaaaaaaaaa", kind: "export", clipId: "fg1-a", state: .done, created: oldDate, finished: oldDate,
+                              result: VaultJob.Result(fileName: "old.mov", bytes: 4096, sha256: String(repeating: "a", count: 64), contentType: "video/quicktime", durationSec: 2, url: "/v1/jobs/job_oldexportaaaaaaaaaaaaaaaaa/result"))
+        let freshJob = VaultJob(id: "job_freshexportaaaaaaaaaaaaaaa", kind: "export", clipId: "fg1-b", state: .done, created: freshDate, finished: freshDate,
+                                result: VaultJob.Result(fileName: "fresh.mov", bytes: 4096, sha256: String(repeating: "b", count: 64), contentType: "video/quicktime", durationSec: 2, url: "/v1/jobs/job_freshexportaaaaaaaaaaaaaaa/result"))
         try VaultJSON.encoder.encode(oldJob).write(to: oldJobDir.appendingPathComponent("job.json"))
         try Data(repeating: 1, count: 4096).write(to: oldJobDir.appendingPathComponent("old.mov"))
         try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: oldJobDir.path)
@@ -203,30 +203,29 @@ final class VaultHomeBaseSettingsTests: XCTestCase {
         let state = scratch.appendingPathComponent("HousekeepingState", isDirectory: true)
         let now = Date()
 
-        func makeJob(_ id: String, state jobState: VaultJob.State, ageSeconds: TimeInterval, downloaded: Bool = false, bytes: Int = 1024) throws -> URL {
+        var ids: [String: String] = [:]
+        func makeJob(_ name: String, state jobState: VaultJob.State, ageSeconds: TimeInterval, bytes: Int = 1024) throws -> URL {
+            let id = VaultID.make("job")
+            ids[id] = name
             let dir = state.appendingPathComponent("jobs/\(id)", isDirectory: true)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let at = now.addingTimeInterval(-ageSeconds)
             let job = VaultJob(id: id, kind: "export", clipId: "fg1-x", state: jobState, created: at, finished: jobState == .running ? nil : at)
             try VaultJSON.encoder.encode(job).write(to: dir.appendingPathComponent("job.json"))
             try Data(repeating: 5, count: bytes).write(to: dir.appendingPathComponent("clip.mov"))
-            if downloaded {
-                FileManager.default.createFile(atPath: dir.appendingPathComponent(HomeBaseHousekeeping.downloadedMarker).path, contents: Data())
-            }
             return dir
         }
 
-        let oldest = try makeJob("job_oldest", state: .done, ageSeconds: 72 * 3600)
-        let older = try makeJob("job_older", state: .done, ageSeconds: 30 * 3600)
-        let downloaded = try makeJob("job_downloaded", state: .done, ageSeconds: 600, downloaded: true)
-        let fresh = try makeJob("job_fresh", state: .done, ageSeconds: 3600)
-        let active = try makeJob("job_active", state: .running, ageSeconds: 48 * 3600)
+        let oldest = try makeJob("oldest", state: .done, ageSeconds: 72 * 3600)
+        let older = try makeJob("older", state: .done, ageSeconds: 30 * 3600)
+        let fresh = try makeJob("fresh", state: .done, ageSeconds: 3600)
+        let active = try makeJob("active", state: .running, ageSeconds: 48 * 3600)
 
         let bodiesDir = state.appendingPathComponent("incoming-bodies", isDirectory: true)
         try FileManager.default.createDirectory(at: bodiesDir, withIntermediateDirectories: true)
-        let oldestSpool = bodiesDir.appendingPathComponent("body-oldest")
-        let olderSpool = bodiesDir.appendingPathComponent("body-older")
-        let recentSpool = bodiesDir.appendingPathComponent("body-recent")
+        let oldestSpool = bodiesDir.appendingPathComponent("body-\(UUID().uuidString)")
+        let olderSpool = bodiesDir.appendingPathComponent("intake-\(UUID().uuidString)")
+        let recentSpool = bodiesDir.appendingPathComponent("body-\(UUID().uuidString)")
         try Data(repeating: 1, count: 2048).write(to: oldestSpool)
         try Data(repeating: 2, count: 2048).write(to: olderSpool)
         try Data(repeating: 3, count: 2048).write(to: recentSpool)
@@ -238,13 +237,12 @@ final class VaultHomeBaseSettingsTests: XCTestCase {
         XCTAssertGreaterThan(beforeBytes, 0)
 
         let report = HomeBaseHousekeeping.clean(stateFolder: state, now: now)
-        XCTAssertEqual(report.removedExports, ["job_oldest", "job_older", "job_downloaded"], "Expired and downloaded exports removed oldest first")
-        XCTAssertEqual(report.removedSpools, ["body-oldest", "body-older"], "Abandoned spools > 7 days removed oldest first")
+        XCTAssertEqual(report.removedExports.map { ids[$0] }, ["oldest", "older"], "Expired exports removed oldest first")
+        XCTAssertEqual(report.removedSpools, [oldestSpool.lastPathComponent, olderSpool.lastPathComponent], "Abandoned spools > 7 days removed oldest first")
         XCTAssertGreaterThan(report.bytesFreed, 0)
 
         XCTAssertFalse(FileManager.default.fileExists(atPath: oldest.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: older.path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: downloaded.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: fresh.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: active.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: oldestSpool.path))

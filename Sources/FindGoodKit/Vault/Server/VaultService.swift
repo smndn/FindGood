@@ -648,11 +648,11 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
         guard job.state == .done, let file = jobs.resultFile(id), let type = job.result?.contentType else {
             throw VaultError.conflict(job.state == .failed ? "That job failed: \(job.problem ?? "no reason given")." : "That job isn't finished yet.")
         }
+        // Results expire a day after they were made: say so, rather than "not finished" (which a client might wait on).
+        guard FileManager.default.fileExists(atPath: file.path) else {
+            throw VaultError(status: 410, code: "gone", message: "That export has expired (results are kept for a day). Ask for it again.")
+        }
         return (file, type)
-    }
-
-    func markJobDownloaded(_ id: String) {
-        jobs.markDownloaded(id)
     }
 
     // MARK: Writes the API allows

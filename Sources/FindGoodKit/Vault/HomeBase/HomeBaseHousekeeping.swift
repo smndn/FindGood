@@ -1,15 +1,16 @@
 import Foundation
 import Darwin
 
-/// Keeps the home base's state folder from growing without bound (export results and upload spools).
-/// Cleans up oldest items first and never touches active/in-flight export jobs or anything outside `stateFolder`.
+/// Keeps the home base's state folder from growing without bound (export results and upload spools). It only ever
+/// deletes what FindGood made, recognised by its own marks: `jobs/job_…` folders whose `job.json` names that job and
+/// says it is done or failed, and `incoming-bodies/body-<uuid>` / `intake-<uuid>` files. Everything else (a folder the
+/// state folder happened to hold, a symlink, a job still running) is left alone, and symlinks are never followed.
 public enum HomeBaseHousekeeping {
-    /// Finished export results older than this are removed (24 hours).
+    /// Finished export results older than this are removed (24 hours). Never sooner: a client may read a result in
+    /// parts (Range requests), resume, or fetch it twice.
     public static let defaultExportMaxAge: TimeInterval = 24 * 3600
     /// Abandoned upload spools older than this are removed (7 days).
     public static let defaultSpoolMaxAge: TimeInterval = 7 * 24 * 3600
-    /// Marker file written inside `jobs/<id>/` once a finished export result has been downloaded completely.
-    public static let downloadedMarker = ".downloaded"
 
     public struct Report: Equatable, Sendable {
         public var removedExports: [String] = []
@@ -23,8 +24,8 @@ public enum HomeBaseHousekeeping {
         }
     }
 
-    /// Cleans expired or already-downloaded export results (`jobs/`) and abandoned upload spools (`incoming-bodies/`,
-    /// `uploads/`) under `stateFolder`, removing oldest items first.
+    /// Cleans finished export results older than `exportMaxAge` (`jobs/`) and abandoned upload spools older than
+    /// `spoolMaxAge` (`incoming-bodies/`) under `stateFolder`, oldest first. Only FindGood's own items (see above).
     @discardableResult
     public static func clean(
         stateFolder: URL,
@@ -35,19 +36,14 @@ public enum HomeBaseHousekeeping {
         var report = Report()
         let fm = FileManager.default
 
-        // 1. Export results: remove once downloaded, or once older than exportMaxAge (24 h), oldest first.
+        // 1. Export results older than exportMaxAge (24 h), oldest first.
         let jobsDir = stateFolder.appendingPathComponent("jobs", isDirectory: true)
-        if let jobFolders = try? fm.contentsOfDirectory(at: jobsDir, includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey]) {
+        if isRealFolder(jobsDir), let jobFolders = try? fm.contentsOfDirectory(at: jobsDir, includingPropertiesForKeys: nil) {
             var candidates: [(url: URL, ageDate: Date)] = []
-            for dir in jobFolders where !dir.lastPathComponent.hasPrefix(".") {
-                let jobURL = dir.appendingPathComponent("job.json")
-                let job = (try? Data(contentsOf: jobURL)).flatMap { try? VaultJSON.decoder.decode(VaultJob.self, from: $0) }
-                if let job, job.state == .queued || job.state == .running { continue }
-                let downloaded = fm.fileExists(atPath: dir.appendingPathComponent(downloadedMarker).path)
-                let timestamp = job?.finished ?? job?.created ?? newestModificationDate(of: dir) ?? .distantPast
-                if downloaded || now.timeIntervalSince(timestamp) >= exportMaxAge {
-                    candidates.append((dir, timestamp))
-                }
+            for dir in jobFolders {
+                guard let job = ownJob(dir), job.state == .done || job.state == .failed else { continue }
+                let timestamp = job.finished ?? job.created
+                if now.timeIntervalSince(timestamp) >= exportMaxAge { candidates.append((dir, timestamp)) }
             }
             candidates.sort { a, b in
                 if a.ageDate != b.ageDate { return a.ageDate < b.ageDate }
@@ -62,17 +58,11 @@ public enum HomeBaseHousekeeping {
             }
         }
 
-        // 2. Abandoned upload spools: remove anything older than spoolMaxAge (7 days), oldest first.
+        // 2. Abandoned upload spools older than spoolMaxAge (7 days), oldest first.
         var spoolCandidates: [(url: URL, ageDate: Date)] = []
-        for sub in ["incoming-bodies", "uploads"] {
-            let dir = stateFolder.appendingPathComponent(sub, isDirectory: true)
-            guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey]) else { continue }
-            for item in items where !item.lastPathComponent.hasPrefix(".") {
-                let timestamp = newestModificationDate(of: item) ?? .distantPast
-                if now.timeIntervalSince(timestamp) >= spoolMaxAge {
-                    spoolCandidates.append((item, timestamp))
-                }
-            }
+        for item in ownSpools(in: stateFolder.appendingPathComponent("incoming-bodies", isDirectory: true)) {
+            let timestamp = item.modified
+            if now.timeIntervalSince(timestamp) >= spoolMaxAge { spoolCandidates.append((item.url, timestamp)) }
         }
         spoolCandidates.sort { a, b in
             if a.ageDate != b.ageDate { return a.ageDate < b.ageDate }
@@ -87,6 +77,52 @@ public enum HomeBaseHousekeeping {
         }
 
         return report
+    }
+
+    /// Removes every spool file FindGood's server made in `folder` (left by a run that stopped mid-upload), whatever
+    /// its age, and nothing else. The server calls it as it starts.
+    public static func clearSpools(in folder: URL) {
+        for item in ownSpools(in: folder) { try? FileManager.default.removeItem(at: item.url) }
+    }
+
+    /// `body-<uuid>` (a request body) or `intake-<uuid>` (a file taken out of a multipart body): the server's names.
+    static func isOwnSpoolName(_ name: String) -> Bool {
+        for prefix in ["body-", "intake-"] where name.hasPrefix(prefix) {
+            return UUID(uuidString: String(name.dropFirst(prefix.count))) != nil
+        }
+        return false
+    }
+
+    /// The spool files in `folder` (a real folder, not a symlink) with FindGood's names that are plain files.
+    private static func ownSpools(in folder: URL) -> [(url: URL, modified: Date)] {
+        guard isRealFolder(folder), let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return [] }
+        var out: [(URL, Date)] = []
+        for name in names where isOwnSpoolName(name) {
+            let url = folder.appendingPathComponent(name)
+            var info = stat()
+            guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { continue }
+            out.append((url, Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9)))
+        }
+        return out
+    }
+
+    /// The job `dir` holds when it is one of FindGood's: a real folder named `job_…` whose `job.json` (a plain file)
+    /// decodes and names this very job.
+    static func ownJob(_ dir: URL) -> VaultJob? {
+        let name = dir.lastPathComponent
+        guard VaultID.isValid(name, prefix: "job"), isRealFolder(dir) else { return nil }
+        let marker = dir.appendingPathComponent("job.json")
+        var info = stat()
+        guard lstat(marker.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              let job = (try? Data(contentsOf: marker)).flatMap({ try? VaultJSON.decoder.decode(VaultJob.self, from: $0) }),
+              job.id == name else { return nil }
+        return job
+    }
+
+    /// A directory itself (lstat), not a symlink to one.
+    private static func isRealFolder(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
     }
 
     /// Total bytes of regular files inside `url` (or `url` itself if it is a regular file). Never follows symlinks.
@@ -116,22 +152,5 @@ public enum HomeBaseHousekeeping {
             }
         }
         return total
-    }
-
-    private static func newestModificationDate(of url: URL) -> Date? {
-        var info = stat()
-        guard lstat(url.path, &info) == 0 else { return nil }
-        let mode = info.st_mode & S_IFMT
-        if mode == S_IFLNK { return nil }
-        var newest = Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1_000_000_000.0)
-        guard mode == S_IFDIR else { return newest }
-        if let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.contentModificationDateKey, .isSymbolicLinkKey]) {
-            while let item = enumerator.nextObject() as? URL {
-                guard let values = try? item.resourceValues(forKeys: [.contentModificationDateKey, .isSymbolicLinkKey]) else { continue }
-                if values.isSymbolicLink == true { enumerator.skipDescendants(); continue }
-                if let m = values.contentModificationDate, m > newest { newest = m }
-            }
-        }
-        return newest
     }
 }
