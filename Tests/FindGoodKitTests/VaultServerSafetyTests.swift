@@ -140,6 +140,18 @@ final class VaultCoreSafetyTests: XCTestCase {
 
     // MARK: M2: who may connect in `lan` mode
 
+    func testListenFilterReadsTheAddressBytes() {
+        let nearby = ["127.0.0.1", "127.5.6.7", "10.0.0.4", "192.168.1.20", "172.16.0.1", "172.31.255.255", "169.254.3.3", "100.64.0.1", "100.127.255.254",
+                      "::1", "fe80::1", "fe80::1%en0", "febf:ffff::1", "fc00::1", "fd12:3456::1", "fd7a:115c:a1e0::1", "fd7a:115c:a1e0:ab12::99",
+                      "::ffff:192.168.1.20"]
+        for address in nearby { XCTAssertTrue(HTTPServer.isNearby(address), address) }
+        let far = ["8.8.8.8", "172.32.0.1", "172.15.0.1", "100.128.0.1", "100.63.255.255", "11.0.0.1", "0.0.0.0", "255.255.255.255",
+                   // Not private: leading zeros dropped from the first group made these look like fc…/fd…/fe8… as text.
+                   "fc::1", "fd0::1", "fe8::1", "fd::1", "fe9:1::1", "fec0::1", "ff02::1", "2001:4860::1", "::", "::ffff:8.8.8.8",
+                   // Not addresses at all.
+                   "", "localhost", "10.0.0", "10.0.0.256", "10.999.0.1", "10.0.0.1.5", "1o.0.0.1", "fe80::zz", "fd7a::1::2"]
+        for address in far { XCTAssertFalse(HTTPServer.isNearby(address), address) }
+    }
 }
 
 /// The server's own safety, over real HTTP on 127.0.0.1 (an ephemeral port, stopped after each test).
