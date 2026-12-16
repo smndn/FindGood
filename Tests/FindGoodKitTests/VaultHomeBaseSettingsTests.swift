@@ -275,7 +275,9 @@ final class VaultHomeBaseSettingsTests: XCTestCase {
         try await base.start(reloaded)
         let active = await base.currentStateFolder()
         XCTAssertEqual(active, customState.standardizedFileURL)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: customState.appendingPathComponent("identity.json").path))
+        // The base's identity stays in the fixed folder (round 3, F2): choosing a folder never makes it a new base.
+        XCTAssertTrue(FileManager.default.fileExists(atPath: scratch.appendingPathComponent("DefaultState/identity.json").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: customState.appendingPathComponent("identity.json").path))
     }
 
     func testVaultInitRefusesInvalidMasterFolders() throws {

@@ -51,11 +51,14 @@ enum VaultCommands {
         do {
             switch command {
             case "serve":
+                // The fixed folder (settings, the base's identity); the base itself moves its work to the chosen
+                // "Base state folder", as the app does.
                 let state = option("--state").map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath, isDirectory: true) } ?? VaultServer.defaultStateFolder
+                let saved = HomeBaseSettings.load(from: state.appendingPathComponent("settings.json"))
                 var settings: HomeBaseSettings
                 if args.contains("--settings") {
                     args.removeAll { $0 == "--settings" }
-                    settings = HomeBaseSettings.load(from: state.appendingPathComponent("settings.json"))
+                    settings = saved
                     settings.isOn = true
                 } else {
                     let libraries = try libraries(options("--library"))
@@ -64,6 +67,7 @@ enum VaultCommands {
                     guard VaultServer.Configuration.Listen(rawValue: listen) != nil else { return fail(command, "--listen is local, lan or all.") }
                     settings = HomeBaseSettings(isOn: true, port: port, listen: listen, libraryFolders: libraries.map(\.root.path),
                                                 masterRoot: option("--master").map { ($0 as NSString).expandingTildeInPath }, driveRemote: option("--drive"))
+                    settings.stateFolder = saved.stateFolder
                 }
                 let base = HomeBase(stateFolder: state, tokens: tokens, name: option("--name") ?? Host.current().localizedName ?? "FindGood base")
                 let status = try await base.start(settings)
@@ -84,7 +88,7 @@ enum VaultCommands {
             case "vault-index-arrivals":
                 guard let path = option("--library") else { return fail(command, "Say which library: --library <folder>.") }
                 let library = try libraries([path])[0]
-                let state = option("--state").map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath, isDirectory: true) } ?? VaultServer.defaultStateFolder
+                let state = HomeBaseSettings.workingStateFolder(explicit: option("--state"))
                 let list = ArrivalIndexList(stateFolder: state)
                 var pipeline = Pipeline.Options()
                 if args.contains("--no-transcripts") { pipeline.transcribe = false }

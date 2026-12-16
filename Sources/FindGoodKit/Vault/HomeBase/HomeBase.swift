@@ -53,6 +53,16 @@ public struct HomeBaseSettings: Codable, Equatable, Sendable {
 
     public func save() throws { try save(to: Self.defaultURL) }
 
+    /// The state folder a command line tool works in: `explicit` (`--state`) when given, else the one the saved
+    /// settings at `settingsURL` choose (the app's "Base state folder"), so `findgood backup …`, `serve` and
+    /// `vault-index-arrivals` share the app's pause flag, run lock, ledger and arrivals.
+    public static func workingStateFolder(explicit: String?, settingsURL: URL = defaultURL) -> URL {
+        if let explicit = explicit?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            return URL(fileURLWithPath: (explicit as NSString).expandingTildeInPath, isDirectory: true).standardizedFileURL
+        }
+        return load(from: settingsURL).resolvedStateFolder
+    }
+
     public func save(to url: URL) throws {
         try FileIO.writeAtomically(try FileIO.encoder.encode(self), to: url)
     }
@@ -98,7 +108,8 @@ public actor HomeBase {
     public static let shared = HomeBase()
 
     public nonisolated let tokens: VaultTokens
-    /// Jobs, upload scratch, the backup ledger, the to-index list.
+    /// The fixed folder: the base's identity, and the default for jobs, upload scratch, the backup ledger and the
+    /// to-index list (which move to `HomeBaseSettings.stateFolder` when one is chosen).
     public nonisolated let stateFolder: URL
     /// The name other devices see ("Studio").
     public nonisolated let name: String
@@ -177,11 +188,11 @@ public actor HomeBase {
             effectiveStateFolder = stateFolder
         }
         activeStateFolder = effectiveStateFolder
-        // Clean expired export results (> 24 h or downloaded) and abandoned spools (> 7 days) before starting.
+        // Clean expired export results (> 24 h) and abandoned spools (> 7 days) before starting: FindGood's own only.
         _ = HomeBaseHousekeeping.clean(stateFolder: effectiveStateFolder, now: clock())
 
         let footage = libraries.filter { $0.info()?.kind.isFootage == true }
-        let baseLocationId = try baseLocationIdentity(in: effectiveStateFolder)
+        let baseLocationId = try baseLocationIdentity(working: effectiveStateFolder)
 
         var configuration = VaultServer.Configuration(libraries: libraries, name: name, port: settings.port, listen: listen,
                                                       stateFolder: effectiveStateFolder, tokens: tokens)
@@ -422,17 +433,22 @@ public actor HomeBase {
         return out.isEmpty || out.contains("") ? [""] : out
     }
 
-    /// The base's own location id, kept in the state folder so every library names the base the same.
-    private func baseLocationIdentity(in folder: URL) throws -> String {
+    /// The base's own location id. It lives in the fixed folder (`stateFolder`, beside `settings.json`), never in the
+    /// chosen "Base state folder", so choosing, changing or clearing that folder (or a drive mounting late) never makes
+    /// the base a new base: paired Macs pin this id. An id made in a chosen folder by an earlier FindGood is adopted.
+    private func baseLocationIdentity(working: URL) throws -> String {
         struct Identity: Codable { var baseLocationId: String }
-        let url = folder.appendingPathComponent("identity.json")
-        if let data = try? Data(contentsOf: url), let saved = try? VaultJSON.decoder.decode(Identity.self, from: data),
-           VaultID.isValid(saved.baseLocationId, prefix: "loc") {
+        func read(_ folder: URL) -> String? {
+            guard let data = try? Data(contentsOf: folder.appendingPathComponent("identity.json")),
+                  let saved = try? VaultJSON.decoder.decode(Identity.self, from: data),
+                  VaultID.isValid(saved.baseLocationId, prefix: "loc") else { return nil }
             return saved.baseLocationId
         }
-        let identity = Identity(baseLocationId: VaultID.make("loc"))
-        try FileIO.writeAtomically(try FileIO.encoder.encode(identity), to: url)
-        return identity.baseLocationId
+        if let id = read(stateFolder) { return id }
+        let id = (working.standardizedFileURL != stateFolder.standardizedFileURL ? read(working) : nil) ?? VaultID.make("loc")
+        try FileManager.default.createDirectory(at: stateFolder, withIntermediateDirectories: true)
+        try FileIO.writeAtomically(try FileIO.encoder.encode(Identity(baseLocationId: id)), to: stateFolder.appendingPathComponent("identity.json"))
+        return id
     }
 
     /// The library's master location for `root`: the registered one when its folder is this, else a new add-only

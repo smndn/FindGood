@@ -100,7 +100,9 @@ findgood backup resume --master /Volumes/LocalRAID/FlightFormula
 
 FindGood keeps all backup state in the home base's own folder, never on the master (the RAID is only ever added to):
 `~/Library/Application Support/FindGood/HomeBase/backup/<location id>/`, one folder per Drive mirror (its
-`VaultLocation` id, `loc_…`). Pass `--state <folder>` to use another state folder, `--location-id` to name the backup.
+`VaultLocation` id, `loc_…`), or under the "Base state folder" chosen in Settings › Home base. The command line uses
+that same folder (so `findgood backup pause` pauses the app's backup, and the two share one run lock); pass
+`--state <folder>` to use another, `--location-id` to name the backup.
 
 | File | What it holds |
 |---|---|

@@ -268,6 +268,17 @@ Tailscale addresses, default port 7788. Bearer tokens per device/app with scopes
 `intake`, `suggest`, `mirror` (a FindGood Mac's journal; a pairing gives it only to a device that asks for it, never to
 an app), `admin`. The open-source default listens only on 127.0.0.1.
 
+State: the base's identity (`identity.json`) and its settings stay in the fixed folder,
+`Application Support/FindGood/HomeBase/`, beside the tokens. Settings › Home base › Base state folder moves only the
+working state (export jobs, upload spools, the backup's ledger, pause flag and run lock, the to-index list); choosing,
+changing or clearing it never makes the base a new base. The command line (`findgood backup …`, `serve`,
+`vault-index-arrivals`) works in the folder the app chose unless `--state` says otherwise
+(`HomeBaseSettings.workingStateFolder`), so `findgood backup pause` pauses the app's backup and the two share one run
+lock. Housekeeping (hourly, and at start) deletes only what FindGood made: `jobs/job_…` folders whose `job.json` names
+that job and says done or failed, a day after they finished, and the server's own `incoming-bodies/body-<uuid>` /
+`intake-<uuid>` spools after seven days (all of them at start). Symlinks are never followed; anything else in the
+folder is left alone.
+
 Trust (docs/API.md, "Trust"): pairing returns the base's id (its location id from `identity.json`), which the app keeps
 with the address. Before a client sends its token it proves the base: `POST /v1/hello {nonce, keyId}` →
 `{baseId, proof}`, the proof being HMAC-SHA256 of the nonce under SHA-256(token), which only the base (it keeps that
