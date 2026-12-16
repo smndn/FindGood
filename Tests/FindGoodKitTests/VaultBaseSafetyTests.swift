@@ -375,6 +375,162 @@ final class VaultBaseSafetyTests: XCTestCase {
             XCTAssertEqual(vaultError(error)?.code, "not_checked_yet", "\(error)")
         }
         XCTAssertEqual(try Data(contentsOf: base.recordURL(clip.id)), before, "a reader's call wrote the catalogue")
+
+        // The base checks it in the background, and writes what it learns itself; then the hash decides.
+        service.verifier.waitUntilIdle()
+        XCTAssertEqual(try base.record(clip.id)?.sha256, hash)
+        let routes = try await service.resolve(VaultResolveRequest(clipId: clip.id, sha256: hash))
+        XCTAssertFalse(routes.routes.isEmpty)
+        do {
+            _ = try await service.resolve(VaultResolveRequest(clipId: clip.id, sha256: String(repeating: "a", count: 64)))
+            XCTFail("a different file's hash was taken")
+        } catch { XCTAssertEqual(vaultError(error)?.code, "conflict") }
+    }
+
+    func testTheBackgroundCheckTakesOneFileAtATimeAndAFewAtMost() throws {
+        let verifier = VaultVerifier(maxWaiting: 2, pause: 0)
+        final class Count: @unchecked Sendable {
+            let lock = NSLock()
+            var now = 0, most = 0, done: [String] = []
+        }
+        let count = Count()
+        verifier.work = { id in
+            count.lock.withLock { count.now += 1; count.most = max(count.most, count.now) }
+            Thread.sleep(forTimeInterval: 0.2)
+            count.lock.withLock { count.now -= 1; count.done.append(id) }
+            return nil
+        }
+        XCTAssertTrue(verifier.ask("fg1-one"))
+        XCTAssertTrue(verifier.ask("fg1-two"))
+        XCTAssertTrue(verifier.ask("fg1-two"), "asking again for one waiting is fine")
+        XCTAssertFalse(verifier.ask("fg1-three"), "past the most waiting, the caller is told to ask later")
+        verifier.waitUntilIdle()
+        XCTAssertEqual(count.most, 1, "two files were read at once")
+        XCTAssertEqual(count.done, ["fg1-one", "fg1-two"])
+        XCTAssertTrue(verifier.ask("fg1-three"), "room again once they're done")
+        verifier.waitUntilIdle()
+    }
+
+    // MARK: N13. Every read-modify-write of a record goes through the catalogue lock
+
+    func testAMergeKeepsWhatOthersSavedAndTakesOnlyWhatThisWriterChanged() throws {
+        let date = Date(timeIntervalSince1970: 1_790_000_000)
+        var read = ClipRecord(id: "fg1-merge", source: .init(root: "/m", relativePath: "a.mov", byteSize: 10, modified: date))
+        read.classification = ClipRecord.Classification(tier: .likely, kind: .bRoll, confidence: 0.5, description: "old", tags: ["dusk"], facets: [:], quality: 3,
+                                                        shot: .init(type: "wide", motion: "static", creatorInFrame: false), reason: "", model: "t", effort: nil,
+                                                        briefId: "t", at: date)
+        read.setLocation(ClipLocation(at: "loc_mirrorzzzzzzzzzzzzzzzzzzzz", role: .original))
+        // Meanwhile: a use, the master's verified copy and hash, and a tag, saved by others.
+        var now = read
+        now.usage = [ClipRecord.Usage(project: "Ep 12", at: date)]
+        now.sha256 = String(repeating: "b", count: 64)
+        now.setLocation(ClipLocation(at: "loc_raidzzzzzzzzzzzzzzzzzzzzzz", role: .original, sha256: now.sha256, bytes: 10, verified: date))
+        now.classification?.tags = ["dusk", "wing"]
+        // This writer: a rating, a new description, its own copy's path, and one tag removed.
+        var mine = read
+        mine.rating = 5
+        mine.classification?.description = "new"
+        mine.classification?.tags = []
+        mine.setLocation(ClipLocation(at: "loc_mirrorzzzzzzzzzzzzzzzzzzzz", path: "b.mov", role: .original))
+        let merged = try RecordMerge.merge(original: read, mine: mine, current: now)
+        XCTAssertEqual(merged.rating, 5)
+        XCTAssertEqual(merged.classification?.description, "new")
+        XCTAssertEqual(merged.classification?.tags, ["wing"])
+        XCTAssertEqual(merged.usage?.map(\.project), ["Ep 12"])
+        XCTAssertEqual(merged.sha256, now.sha256)
+        XCTAssertNotNil(merged.location(at: "loc_raidzzzzzzzzzzzzzzzzzzzzzz")?.verified)
+        XCTAssertEqual(merged.location(at: "loc_mirrorzzzzzzzzzzzzzzzzzzzz")?.path, "b.mov")
+        // Nobody else changed it: exactly this writer's record.
+        XCTAssertEqual(try RecordMerge.merge(original: read, mine: mine, current: read), try RecordMerge.merge(original: nil, mine: mine, current: mine))
+    }
+
+    func testALongRunsSaveKeepsAUseAndAnArrivalSavedWhileItWorked() throws {
+        let base = try library("base")
+        try base.claimRevisions()
+        let clip = try kept(base, "MAY-26/IMG_0008.MOV", bytes: "eight")
+        // The pipeline read it at the start of a long classification…
+        let read = try XCTUnwrap(try base.record(clip.id))
+        // …meanwhile the API recorded a use and an arrival gave it its verified master copy and hash…
+        try base.update(clip.id) { $0.usage = [ClipRecord.Usage(project: "Ep 12", at: Date())] }
+        try base.update(clip.id) { record in
+            record.sha256 = String(repeating: "c", count: 64)
+            record.setLocation(ClipLocation(at: "loc_raidzzzzzzzzzzzzzzzzzzzzzz", role: .original, sha256: record.sha256, bytes: 5, verified: Date()))
+        }
+        // …then the pipeline saves what it learned.
+        var mine = read
+        mine.problem = "Could not be opened"
+        mine.rating = 4
+        let saved = try base.save(mine, changedFrom: read)
+        let onDisk = try XCTUnwrap(try base.record(clip.id))
+        XCTAssertEqual(onDisk.usage?.map(\.project), ["Ep 12"])
+        XCTAssertEqual(onDisk.sha256, String(repeating: "c", count: 64))
+        XCTAssertNotNil(onDisk.location(at: "loc_raidzzzzzzzzzzzzzzzzzzzzzz")?.verified)
+        XCTAssertEqual(onDisk.rating, 4)
+        XCTAssertEqual(onDisk.problem, "Could not be opened")
+        XCTAssertEqual(saved.rev, onDisk.rev)
+        XCTAssertGreaterThan(onDisk.rev ?? 0, read.rev ?? 0)
+    }
+
+    /// A store that lets another writer save between the applier's read and its write (as the app or `findgood index`
+    /// could): what that writer saved must survive the applier's save.
+    final class InterleavingStore: MirrorRecordStore, @unchecked Sendable {
+        let inner: FileMirrorRecordStore
+        let meanwhile: () throws -> Void
+        private var fired = false
+        init(_ inner: FileMirrorRecordStore, meanwhile: @escaping () throws -> Void) { self.inner = inner; self.meanwhile = meanwhile }
+        func get(clipId: String) throws -> VaultClipRecord? {
+            let found = try inner.get(clipId: clipId)
+            if !fired { fired = true; try meanwhile() }
+            return found
+        }
+        func put(_ record: VaultClipRecord) throws { try inner.put(record) }
+        func commit(_ record: VaultClipRecord) throws -> VaultClipRecord { try inner.commit(record) }
+        func commit(_ record: VaultClipRecord, changedFrom original: VaultClipRecord?) throws -> VaultClipRecord { try inner.commit(record, changedFrom: original) }
+        func all() throws -> [VaultClipRecord] { try inner.all() }
+        func changes(since rev: Int) throws -> [VaultClipRecord] { try inner.changes(since: rev) }
+        func nextRev() throws -> Int { try inner.nextRev() }
+        func latestRev() throws -> Int { try inner.latestRev() }
+        func noteMasterLocations(_ ids: Set<String>) { inner.noteMasterLocations(ids) }
+    }
+
+    func testTheApplierKeepsWhatAnotherWriterSavedBetweenItsReadAndItsWrite() throws {
+        let base = try library("base")
+        let libraryId = try XCTUnwrap(base.info()?.id)
+        let clip = try kept(base, "MAY-26/IMG_0009.MOV", bytes: "nine", rating: 2)
+        let store = InterleavingStore(FileMirrorRecordStore(library: base)) {
+            try base.update(clip.id) { $0.usage = [ClipRecord.Usage(project: "Ep 13", at: Date())] }
+        }
+        let applier = JournalApplier(library: base, store: store)
+        let result = try applier.apply(entries: [entry(1, clip.id, lib: libraryId, ms: 9_000, .setRating(5))], from: "dev_m", journal: VaultID.make("jnl"))
+        XCTAssertEqual(result.applied, [1])
+        let onDisk = try XCTUnwrap(try base.record(clip.id))
+        XCTAssertEqual(onDisk.rating, 5)
+        XCTAssertEqual(onDisk.usage?.map(\.project), ["Ep 13"], "the applier wrote its stale copy over a use")
+    }
+
+    func testTwoAppliersOnOneLibraryNeverLoseEachOthersSeqs() throws {
+        let base = try library("base")
+        let libraryId = try XCTUnwrap(base.info()?.id)
+        let clip = try kept(base, "MAY-26/IMG_0010.MOV", bytes: "ten")
+        // The app's base and `findgood serve` (two processes): two appliers on one state file.
+        let one = JournalApplier(library: base), two = JournalApplier(library: base)
+        let journals = (0..<6).map { _ in VaultID.make("jnl") }
+        DispatchQueue.concurrentPerform(iterations: journals.count) { i in
+            let applier = i.isMultiple(of: 2) ? one : two
+            for seq in 1...5 {
+                _ = try? applier.apply(entries: [entry(seq, clip.id, lib: libraryId, ms: Int64(1_000 + i * 100 + seq), .addTags(["t\(i)-\(seq)"]))],
+                                       from: "dev_\(i)", journal: journals[i])
+            }
+        }
+        // Sent again, every one is a duplicate: none was forgotten.
+        for (i, journal) in journals.enumerated() {
+            let again = try one.apply(entries: (1...5).map { entry($0, clip.id, lib: libraryId, ms: Int64(1_000 + i * 100 + $0), .addTags(["t\(i)-\($0)"])) },
+                                      from: "dev_\(i)", journal: journal)
+            XCTAssertEqual(again.applied, [], "journal \(i) lost seqs")
+            XCTAssertEqual(again.skippedDuplicates, [1, 2, 3, 4, 5])
+        }
+        // Not classified yet, so the tags wait beside the record: every one of them.
+        XCTAssertEqual(Set(try FileMirrorRecordStore(library: base).get(clipId: clip.id)?.extraTags ?? []).count, 30)
     }
 
     // MARK: N17. An unreadable revision counter stops the base

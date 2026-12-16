@@ -541,9 +541,9 @@ public actor GoodJunkWorker {
                 events(.note("Couldn't reach Good Junk to withdraw \(group.count) option\(group.count == 1 ? "" : "s"); trying again later."))
             }
         }
+        // Read, marked and written under the catalogue's lock: nothing saved meanwhile is written over.
         for recordId in Set(done.map(\.clipId)) {
-            guard let record = try? overlay.record(recordId) else { continue }
-            try? overlay.save(Withdrawals.marked(record, done))
+            _ = try? overlay.update(recordId) { $0 = Withdrawals.marked($0, done) }
         }
         let sent = done.count
         if sent > 0 {
@@ -1192,9 +1192,9 @@ public actor GoodJunkWorker {
         savePosted(hunt.id)
         // foundFor in each offered clip's sidecar: found for one production, there for every later one.
         for (recordId, entries) in offered {
-            guard var record = try? overlay.record(recordId) else { continue }
-            for entry in entries { record.markFound(entry) }
-            try? overlay.save(record)
+            _ = try? overlay.update(recordId) { record in
+                for entry in entries { record.markFound(entry) }
+            }
         }
         return results.count
     }
@@ -1460,11 +1460,11 @@ public actor GoodJunkWorker {
     func markOffered(_ results: [GJResultInput], hunt: GJHunt) {
         guard let broll = libraries.broll, !results.isEmpty else { return }
         for (clip, list) in Dictionary(grouping: results, by: \.clip_id) {
-            guard var record = try? broll.record(clip) else { continue }
-            for result in list {
-                record.markFound(ClipRecord.FoundFor(productionId: hunt.production_id, segmentId: hunt.segment_id, beatId: result.beat_id))
+            _ = try? broll.update(clip) { record in
+                for result in list {
+                    record.markFound(ClipRecord.FoundFor(productionId: hunt.production_id, segmentId: hunt.segment_id, beatId: result.beat_id))
+                }
             }
-            try? broll.save(record)
         }
     }
 

@@ -506,12 +506,13 @@ public final class JournalApplier: @unchecked Sendable {
             guard var clip = try store.get(clipId: clipId) else {
                 throw FindGoodError.invalid("Clip \(clipId) was not found.")
             }
+            let read = clip
             var state = try loadStateLocked()
             var meta = state.clips[clipId] ?? ClipMergeMeta()
             snapshotUnseenFields(from: clip, baseRev: nil, into: &meta)
             let stampDate = Date(timeIntervalSince1970: Double(stamp.ms) / 1000.0)
             clip.record.review = decision.map { ClipRecord.Review(decision: $0, at: stampDate) }
-            clip = try store.commit(clip)
+            clip = try store.commit(clip, changedFrom: read)
             meta.reviewStamp = stamp
             meta.noteReview(changedAt: clip.rev, by: Self.baseWriter)
             meta.hasSeenReview = true
@@ -536,11 +537,12 @@ public final class JournalApplier: @unchecked Sendable {
             guard var clip = try store.get(clipId: clipId) else {
                 throw FindGoodError.invalid("Clip \(clipId) was not found.")
             }
+            let read = clip
             var state = try loadStateLocked()
             var meta = state.clips[clipId] ?? ClipMergeMeta()
             snapshotUnseenFields(from: clip, baseRev: nil, into: &meta)
             clip.record.rating = rating
-            clip = try store.commit(clip)
+            clip = try store.commit(clip, changedFrom: read)
             meta.ratingStamp = stamp
             meta.noteRating(changedAt: clip.rev, by: Self.baseWriter)
             meta.hasSeenRating = true
@@ -563,6 +565,7 @@ public final class JournalApplier: @unchecked Sendable {
             guard var clip = try store.get(clipId: clipId) else {
                 throw FindGoodError.invalid("Clip \(clipId) was not found.")
             }
+            let read = clip
             var state = try loadStateLocked()
             var meta = state.clips[clipId] ?? ClipMergeMeta()
             snapshotUnseenFields(from: clip, baseRev: nil, into: &meta)
@@ -581,7 +584,7 @@ public final class JournalApplier: @unchecked Sendable {
                 tags.removeAll { $0 == tag }
             }
             setTags(tags, on: &clip)
-            clip = try store.commit(clip)
+            clip = try store.commit(clip, changedFrom: read)
             noteTags(newlyAdded, addedAt: clip.rev, by: Self.baseWriter, now: clip, into: &meta)
             state.clips[clipId] = meta
             try saveStateLocked(state)
@@ -599,6 +602,7 @@ public final class JournalApplier: @unchecked Sendable {
             guard var clip = try store.get(clipId: clipId) else {
                 throw FindGoodError.invalid("Clip \(clipId) was not found.")
             }
+            let read = clip
             upsertLocation(masterLocation, in: &clip.locations)
             if clip.sha256 == nil { clip.sha256 = masterLocation.sha256 }
             if masterLocation.isVerifiedOriginal, let hash = masterLocation.sha256, clip.sha256 == nil || clip.sha256 == hash {
@@ -611,7 +615,7 @@ public final class JournalApplier: @unchecked Sendable {
                     }
                 }
             }
-            return try store.commit(clip)
+            return try store.commit(clip, changedFrom: read)
         }
     }
 
@@ -632,6 +636,7 @@ public final class JournalApplier: @unchecked Sendable {
             guard let index = list.items.firstIndex(where: { $0.id == id }) else { return }
             let item = list.items.remove(at: index)
             if keepMirror, var clip = try store.get(clipId: item.clipId) {
+                let read = clip
                 var state = try loadStateLocked()
                 var meta = state.clips[item.clipId] ?? ClipMergeMeta()
                 switch item.field {
@@ -639,7 +644,7 @@ public final class JournalApplier: @unchecked Sendable {
                     let decision = item.mirrorValue.flatMap(ClipRecord.Review.Decision.init(rawValue:))
                     let date = Date(timeIntervalSince1970: Double(stamp.ms) / 1000.0)
                     clip.record.review = decision.map { ClipRecord.Review(decision: $0, at: date) }
-                    clip = try store.commit(clip)
+                    clip = try store.commit(clip, changedFrom: read)
                     meta.reviewStamp = stamp
                     meta.noteReview(changedAt: clip.rev, by: Self.baseWriter)
                     meta.hasSeenReview = true
@@ -647,7 +652,7 @@ public final class JournalApplier: @unchecked Sendable {
                 case .rating:
                     let rating = item.mirrorValue.flatMap(Int.init)
                     clip.record.rating = rating
-                    clip = try store.commit(clip)
+                    clip = try store.commit(clip, changedFrom: read)
                     meta.ratingStamp = stamp
                     meta.noteRating(changedAt: clip.rev, by: Self.baseWriter)
                     meta.hasSeenRating = true
@@ -673,6 +678,7 @@ public final class JournalApplier: @unchecked Sendable {
             result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "Clip \(entry.clipId) was not found in the catalogue."))
             return
         }
+        let read = clip
         var meta = state.clips[entry.clipId] ?? ClipMergeMeta()
         snapshotUnseenFields(from: clip, baseRev: entry.baseRev, into: &meta)
         var tags = clip.effectiveTags
@@ -694,7 +700,7 @@ public final class JournalApplier: @unchecked Sendable {
 
         if !newlyAdded.isEmpty {
             setTags(tags, on: &clip)
-            clip = try store.commit(clip)
+            clip = try store.commit(clip, changedFrom: read)
         }
         noteTags(newlyAdded, addedAt: clip.rev, by: deviceId, now: clip, into: &meta)
         state.clips[entry.clipId] = meta
@@ -715,6 +721,7 @@ public final class JournalApplier: @unchecked Sendable {
             result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "Clip \(entry.clipId) was not found in the catalogue."))
             return
         }
+        let read = clip
         var meta = state.clips[entry.clipId] ?? ClipMergeMeta()
         snapshotUnseenFields(from: clip, baseRev: entry.baseRev, into: &meta)
         var tags = clip.effectiveTags
@@ -746,7 +753,7 @@ public final class JournalApplier: @unchecked Sendable {
 
         if changed {
             setTags(tags, on: &clip)
-            clip = try store.commit(clip)
+            clip = try store.commit(clip, changedFrom: read)
         }
         meta.knownTags = clip.effectiveTags
         state.clips[entry.clipId] = meta
@@ -770,6 +777,7 @@ public final class JournalApplier: @unchecked Sendable {
             result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "Clip \(entry.clipId) was not found in the catalogue."))
             return
         }
+        let read = clip
 
         let incoming: ClipRecord.Review.Decision?
         if let rawDecision {
@@ -848,7 +856,7 @@ public final class JournalApplier: @unchecked Sendable {
         meta.lastReviewDecision = incoming
 
         if currentDecision != incoming {
-            clip = try store.commit(clip)
+            clip = try store.commit(clip, changedFrom: read)
             meta.noteReview(changedAt: clip.rev, by: deviceId)
         }
         state.clips[entry.clipId] = meta
@@ -872,6 +880,7 @@ public final class JournalApplier: @unchecked Sendable {
             result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "Clip \(entry.clipId) was not found in the catalogue."))
             return
         }
+        let read = clip
 
         var meta = state.clips[entry.clipId] ?? ClipMergeMeta()
         if !meta.hasSeenReview {
@@ -929,7 +938,7 @@ public final class JournalApplier: @unchecked Sendable {
         meta.lastRating = incoming
 
         if currentRating != incoming {
-            clip = try store.commit(clip)
+            clip = try store.commit(clip, changedFrom: read)
             meta.noteRating(changedAt: clip.rev, by: deviceId)
         }
         state.clips[entry.clipId] = meta
@@ -948,6 +957,7 @@ public final class JournalApplier: @unchecked Sendable {
             result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "Clip \(entry.clipId) was not found in the catalogue."))
             return
         }
+        let read = clip
 
         guard MirrorPaths.isMediaPath(newPath) else {
             result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "\(newPath) isn't a footage path inside the mirror's folder."))
@@ -965,7 +975,7 @@ public final class JournalApplier: @unchecked Sendable {
         // Only the mirror location's path changes; master location and clip source path stay untouched.
         if clip.locations[idx].path != newPath {
             clip.locations[idx].path = newPath
-            clip = try store.commit(clip)
+            clip = try store.commit(clip, changedFrom: read)
         }
         result.applied.append(entry.seq)
     }
@@ -983,6 +993,7 @@ public final class JournalApplier: @unchecked Sendable {
             result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "Clip \(entry.clipId) was not found in the catalogue."))
             return
         }
+        let read = clip
         if protected.contains(locationId) {
             result.refused.append(RefusedEntry(seq: entry.seq, clipId: entry.clipId, reason: "Cannot evict from master location \(locationId) (the master, a backup or the base)."))
             return
@@ -1013,7 +1024,7 @@ public final class JournalApplier: @unchecked Sendable {
         let before = clip.locations.count
         clip.locations.removeAll { $0.at == locationId }
         if clip.locations.count != before {
-            clip = try store.commit(clip)
+            clip = try store.commit(clip, changedFrom: read)
         }
         result.applied.append(entry.seq)
     }
@@ -1041,8 +1052,9 @@ public final class JournalApplier: @unchecked Sendable {
         }
         let stampDate = Date(timeIntervalSince1970: Double(entry.stamp.ms) / 1000.0)
         if var existing = try store.get(clipId: entry.clipId) {
+            let read = existing
             upsertLocation(location, in: &existing.locations)
-            try store.commit(existing)
+            try store.commit(existing, changedFrom: read)
         } else {
             let source = ClipRecord.Source(
                 root: Self.roadRoot(location.at),
@@ -1057,7 +1069,8 @@ public final class JournalApplier: @unchecked Sendable {
                 locations: [location],
                 onlyCopy: true
             )
-            try store.commit(newClip)
+            // Made new: laid over one that appeared meanwhile, keeping what it has.
+            try store.commit(newClip, changedFrom: VaultClipRecord?.none)
         }
         result.applied.append(entry.seq)
     }

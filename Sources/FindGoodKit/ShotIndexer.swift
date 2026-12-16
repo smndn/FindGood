@@ -105,6 +105,8 @@ public struct ShotIndexer: Sendable {
     /// One clip: the free pass if due, then the AI pass if asked for. Saves after each.
     public func index(_ record: ClipRecord, own: Bool, ai: AIClient?, seen: Seen? = nil, step: (String) -> Void = { _ in }) async throws -> ClipRecord {
         var record = record
+        // Saved as changes to the record as given: what others saved during a long find or clean is kept.
+        var read = record
         let url = fileURL(record)
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw FindGoodError.invalid("Its file isn't here (\(url.deletingLastPathComponent().lastPathComponent)): plug in its drive and index again.")
@@ -116,12 +118,14 @@ public struct ShotIndexer: Sendable {
             ShotPrints.save(result.prints, id: record.id, in: library)
             if let seen { index = await seen.marked(index, clip: record.id, prints: result.prints, library: library) }
             record.shotIndex = index
-            try library.save(record)
+            record = try library.save(record, changedFrom: read)
+            read = record
         }
         if !own, record.library != nil, ShotCleaner.due(record, file: url), FFmpeg.executable != nil {
             step("Painting its logo out")
             record = try await Self.clean(record, file: url, library: library)
-            try library.save(record)
+            record = try library.save(record, changedFrom: read)
+            read = record
         }
         if let ai, ShotDescriber.needsAI(record) {
             _ = try await ShotDescriber.run(&record, url: url, library: library, ai: ai, own: own, step: step)

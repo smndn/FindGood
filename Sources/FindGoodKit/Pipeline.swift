@@ -144,7 +144,11 @@ public struct Pipeline: Sendable {
                  step: (String) -> Void = { _ in }) async throws -> (ClipRecord, fresh: Bool) {
         if knownId == nil { step("Fingerprinting") }
         let id = try knownId ?? Fingerprint.id(of: file.url, byteSize: file.source.byteSize)
-        var record = try library.record(id) ?? ClipRecord(id: id, source: file.source)
+        // The record as this run read it: each save lays only what this run changed over the record as it is then
+        // (`Library.save(_:changedFrom:)`), so a use, an arrival's verified copy or a mirror's rating saved during a long
+        // classification is kept.
+        var read = try library.record(id)
+        var record = read ?? ClipRecord(id: id, source: file.source)
         record.source = file.source
         record.schema = ClipRecord.currentSchema
         let current = record.classification.map { $0.briefId == brief.id && $0.promptVersion == Classifier.promptVersion } ?? false
@@ -163,7 +167,7 @@ public struct Pipeline: Sendable {
             LocalAnalysis.refreshBasics(&facts, record: record, media: media)
             guard facts != before else { return (record, false) }
             record.facts = facts
-            try library.save(record)
+            try keep(&record, &read)
             return (record, true)
         }
 
@@ -185,7 +189,7 @@ public struct Pipeline: Sendable {
                 let url = file.url.deletingLastPathComponent().appendingPathComponent((path as NSString).lastPathComponent)
                 do {
                     record.problem = nil
-                    try await freePass(&record, url: url, capture: capture, locale: locale, sheetDone: sheetDone, step: step)
+                    try await freePass(&record, read: &read, url: url, capture: capture, locale: locale, sheetDone: sheetDone, step: step)
                     break
                 } catch is Capture360.NoPictures {
                     record.sheet = nil
@@ -198,18 +202,18 @@ public struct Pipeline: Sendable {
                 record.transcript = nil
                 record.facts = capture.factsWithoutPreview(source: file.source)
                 record.problem = "No preview yet"
-                try library.save(record)
+                try keep(&record, &read)
                 return (record, true)
             }
             if !options.reclassify, current { return (record, true) }
         } else {
-            try await freePass(&record, url: file.url, capture: nil, locale: locale, sheetDone: sheetDone, step: step)
+            try await freePass(&record, read: &read, url: file.url, capture: nil, locale: locale, sheetDone: sheetDone, step: step)
         }
         guard let ai else { return (record, true) }
         // Never overrides a current verdict (those returned above); an older one is not worth re-asking for.
         if options.preScreen, !options.reclassify, let reason = PreScreen.reason(record) {
             record.skipped = reason
-            try library.save(record)
+            try keep(&record, &read)
             return (record, true)
         }
         record.skipped = nil
@@ -219,12 +223,19 @@ public struct Pipeline: Sendable {
         record.classification = Classifier.classification(reply, ai: ai, brief: brief, usage: usage)
         if let c = record.classification, let duration = record.media?.durationSeconds { record.classification = HouseRules.apply(c, duration: duration) }
         record.problem = nil
-        try library.save(record)
+        try keep(&record, &read)
         return (record, true)
     }
 
+    /// Saves `record` as this run's change to `read` (the record as last read or saved), and carries on from what was
+    /// written: what others saved meanwhile is kept, never written over.
+    private func keep(_ record: inout ClipRecord, _ read: inout ClipRecord?) throws {
+        record = try library.save(record, changedFrom: read)
+        read = record
+    }
+
     /// Reads one member throughout, including when a transcript needs a second read.
-    private func freePass(_ record: inout ClipRecord, url: URL, capture: Capture360?, locale: Locale?,
+    private func freePass(_ record: inout ClipRecord, read: inout ClipRecord?, url: URL, capture: Capture360?, locale: Locale?,
                           sheetDone: Bool, step: (String) -> Void) async throws {
         if record.media == nil {
             step("Opening it")
@@ -234,7 +245,7 @@ public struct Pipeline: Sendable {
                 try Task.checkCancellation()
                 if capture != nil { throw Capture360.NoPictures() }
                 record.problem = "Could not be opened: \(error.localizedDescription)"
-                try library.save(record)
+                try keep(&record, &read)
                 throw error
             }
         }
@@ -248,7 +259,7 @@ public struct Pipeline: Sendable {
             record.facts = await LocalAnalysis.facts(record, media: media, url: url, keepAudio: locale == nil ? nil : audio)
             record.facts?.capture360 = capture
             haveAudio = record.facts?.speech != nil && FileManager.default.fileExists(atPath: audio.path)
-            try library.save(record)
+            try keep(&record, &read)
         } else if var facts = record.facts {
             LocalAnalysis.refreshBasics(&facts, record: record, media: media)
             record.facts = facts
@@ -260,15 +271,15 @@ public struct Pipeline: Sendable {
                 : try? await Transcriber.transcribe(url: url, locale: locale)
             if let transcript {
                 record.transcript = transcript
-                try library.save(record)
+                try keep(&record, &read)
             }
         }
         if !sheetDone {
             step("Drawing the contact sheet")
-            let library = self.library, id = record.id
+            let sheets = self.library, id = record.id
             record.sheet = try await ContactSheetMaker.make(url: url, media: media, changes: record.facts?.visual?.changes ?? [],
-                                                            plan: options.sheetPlan) { library.sheetURL(id, page: $0) }
-            try library.save(record)
+                                                            plan: options.sheetPlan) { sheets.sheetURL(id, page: $0) }
+            try keep(&record, &read)
         }
     }
 }

@@ -40,6 +40,8 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
 
     public let configuration: VaultServer.Configuration
     let jobs: VaultJobs
+    /// Reads clips' bytes in the background for `resolve` (never on the request path).
+    let verifier: VaultVerifier
     /// The name suggestions and uses are made under when no token is behind them (in-process MCP).
     var actor = "FindGood"
     private let lock = NSLock()
@@ -54,6 +56,8 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
         self.configuration = configuration
         try? FileManager.default.createDirectory(at: configuration.stateFolder, withIntermediateDirectories: true)
         jobs = VaultJobs(folder: configuration.stateFolder.appendingPathComponent("jobs", isDirectory: true))
+        verifier = VaultVerifier()
+        verifier.work = { [weak self] id in self?.checkBytes(id) }
     }
 
     var entries: [Entry] {
@@ -473,15 +477,30 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
     /// `RouteSpeeds`): its copies on drives attached here, the base itself when asked over HTTP (`baseAddress`), and the
     /// Google Drive mirror when the base backs up to it. With `sha256`, the bytes must be those bytes, or it's refused
     /// (409) and nothing is offered.
+    ///
+    /// Only hashes already known decide (the record's, or what the base's own background check found for the file as it
+    /// is now): a reader's call never reads an original and never writes the catalogue. A clip not checked yet is asked
+    /// for (`VaultVerifier`) and answered 409 `not_checked_yet`: ask again in a few minutes.
     func resolve(_ request: VaultResolveRequest, baseAddress: String?) async throws -> RouteChoice {
         let (entry, found) = try find(request.clipId)
         var record = found
         let file = try? originalFile(record, entry: entry)
         if let wanted = request.sha256?.lowercased() {
             guard VaultHash.isHex(wanted) else { throw VaultError.badRequest("sha256 must be 64 hex characters.") }
-            let have = try record.sha256 ?? hashHere(&record, entry: entry, file: file)
-            guard let have else {
-                throw VaultError.unavailable("\(record.source.filename) isn't attached, so its bytes can't be checked against that sha256.")
+            let have: String
+            if let known = record.sha256 {
+                have = known
+            } else {
+                guard let file else {
+                    throw VaultError.unavailable("\(record.source.filename) isn't attached, so its bytes can't be checked against that sha256.")
+                }
+                guard let checked = verifier.known(record.id, file: file) else {
+                    let asked = verifier.ask(record.id)
+                    throw VaultError(status: 409, code: "not_checked_yet", message: asked
+                        ? "\(record.source.filename) hasn't been checked yet: the base is reading it now. Ask again in a few minutes."
+                        : "\(record.source.filename) hasn't been checked yet, and the base has many files to read first. Ask again later.")
+                }
+                have = checked
             }
             guard have == wanted else {
                 throw VaultError.conflict("Clip \(record.id) is here, but its bytes aren't the ones asked for (its sha256 is \(have.prefix(12))…, not \(wanted.prefix(12))…). It's a different file: nothing was sent.")
@@ -528,11 +547,23 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
         return choice
     }
 
+    /// The base's background check for `resolve` (`VaultVerifier`, never on a request): reads the clip's file here in
+    /// full and notes what it learns on the record (`hashHere`). Returns the hash of the file it read.
+    func checkBytes(_ id: String) -> (sha256: String, file: URL)? {
+        guard let (entry, found) = try? find(id), let file = try? originalFile(found, entry: entry) else { return nil }
+        var record = found
+        guard let hash = (try? hashHere(&record, entry: entry, file: file)) ?? nil else { return nil }
+        return (hash, file)
+    }
+
     /// The SHA-256 of the clip's bytes here, for a record that has none yet: read in full by `LocationVerifier` at the
-    /// drive location that holds it, and noted on the record (the base writes its catalogue). From the master's copy
-    /// that is the record's own hash; any other copy's is only noted. A library not in the vault yet is just read.
+    /// drive location that holds it, and noted on the record (the base writes its catalogue, through the catalogue's
+    /// lock: only what the check learned is laid over the record as it is then). From the master's copy that is the
+    /// record's own hash; any other copy's is only noted. A library not in the vault yet is just read. Slow: only ever
+    /// on a background queue (`checkBytes`) or an intake's own thread, never on a reader's request.
     func hashHere(_ record: inout ClipRecord, entry: Entry, file: URL?) throws -> String? {
         guard let file else { return nil }
+        let read = record
         let registry = entry.registry
         let all = registry.attached(volumes: configuration.volumes)
         for attached in all {
@@ -542,7 +573,7 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
             guard outcome.result != .missing else { break }
             // Another location's file reached another way: that location speaks for it.
             if outcome.result == .sameFile { continue }
-            if outcome.record != record { record = try entry.library.write(outcome.record, sidecar: outcome.result == .firstHash) }
+            if outcome.record != record { record = try entry.library.save(outcome.record, changedFrom: read, sidecar: outcome.result == .firstHash) }
             return outcome.entry.sha256
         }
         // Not at a registered location. When the file is the clip's own source (the original it was found as), read in
@@ -554,7 +585,7 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
             let outcome = try LocationVerifier.verify(record, at: origin, root: source, alongside: all)
             if outcome.result == .firstHash, let hash = outcome.record.sha256 {
                 record.sha256 = hash
-                record = try entry.library.write(record)
+                record = try entry.library.save(record, changedFrom: read)
                 return hash
             }
             return outcome.entry.sha256
@@ -800,7 +831,8 @@ public final class VaultService: VaultCalls, @unchecked Sendable {
             if let here = entry.registry.location(of: entry.library) {
                 record.setLocation(ClipLocation(at: here.id, role: .original, sha256: hash, bytes: bytes, verified: Date()))
             }
-            try entry.library.write(record)
+            // Made new: laid over one that appeared meanwhile (another process), keeping what it has.
+            try entry.library.save(record, changedFrom: nil)
             return VaultIntakeResult(clipId: id, sha256: hash, bytes: bytes, libraryId: entry.id, path: relative, existed: false)
         } }
     }

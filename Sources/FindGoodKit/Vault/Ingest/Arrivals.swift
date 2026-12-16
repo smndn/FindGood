@@ -159,10 +159,12 @@ public struct ArrivalFiling: Sendable {
             var updated = record
             updated.setLocation(entry)
             if updated.sha256 == nil, entry.verified != nil { updated.sha256 = file.sha256 }
-            try library.write(updated)
+            // Only this copy and hash are laid over the record as it is now (a classification or a use saved meanwhile stays).
+            try library.save(updated, changedFrom: record)
         }
         // A 360 recording's other files: their hashes, from the same receipt, on its bundle.
         guard var latest = (try? library.record(record.id)) ?? nil, var capture = latest.capture360 else { return }
+        let read = latest
         let folder = (file.filedPath as NSString).deletingLastPathComponent
         var changed = false
         for index in capture.bundle.members.indices where capture.bundle.members[index].sha256 == nil {
@@ -175,7 +177,7 @@ public struct ArrivalFiling: Sendable {
         }
         if changed {
             latest.facts?.capture360 = capture
-            try library.write(latest)
+            try library.save(latest, changedFrom: read)
         }
     }
 }

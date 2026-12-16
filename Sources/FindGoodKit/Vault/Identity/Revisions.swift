@@ -124,10 +124,24 @@ extension Library {
     @discardableResult
     public func update(_ id: String, sidecar: Bool = true, revision: RevisionRule = .next,
                        _ change: (inout ClipRecord) throws -> Void) throws -> ClipRecord? {
+        try update(id, orCreate: nil, sidecar: sidecar, revision: revision, change)
+    }
+
+    /// As `update`; when there is no record yet, `fresh` is written as it is (`change` isn't run). Nil only when there is
+    /// neither.
+    func update(_ id: String, orCreate fresh: ClipRecord?, sidecar: Bool = true, revision: RevisionRule = .next,
+                _ change: (inout ClipRecord) throws -> Void) throws -> ClipRecord? {
         try FileManager.default.createDirectory(at: catalog, withIntermediateDirectories: true)
         return try withCatalogLock {
-            guard var record = try self.record(id) else { return nil }
-            try change(&record)
+            var record: ClipRecord
+            if let current = try self.record(id) {
+                record = current
+                try change(&record)
+            } else if let fresh {
+                record = fresh
+            } else {
+                return nil
+            }
             let written = revision == .next && FileManager.default.fileExists(atPath: revisionURL.path)
                 ? try writeCounting(record) : try writeAsIs(record, to: recordURL(record.id))
             if sidecar { try writeSidecar(written) }

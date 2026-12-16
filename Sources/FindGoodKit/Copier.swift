@@ -61,7 +61,7 @@ public struct Copier: Sendable {
         }
         var copied = record
         copied.library = ClipRecord.LibraryCopy(relativePath: relative, copiedAt: Date())
-        try library.save(copied)
-        return copied
+        // Only the library copy is this step's: what was saved since `record` was read stays.
+        return try library.save(copied, changedFrom: record)
     }
 }
