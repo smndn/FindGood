@@ -80,6 +80,10 @@ struct VaultLibrarySummary: Identifiable, Equatable {
     var formerNames: [String] = []
     /// A library from before the vault: no permanent id or no list of drives yet (Set Up for the Vault).
     var needsSetUp = false
+    /// For a B-roll library waiting to be set up: the archive folder FindGood scans for footage, when known.
+    var setUpMasterPath: String? = nil
+    /// Waiting journal conflicts + delete requests in `.findgood/needs-a-look.json` and `pending-deletes.json`.
+    var needsALookCount: Int = 0
 
     var master: VaultLocationSummary? { locations.first { $0.location.role == .master } }
 }
@@ -184,6 +188,37 @@ struct NewLibraryDraft: Equatable {
     var canCreate: Bool { canGoOn1 && !masterPath.isEmpty && (!travelDrive || !travelPath.isEmpty) && (!googleDrive || !drivePath.isEmpty) }
 }
 
+/// One journal conflict waiting for Simon's decision on the Needs a look sheet.
+struct VaultNeedsALookConflict: Identifiable, Equatable, Sendable {
+    var id: String
+    var clipId: String
+    var clipName: String
+    var field: NeedsALookItem.Field
+    var baseValue: String
+    var mirrorValue: String
+    var fromDevice: String
+    var reason: String
+    var createdAt: Date
+}
+
+/// One delete request from a mirror waiting for Simon's decision on the Needs a look sheet.
+struct VaultNeedsALookDelete: Identifiable, Equatable, Sendable {
+    var id: String
+    var clipId: String
+    var clipName: String
+    var fromDevice: String
+    var reason: String?
+    var requestedAt: Date
+    /// True when this library's folder is a master location (delete is never allowed on a master).
+    var onMasterLocation: Bool
+}
+
+struct VaultNeedsALookBundle: Equatable, Sendable {
+    var conflicts: [VaultNeedsALookConflict] = []
+    var deletes: [VaultNeedsALookDelete] = []
+    var isEmpty: Bool { conflicts.isEmpty && deletes.isEmpty }
+}
+
 /// What the Libraries page can ask of the vault.
 @MainActor
 protocol VaultLibrariesSource: AnyObject {
@@ -206,6 +241,12 @@ protocol VaultLibrariesSource: AnyObject {
     func refresh()
     /// Gives a library from before the vault its permanent id and its list of drives.
     func setUp(_ libraryId: String) async throws
+    /// Gives a library from before the vault its permanent id and its list of drives, with an explicitly confirmed archive folder.
+    func setUp(_ libraryId: String, master: String?) async throws
+    /// Reads journal conflicts and delete requests waiting for this library.
+    func needsALook(_ libraryId: String) async throws -> VaultNeedsALookBundle
+    func resolveConflict(_ libraryId: String, itemId: String, takeMirror: Bool) async throws
+    func resolveDelete(_ libraryId: String, requestId: String, delete: Bool) async throws
     /// The organisation typed last, for a new library when there's no Good Junk list.
     var suggestedOrganisation: String? { get }
 }
@@ -214,6 +255,10 @@ extension VaultLibrariesSource {
     func attach(_ model: VaultLibrariesModel) {}
     func refresh() {}
     func setUp(_ libraryId: String) async throws {}
+    func setUp(_ libraryId: String, master: String?) async throws { try await setUp(libraryId) }
+    func needsALook(_ libraryId: String) async throws -> VaultNeedsALookBundle { VaultNeedsALookBundle() }
+    func resolveConflict(_ libraryId: String, itemId: String, takeMirror: Bool) async throws {}
+    func resolveDelete(_ libraryId: String, requestId: String, delete: Bool) async throws {}
     var suggestedOrganisation: String? { nil }
 }
 
@@ -225,12 +270,16 @@ final class VaultLibrariesModel: ObservableObject {
         case rename(String)
         case brief(String)
         case locations(String)
+        case setUp(String)
+        case needsALook(String)
         var id: String {
             switch self {
             case .newLibrary: "new"
             case .rename(let id): "rename-" + id
             case .brief(let id): "brief-" + id
             case .locations(let id): "locations-" + id
+            case .setUp(let id): "setup-" + id
+            case .needsALook(let id): "needs-a-look-" + id
             }
         }
     }
@@ -258,6 +307,8 @@ final class VaultLibrariesModel: ObservableObject {
     @Published var confirmSetUp: String?
     /// A library whose What to Look For was just saved: offer to read its clips again (from Gather, which shows the cost).
     @Published var briefSaved: String?
+    /// Waiting conflicts and delete requests for the library open in the Needs a look sheet.
+    @Published var needsALook = VaultNeedsALookBundle()
 
     init(source: any VaultLibrariesSource) {
         self.source = source
@@ -297,8 +348,39 @@ final class VaultLibrariesModel: ObservableObject {
 
     func setUp(_ id: String) async {
         confirmSetUp = nil
-        do { try await source.setUp(id); reload() }
+        do { try await source.setUp(id); reload(); sheet = nil }
         catch { problem = "Couldn't set it up: \(error.localizedDescription)" }
+    }
+
+    func setUp(_ id: String, master: String?) async {
+        confirmSetUp = nil
+        do { try await source.setUp(id, master: master); reload(); sheet = nil }
+        catch { problem = "Couldn't set it up: \(error.localizedDescription)" }
+    }
+
+    func loadNeedsALook(_ id: String) async {
+        do { needsALook = try await source.needsALook(id) }
+        catch { problem = "Couldn't read items needing a look: \(error.localizedDescription)" }
+    }
+
+    func resolveConflict(_ id: String, itemId: String, takeMirror: Bool) async {
+        do {
+            try await source.resolveConflict(id, itemId: itemId, takeMirror: takeMirror)
+            needsALook = try await source.needsALook(id)
+            reload()
+        } catch {
+            problem = "Couldn't update it: \(error.localizedDescription)"
+        }
+    }
+
+    func resolveDelete(_ id: String, requestId: String, delete: Bool) async {
+        do {
+            try await source.resolveDelete(id, requestId: requestId, delete: delete)
+            needsALook = try await source.needsALook(id)
+            reload()
+        } catch {
+            problem = "Couldn't resolve the delete request: \(error.localizedDescription)"
+        }
     }
 
     func create(_ draft: NewLibraryDraft) async {

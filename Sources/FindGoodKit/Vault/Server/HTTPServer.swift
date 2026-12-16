@@ -422,7 +422,11 @@ final class HTTPConnection: @unchecked Sendable {
         var first = Data(head.utf8)
         let headOnly = method == "HEAD"
         if !headOnly, case .data(let data) = response.body { first.append(data) }
-        let finish: @Sendable () -> Void = { [weak self] in self?.queue.async { self?.finished(keepAlive: keepAlive, spooled: spooled, drain: drain) } }
+        let onSent = response.onSent
+        let finish: @Sendable () -> Void = { [weak self] in
+            onSent?()
+            self?.queue.async { self?.finished(keepAlive: keepAlive, spooled: spooled, drain: drain) }
+        }
         connection.send(content: first, completion: .contentProcessed { [weak self] error in
             guard let self else { return }
             self.queue.async {

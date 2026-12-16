@@ -130,6 +130,11 @@ struct VaultBackupSettings: View {
                     Text(progress.headline).font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(progress.phase == .dailyLimit ? Tone.amber : .primary)
                     Spacer()
+                    if case .idle = progress.phase {
+                        Button("Start the Backup") { model.service.start() }.controlSize(.small)
+                    } else if case .problem = progress.phase {
+                        Button("Try Again") { model.service.start() }.controlSize(.small)
+                    }
                     Button(progress.phase == .paused ? "Resume" : "Pause") { model.service.setPaused(progress.phase != .paused) }
                         .controlSize(.small)
                         .disabled(progress.phase == .caughtUp)
@@ -210,9 +215,9 @@ struct VaultBackupSettings: View {
     private func dot(_ phase: BackupProgress.Phase) -> Color {
         switch phase {
         case .running: Tone.blue
-        case .dailyLimit, .waitingForWindow: Tone.amber
+        case .dailyLimit, .waitingForWindow, .problem: Tone.amber
         case .caughtUp: Tone.keep
-        case .paused: Color.secondary
+        case .paused, .idle: Color.secondary
         }
     }
 }

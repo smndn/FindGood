@@ -18,6 +18,16 @@ public enum Pruning {
         public var reason: String
     }
 
+    public struct Skipped: Sendable, Equatable {
+        public var record: ClipRecord
+        public var reason: String
+    }
+
+    public struct Plan: Sendable, Equatable {
+        public var allowed: [Candidate]
+        public var skipped: [Skipped]
+    }
+
     /// Found clips that could go, with why. Your own footage (no `origin`) and music tracks are never offered.
     public static func candidates(_ records: [ClipRecord], policy: Policy = Policy(), now: Date = Date()) -> [Candidate] {
         let cutoff = Calendar.current.date(byAdding: .month, value: -policy.months, to: now) ?? now
@@ -39,9 +49,51 @@ public enum Pruning {
         return out
     }
 
+    /// Why vault safety rules forbid pruning `record` from `library`, or nil when it may be moved to the Trash.
+    /// Never allows trashing a clip whose only verified copy is the one being pruned (or any clip on an add-only master).
+    public static func vaultSkipReason(for record: ClipRecord, in library: Library, registry: LocationRegistry? = nil) -> String? {
+        let reg = registry ?? ((try? library.locations()) ?? LocationRegistry())
+        let here = reg.location(of: library)
+        if let here, here.addOnly {
+            return "\(here.name) is an add-only master"
+        }
+        let verified = record.verifiedCopies
+        if let here {
+            let elsewhere = verified.filter { $0.at != here.id }
+            if verified.contains(where: { $0.at == here.id }) && elsewhere.isEmpty {
+                return "only verified copy is here (\(here.name))"
+            }
+            if !(record.locations ?? []).isEmpty && elsewhere.isEmpty {
+                return "no verified copy at another location"
+            }
+        } else if verified.count == 1 {
+            return "only one verified copy"
+        }
+        return nil
+    }
+
+    /// Splits prune candidates into those safe to move to the Trash and those skipped by vault safety rules.
+    public static func plan(_ records: [ClipRecord], in library: Library, policy: Policy = Policy(), now: Date = Date()) -> Plan {
+        let registry = (try? library.locations()) ?? LocationRegistry()
+        var allowed: [Candidate] = []
+        var skipped: [Skipped] = []
+        for candidate in candidates(records, policy: policy, now: now) {
+            if let why = vaultSkipReason(for: candidate.record, in: library, registry: registry) {
+                skipped.append(Skipped(record: candidate.record, reason: why))
+            } else {
+                allowed.append(candidate)
+            }
+        }
+        return Plan(allowed: allowed, skipped: skipped)
+    }
+
     /// Moves a clip, its sidecar and its catalog entry to the Trash. Returns the bytes freed.
+    /// Refuses any clip protected by vault rules (only verified copy, no verified copy elsewhere, or add-only master).
     @discardableResult
     public static func trash(_ record: ClipRecord, in library: Library) throws -> Int64 {
+        if let why = vaultSkipReason(for: record, in: library) {
+            throw FindGoodError.invalid("Skipped \(record.library?.relativePath ?? record.id): \(why).")
+        }
         guard let copy = record.library else { return 0 }
         let file = library.root.appendingPathComponent(copy.relativePath)
         let painted = record.shotIndex?.cleaned.map { library.root.appendingPathComponent($0.relativePath) }

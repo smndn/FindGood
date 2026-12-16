@@ -114,16 +114,18 @@ import FindGoodKit
         }.value
     }
 
-    /// The pages' backup from the kit's status.
+    /// The pages' backup from the kit's status. Shows `.running` ("Backing up") only while a run is really going.
     static func progress(_ status: BackupStatus, schedule: BackupSchedule, kitSchedule: FindGoodKit.BackupSchedule?, remote: String,
                          folders: [String], now: Date = Date()) -> BackupProgress {
         let window = kitSchedule ?? (schedule == .overnight ? .overnight : .anyTime)
         let phase: BackupProgress.Phase
         if status.paused { phase = .paused }
-        else if status.filesTotal > 0, status.bytesBackedUp >= status.bytesTotal { phase = .caughtUp }
+        else if status.running { phase = .running }
         else if status.lastProblem?.lowercased().contains("daily limit") == true || status.bytesToday >= BackupConfig.defaultDailyBudgetBytes { phase = .dailyLimit }
+        else if let problem = status.lastProblem, !problem.isEmpty { phase = .problem(problem) }
+        else if status.filesTotal > 0, status.bytesBackedUp >= status.bytesTotal { phase = .caughtUp }
         else if !window.isAllowed(at: now) { phase = .waitingForWindow(clock(window.nextWindowStart(after: now))) }
-        else { phase = .running }
+        else { phase = .idle }
         var shown = folders.filter { !$0.isEmpty }.map { BackupProgress.Folder(name: $0, included: true, bytes: nil) }
         shown.append(.init(name: "Final Cut libraries", included: false, bytes: nil, note: "Left off: big, and they change all the time"))
         return BackupProgress(status: status, phase: phase, bitsPerSecond: status.bytesPerSecond.map { $0 * 8 }, schedule: schedule,
@@ -184,9 +186,23 @@ import FindGoodKit
             return
         }
         Task {
-            await homeBase.stop()
-            do { _ = try await homeBase.start(settings) }
-            catch { model?.note = "The home base didn't start: \(error.localizedDescription)" }
+            let currentBackup = await homeBase.backup()
+            let isRunning = await homeBase.status().running
+            let needsRestart = !isRunning
+                || currentBackup?.config.remote != settings.driveRemote
+                || currentBackup?.config.schedule != settings.backupSchedule
+            if needsRestart {
+                await homeBase.stop()
+                do { _ = try await homeBase.start(settings) }
+                catch { model?.note = "The home base didn't start: \(error.localizedDescription)"; refresh(); return }
+            }
+            if let backup = await homeBase.backup(), backup.status().paused {
+                try? await Task.detached { try backup.resume() }.value
+            }
+            await homeBase.nudgeBackup()
+            if !settings.backupSchedule.isAllowed(at: Date()) {
+                model?.note = "Backup is ready. Uploads start at \(Self.clock(settings.backupSchedule.nextWindowStart(after: Date()))), or switch When to Any time."
+            }
             refresh()
         }
     }
@@ -197,6 +213,7 @@ import FindGoodKit
             guard let backup = await homeBase.backup() else { return }
             do {
                 try await Task.detached { if paused { try backup.pause() } else { try backup.resume() } }.value
+                if !paused { await homeBase.nudgeBackup() }
             } catch {
                 model?.note = "Couldn't \(paused ? "pause" : "resume") it: \(error.localizedDescription)"
             }

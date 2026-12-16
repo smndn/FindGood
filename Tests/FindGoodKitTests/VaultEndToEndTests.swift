@@ -366,10 +366,14 @@ final class VaultEndToEndTests: XCTestCase {
         let address = try await start(settings(drive: true))
         let made = await base.backup()
         let backup = try XCTUnwrap(made)
-        let result = try await backup.run()
-        XCTAssertEqual(result.stopReason, .completed, result.message)
-        XCTAssertEqual(Set(result.verifiedFiles), [relative, "MAY-26/BOM-KUL-ADL/X4/VID_20260512_101500_00_001.insv",
-                                                    "MAY-26/BOM-KUL-ADL/X4/LRV_20260512_101500_01_001.lrv"])
+        // HomeBase runs DriveBackup automatically on its schedule (.anyTime here); wait for that pass to finish.
+        let deadline = Date().addingTimeInterval(10)
+        while (backup.status().filesBackedUp < 3 || backup.isRunning) && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let verifiedPaths = Set((backup.store.loadLedger()?.entries.values.filter(\.isVerified).map(\.relativePath)) ?? [])
+        XCTAssertEqual(verifiedPaths, [relative, "MAY-26/BOM-KUL-ADL/X4/VID_20260512_101500_00_001.insv",
+                                       "MAY-26/BOM-KUL-ADL/X4/LRV_20260512_101500_01_001.lrv"])
         XCTAssertEqual(try sha(drive.appendingPathComponent(relative)), try sha(file))
 
         // The Drive mirror is a location of the library, and each clip has a verified copy there.
@@ -412,7 +416,10 @@ final class VaultEndToEndTests: XCTestCase {
         _ = try await start(settings(drive: true))
         let made = await base.backup()
         let backup = try XCTUnwrap(made)
-        _ = try await backup.run()
+        let deadline = Date().addingTimeInterval(10)
+        while (backup.status().filesBackedUp < 1 || backup.isRunning) && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
         let driveId = try XCTUnwrap(try library.locations().drive?.id)
         XCTAssertNil(try library.record(record.id)?.location(at: driveId))
     }

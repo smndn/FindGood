@@ -33,6 +33,22 @@ final class VaultJobs: @unchecked Sendable {
     /// The finished job's file.
     func resultFile(_ id: String) -> URL? { lock.withLock { jobs[id]?.state == .done ? files[id] : nil } }
 
+    /// Notes that a finished export result was completely downloaded, removes its media file to free disk space,
+    /// and writes a marker so housekeeping removes the job folder too.
+    func markDownloaded(_ id: String) {
+        let file: URL? = lock.withLock {
+            let f = files.removeValue(forKey: id)
+            return f
+        }
+        let dir = folder.appendingPathComponent(id, isDirectory: true)
+        if FileManager.default.fileExists(atPath: dir.path) {
+            FileManager.default.createFile(atPath: dir.appendingPathComponent(HomeBaseHousekeeping.downloadedMarker).path, contents: Data())
+        }
+        if let file {
+            try? FileManager.default.removeItem(at: file)
+        }
+    }
+
     /// Queues `work`, which writes its file into the folder it is given and says what it made.
     func start(kind: String, clipId: String?, request: VaultExportRequest?,
                work: @escaping @Sendable (URL) async throws -> (file: URL, contentType: String, duration: Double?)) -> VaultJob {

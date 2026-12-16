@@ -119,7 +119,7 @@ public enum VaultInit {
         var masterAttached = false
         if let given = options.master?.trimmingCharacters(in: .whitespacesAndNewlines), !given.isEmpty {
             let masterPath = URL(fileURLWithPath: (given as NSString).expandingTildeInPath, isDirectory: true).standardizedFileURL.path
-            guard !samePath(masterPath, rootPath) else { throw FindGoodError.invalid("The master can't be the library folder itself.") }
+            try validateMaster(masterPath, for: library)
             masterAttached = volumes.exists(masterPath)
             let seenUUID = masterAttached ? volumes.uuidOfVolume(masterPath) : nil
             if let wanted = options.masterUUID, let seenUUID, wanted.caseInsensitiveCompare(seenUUID) != .orderedSame {
@@ -266,6 +266,33 @@ public enum VaultInit {
         let made = pathForms(path)
         cache[path] = made
         return made
+    }
+
+    /// Checks that `masterPath` is a valid raw-footage archive for `library`: never the library folder itself,
+    /// never inside the library folder, and never a folder that holds a `.findgood` of its own.
+    public static func validateMaster(_ masterPath: String, for library: Library) throws {
+        let rootPath = library.root.standardizedFileURL.path
+        guard !samePath(masterPath, rootPath) else {
+            throw FindGoodError.invalid("The master folder can't be the library folder itself. Choose the archive folder FindGood scans for footage.")
+        }
+        guard !isInside(masterPath, of: rootPath) else {
+            throw FindGoodError.invalid("The master folder can't be inside the library folder. Choose the archive folder FindGood scans for footage.")
+        }
+        let dotFindGood = URL(fileURLWithPath: masterPath, isDirectory: true).appendingPathComponent(".findgood")
+        guard !FileManager.default.fileExists(atPath: dotFindGood.path) else {
+            throw FindGoodError.invalid("That folder holds a FindGood library (.findgood), so it can't be an add-only master. Choose the raw footage archive folder instead.")
+        }
+    }
+
+    static func isInside(_ child: String, of parent: String) -> Bool {
+        let parentForms = pathForms(parent)
+        for childForm in pathForms(child) {
+            for parentForm in parentForms {
+                let prefix = parentForm == "/" ? "/" : parentForm + "/"
+                if childForm.hasPrefix(prefix) { return true }
+            }
+        }
+        return false
     }
 
     static func samePath(_ a: String?, _ b: String) -> Bool {

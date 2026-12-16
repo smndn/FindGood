@@ -72,6 +72,7 @@ public struct BackupRunResult: Equatable, Sendable {
         case uploadLimitReached
         case cancelled
         case completedWithProblems
+        case alreadyRunning
     }
 
     public var stopReason: StopReason
@@ -134,6 +135,7 @@ public final class DriveBackup: @unchecked Sendable {
     private var liveBytesPerSecond: Double?
     private var activeTask: Task<Void, Never>?
     private var pauseRequested = false
+    private var runningLocally = false
 
     /// `stateFolder`: the home base's (`VaultServer.defaultStateFolder`); the ledger goes in its `backup/<location id>/`.
     public init(
@@ -157,8 +159,10 @@ public final class DriveBackup: @unchecked Sendable {
         let now = clock()
         let ledger = store.loadLedger()
         let locationId = located.locationId
+        let held = store.isRunLockHeld()
         if var persisted = store.loadStatus() {
             persisted.locationId = locationId
+            persisted.running = held
             if let ledger {
                 persisted.paused = ledger.paused
                 persisted.bytesToday = ledger.bytesSent(before: now)
@@ -169,12 +173,18 @@ public final class DriveBackup: @unchecked Sendable {
                 locationId: locationId,
                 bytesToday: ledger?.bytesSent(before: now) ?? 0,
                 paused: ledger?.paused ?? false,
+                running: held,
                 lastProblem: ledger?.lastProblem,
                 updated: now,
                 bytesPerSecond: ledger?.measuredBytesPerSecond
             )
         }
         self.pauseRequested = ledger?.paused ?? false
+    }
+
+    /// True only while a backup run is genuinely in progress for this Drive location (in this process or another).
+    public var isRunning: Bool {
+        lock.withLock { runningLocally } || store.isRunLockHeld()
     }
 
     /// Current backup status (totals, backed up, bytes today, paused, last problem, speed & ETA).
@@ -185,8 +195,10 @@ public final class DriveBackup: @unchecked Sendable {
         let plan = store.loadPlan()
         lock.lock()
         let liveSpeed = liveBytesPerSecond
+        let runningNow = runningLocally
         var current = cachedStatus
         lock.unlock()
+        current.running = runningNow || store.isRunLockHeld()
 
         if let ledger {
             current.locationId = locationId
@@ -302,14 +314,79 @@ public final class DriveBackup: @unchecked Sendable {
         dryRun: Bool = false,
         onEvent: (@Sendable (BackupEvent) -> Void)? = nil
     ) async throws -> BackupRunResult {
-        var result = try await pass(clips: clips, existingPlan: existingPlan, dryRun: dryRun, onEvent: onEvent)
-        guard !dryRun, let catalogue else { return result }
-        do {
-            try catalogue.record(self)
-        } catch {
-            result.message += " The catalogue couldn't be updated: \((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)"
+        var runLock: BackupLedgerStore.RunLock?
+        if !dryRun {
+            guard let acquired = try store.tryAcquireRunLock() else {
+                let msg = "A backup to this Google Drive folder is already running."
+                let st = status()
+                let fallbackPlan = existingPlan ?? store.loadPlan() ?? BackupPlan(
+                    masterRoot: config.masterRoot.path,
+                    remote: config.remote,
+                    folders: config.folders,
+                    totalFiles: st.filesTotal,
+                    totalBytes: st.bytesTotal,
+                    alreadyBackedUpFiles: st.filesBackedUp,
+                    alreadyBackedUpBytes: st.bytesBackedUp,
+                    items: []
+                )
+                onEvent?(.stopped(.alreadyRunning, msg))
+                return BackupRunResult(
+                    stopReason: .alreadyRunning,
+                    message: msg,
+                    status: st,
+                    plan: fallbackPlan,
+                    verifiedFiles: [],
+                    verifiedClipLocations: [],
+                    mismatches: [],
+                    skippedOverwrites: [],
+                    failedFiles: []
+                )
+            }
+            runLock = acquired
+            lock.withLock {
+                runningLocally = true
+                cachedStatus.running = true
+            }
         }
+        defer {
+            if let runLock {
+                lock.withLock {
+                    runningLocally = false
+                    cachedStatus.running = false
+                }
+                runLock.release()
+                if var persisted = store.loadStatus(), persisted.running {
+                    persisted.running = false
+                    try? store.saveStatus(persisted)
+                }
+            }
+        }
+
+        var result = try await pass(clips: clips, existingPlan: existingPlan, dryRun: dryRun, onEvent: onEvent)
+        if !dryRun, let catalogue {
+            do {
+                try catalogue.record(self)
+            } catch {
+                result.message += " The catalogue couldn't be updated: \((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)"
+            }
+        }
+        result.status.running = false
         return result
+    }
+
+    /// Records a plain-English problem on the ledger and status when a run fails before reaching the upload loop.
+    internal func recordProblem(_ message: String) {
+        let now = clock()
+        let updated: BackupStatus? = try? store.withLock {
+            var ledger = loadOrCreateLedger(now: now)
+            ledger.lastProblem = message
+            ledger.updatedAt = now
+            try store.saveLedger(ledger)
+            return rebuildAndSaveStatus(ledger: ledger, plan: store.loadPlan(), now: now, alreadyLocked: true)
+        }
+        if let updated {
+            lock.withLock { cachedStatus = updated }
+        }
     }
 
     private func pass(
@@ -1093,6 +1170,7 @@ public final class DriveBackup: @unchecked Sendable {
 
         lock.lock()
         let speed = liveBytesPerSecond ?? ledger.measuredBytesPerSecond
+        let runningNow = runningLocally
         lock.unlock()
 
         let bytesRemaining = max(Int64(0), bytesTotal - bytesBackedUp)
@@ -1113,6 +1191,7 @@ public final class DriveBackup: @unchecked Sendable {
             bytesBackedUp: bytesBackedUp,
             bytesToday: ledger.bytesSent(before: now),
             paused: ledger.paused,
+            running: runningNow,
             lastProblem: ledger.lastProblem,
             updated: now,
             bytesPerSecond: speed,

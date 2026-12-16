@@ -48,9 +48,12 @@ import FindGoodKit
         self.model = model
         let settings = self.settings
         model.isBase = settings.isOn
+        model.isAdmin = settings.isOn
         model.port = Int(settings.port)
         model.masterRoot = settings.masterRoot
+        model.stateFolder = settings.stateFolder
         model.accountBases = nil
+        refreshStateFolderSize(for: settings)
         if let base = link.base {
             model.connection = .connected(name: base.name, route: VaultLink.route(base.url))
             model.address = base.url.host ?? ""
@@ -73,6 +76,7 @@ import FindGoodKit
     func setHomeBase(_ on: Bool) {
         guard let model else { return }
         model.isBase = on
+        model.isAdmin = on
         model.problem = nil
         guard update({ $0.isOn = on }) else { return }
         restart { [weak self] in self?.refreshClients() }
@@ -90,6 +94,26 @@ import FindGoodKit
         model?.masterRoot = path
         guard update({ $0.masterRoot = path }) else { return }
         if settings.isOn { restart() }
+    }
+
+    func setStateFolder(_ path: String?) {
+        let trimmed = path?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = (trimmed?.isEmpty == false) ? trimmed : nil
+        model?.stateFolder = normalized
+        guard update({ $0.stateFolder = normalized }) else { return }
+        refreshStateFolderSize(for: settings)
+        if settings.isOn { restart() }
+    }
+
+    func refreshStateFolderSize(for currentSettings: HomeBaseSettings? = nil) {
+        let s = currentSettings ?? settings
+        let folder: URL = (s.stateFolder?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? s.resolvedStateFolder
+            : homeBase.stateFolder
+        Task { [weak self] in
+            let bytes = await Task.detached(priority: .utility) { HomeBaseHousekeeping.folderSize(folder) }.value
+            self?.model?.stateFolderBytes = bytes
+        }
     }
 
     /// Starts the base as the settings are now (stopping it first), or stops it when they say off. One at a time.
@@ -114,6 +138,7 @@ import FindGoodKit
                 await self.homeBase.stop()
                 self.apply(await self.homeBase.status())
             }
+            self.refreshStateFolderSize(for: settings)
             then?()
         }
     }
@@ -166,8 +191,24 @@ import FindGoodKit
     // MARK: Devices
 
     func refreshClients() {
+        let folders = Set(settings.libraryFolders + appLibraries())
+        var drives: [BaseMirrorDrive] = []
+        var seen = Set<String>()
+        for path in folders.sorted() where !path.isEmpty {
+            let root = URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true)
+            guard let registry = try? Library(root: root).locations() else { continue }
+            for loc in registry.locations where loc.kind == .volume && loc.role == .mirror {
+                if seen.insert(loc.id).inserted {
+                    drives.append(BaseMirrorDrive(id: loc.id, name: loc.name, root: loc.root))
+                }
+            }
+        }
+        let driveNames = Dictionary(uniqueKeysWithValues: drives.map { ($0.id, $0.name) })
+        model?.mirrorDrives = drives
         model?.clients = homeBase.tokens.list().map { token in
-            BaseClient(id: token.id, name: token.name, kind: Self.kind(token.name), scopes: token.scopes.map(\.rawValue), lastSeen: token.lastUsed)
+            let driveName = token.locationId.map { driveNames[$0] ?? $0 }
+            return BaseClient(id: token.id, name: token.name, kind: Self.kind(token.name), scopes: token.scopes.map(\.rawValue),
+                              lastSeen: token.lastUsed, driveId: token.locationId, driveName: driveName)
         }
     }
 
@@ -181,6 +222,21 @@ import FindGoodKit
 
     func remove(client: String) {
         do { _ = try homeBase.tokens.revoke(client) } catch { model?.problem = "Couldn't remove it: \(error.localizedDescription)" }
+        refreshClients()
+    }
+
+    func rebind(client: String, to locationId: String?) {
+        guard model?.isBase == true, model?.isAdmin == true else {
+            model?.problem = "Only an admin on the home base can move a device to another drive."
+            return
+        }
+        let trimmed = locationId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = (trimmed?.isEmpty == false) ? trimmed : nil
+        do {
+            _ = try homeBase.tokens.rebind(client, to: target)
+        } catch {
+            model?.problem = "Couldn't move it: \(error.localizedDescription)"
+        }
         refreshClients()
     }
 

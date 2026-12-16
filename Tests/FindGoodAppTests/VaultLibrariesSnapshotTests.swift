@@ -118,6 +118,14 @@ final class VaultLibrariesSnapshotTests: XCTestCase {
         try render(VaultLibrariesLocationsSheet(model: m, library: broll), width: 580, "locations")
         let overlay = try XCTUnwrap(m.libraries.first { $0.kind == .foundOnline })
         try render(VaultLibrariesLocationsSheet(model: m, library: overlay), width: 580, "locations-drive-not-set-up", darkToo: false)
+
+        m.needsALook = VaultLibrariesFixture.defaultNeedsALook()
+        try render(VaultNeedsALookSheet(model: m, library: broll), width: 620, "needs-a-look")
+
+        var preVault = broll
+        preVault.needsSetUp = true
+        preVault.setUpMasterPath = "/Volumes/LocalRAID/FlightFormula/RawFootage"
+        try render(VaultLibrariesSetUpSheet(model: m, library: preVault), width: 540, "setup-vault", darkToo: false)
     }
 
     // MARK: Where it is

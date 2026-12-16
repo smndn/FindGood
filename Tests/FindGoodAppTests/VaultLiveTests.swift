@@ -99,7 +99,8 @@ final class VaultLiveTests: XCTestCase {
         let set = try XCTUnwrap(model.libraries.first)
         XCTAssertEqual(set.id, info.id)
         XCTAssertFalse(set.needsSetUp)
-        XCTAssertEqual(try library.locations().master?.root, library.root.path, "A library without a known archive is its own master")
+        XCTAssertNil(try library.locations().master, "A B-roll library without a known archive stays a mirror, never an add-only master")
+        XCTAssertEqual(try library.locations().location(of: library)?.role, .mirror)
 
         await model.rename(set.id, to: "Flight Formula B-roll")
         await source.settle()
@@ -286,12 +287,129 @@ final class VaultLiveTests: XCTestCase {
         let night = Calendar.current.date(bySettingHour: 2, minute: 0, second: 0, of: Date())!
         let noon = Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: Date())!
         let status = BackupStatus(locationId: "loc_x", filesTotal: 10, filesBackedUp: 3, bytesTotal: 1_000, bytesBackedUp: 300)
-        XCTAssertEqual(VaultBackupLive.progress(status, schedule: .overnight, kitSchedule: .overnight, remote: "r", folders: ["RawFootage"], now: night).phase, .running)
+        var active = status; active.running = true
+        XCTAssertEqual(VaultBackupLive.progress(active, schedule: .overnight, kitSchedule: .overnight, remote: "r", folders: ["RawFootage"], now: night).phase, .running)
+        XCTAssertEqual(VaultBackupLive.progress(status, schedule: .overnight, kitSchedule: .overnight, remote: "r", folders: ["RawFootage"], now: night).phase, .idle)
         XCTAssertEqual(VaultBackupLive.progress(status, schedule: .overnight, kitSchedule: .overnight, remote: "r", folders: ["RawFootage"], now: noon).phase,
                        .waitingForWindow("11 pm"))
         var paused = status; paused.paused = true
         XCTAssertEqual(VaultBackupLive.progress(paused, schedule: .anyTime, kitSchedule: nil, remote: "r", folders: [], now: noon).phase, .paused)
         var done = status; done.bytesBackedUp = 1_000
         XCTAssertEqual(VaultBackupLive.progress(done, schedule: .anyTime, kitSchedule: nil, remote: "r", folders: [], now: noon).phase, .caughtUp)
+    }
+
+    func testBackupPageShowsBackingUpOnlyWhileRunning() {
+        let night = Calendar.current.date(bySettingHour: 2, minute: 0, second: 0, of: Date())!
+        let idle = BackupStatus(locationId: "loc_x", filesTotal: 10, filesBackedUp: 3, bytesTotal: 1_000, bytesBackedUp: 300, running: false)
+        let idleProgress = VaultBackupLive.progress(idle, schedule: .overnight, kitSchedule: .overnight, remote: "r", folders: ["RawFootage"], now: night)
+        XCTAssertNotEqual(idleProgress.phase, .running, "Must not claim Backing up when no run is active")
+        XCTAssertFalse(idleProgress.headline.lowercased().contains("backing up"), "Headline must not say Backing up while idle: \(idleProgress.headline)")
+
+        var active = idle; active.running = true
+        let activeProgress = VaultBackupLive.progress(active, schedule: .overnight, kitSchedule: .overnight, remote: "r", folders: ["RawFootage"], now: night)
+        XCTAssertEqual(activeProgress.phase, .running)
+        XCTAssertTrue(activeProgress.headline.hasPrefix("Backing up"))
+
+        var broken = idle; broken.lastProblem = "Google Drive didn't answer."
+        let brokenProgress = VaultBackupLive.progress(broken, schedule: .overnight, kitSchedule: .overnight, remote: "r", folders: ["RawFootage"], now: night)
+        XCTAssertNotEqual(brokenProgress.phase, .running)
+        XCTAssertEqual(brokenProgress.headline, "Google Drive didn't answer.")
+    }
+
+    func testSetUpForTheVaultNeverMakesTravelBrollCopyIntoAMaster() async throws {
+        let (library, _) = try oldLibrary()
+        // No archive folder (e.g. a travel SSD copy on a laptop): Set Up must leave it as a mirror, never an add-only master.
+        let (model, source) = live([VaultLibraryFolder(root: library.root, kind: .broll, records: nil, chosen: true, master: nil)])
+        await source.settle()
+        let card = try XCTUnwrap(model.libraries.first)
+
+        await model.setUp(card.id)
+        await source.settle()
+        XCTAssertNil(model.problem)
+        let registry = try library.locations()
+        XCTAssertNil(registry.master, "A B-roll copy without an archive folder must never become an add-only master")
+        let here = try XCTUnwrap(registry.location(of: library))
+        XCTAssertEqual(here.role, .mirror)
+        XCTAssertFalse(here.addOnly)
+
+        // Setting up B-roll with a confirmed archive registers the archive as add-only master and keeps library as mirror.
+        let broll2 = Library(root: temp.appendingPathComponent("B-Roll-2", isDirectory: true))
+        try broll2.label(.broll, name: "B-Roll 2")
+        let archive = temp.appendingPathComponent("LocalRAID/RawFootage", isDirectory: true)
+        try FileManager.default.createDirectory(at: archive, withIntermediateDirectories: true)
+        let (model2, source2) = live([VaultLibraryFolder(root: broll2.root, kind: .broll, records: nil, chosen: true, master: archive)])
+        await source2.settle()
+        let card2 = try XCTUnwrap(model2.libraries.first)
+        XCTAssertEqual(card2.setUpMasterPath, archive.standardizedFileURL.path)
+
+        // Refuses a master equal to library, inside library, or containing .findgood.
+        await model2.setUp(card2.id, master: broll2.root.path)
+        XCTAssertNotNil(model2.problem)
+        model2.problem = nil
+        let nested = broll2.root.appendingPathComponent("Nested", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        await model2.setUp(card2.id, master: nested.path)
+        XCTAssertNotNil(model2.problem)
+        model2.problem = nil
+        await model2.setUp(card2.id, master: library.root.path)
+        XCTAssertNotNil(model2.problem)
+        model2.problem = nil
+
+        // Valid archive succeeds.
+        await model2.setUp(card2.id, master: archive.path)
+        await source2.settle()
+        XCTAssertNil(model2.problem)
+        let reg2 = try broll2.locations()
+        XCTAssertEqual(reg2.master?.root, archive.standardizedFileURL.path)
+        XCTAssertEqual(reg2.master?.addOnly, true)
+        XCTAssertEqual(reg2.location(of: broll2)?.role, .mirror)
+
+        // Overlay library becomes its own master (not add-only).
+        let overlay = Library(root: temp.appendingPathComponent("Overlay", isDirectory: true))
+        try overlay.label(.overlay, name: "Overlay")
+        let (model3, source3) = live([VaultLibraryFolder(root: overlay.root, kind: .overlay, records: nil, chosen: true)])
+        await source3.settle()
+        let card3 = try XCTUnwrap(model3.libraries.first)
+        await model3.setUp(card3.id, master: nil)
+        await source3.settle()
+        XCTAssertNil(model3.problem)
+        XCTAssertEqual(try overlay.locations().master?.root, overlay.root.standardizedFileURL.path)
+        XCTAssertEqual(try overlay.locations().master?.addOnly, false)
+    }
+
+    func testNeedsALookLoadsAndResolvesInLibrariesModel() async throws {
+        let (library, record) = try oldLibrary()
+        let info = try library.label(.broll, name: "Flight Formula B-roll")
+        try library.saveLocations(LocationRegistry(locations: [
+            VaultLocation(name: "Travel SSD", kind: .volume, role: .mirror, root: library.root.path)
+        ]))
+        let stamp = VaultStamp(ms: 1_778_000_000_000, counter: 1, device: "dev_laptop")
+        try FileIO.writeAtomically(try FileIO.encoder.encode(NeedsALookList(items: [
+            NeedsALookItem(id: "nal_app1", libraryId: info.id ?? "", clipId: record.id, field: .rating,
+                           masterValue: "3", mirrorValue: "5", fromDevice: "dev_laptop",
+                           entrySeq: 1, entryStamp: stamp, entryBaseRev: 0, masterRev: 1,
+                           reason: "Rated 3 on base, 5 on laptop.")
+        ])), to: VaultNeedsALook.needsALookURL(in: library))
+        try FileIO.writeAtomically(try FileIO.encoder.encode(PendingDeleteList(requests: [
+            DeleteRequest(id: "del_app1", libraryId: info.id ?? "", clipId: record.id, fromDevice: "dev_laptop",
+                          entrySeq: 2, stamp: stamp, reason: "Shaky shot")
+        ])), to: VaultNeedsALook.pendingDeletesURL(in: library))
+
+        let (model, source) = live([VaultLibraryFolder(root: library.root, kind: .broll, records: nil, chosen: true)])
+        await source.settle()
+        let card = try XCTUnwrap(model.libraries.first)
+        XCTAssertEqual(card.needsALookCount, 2)
+
+        await model.loadNeedsALook(card.id)
+        XCTAssertEqual(model.needsALook.conflicts.count, 1)
+        XCTAssertEqual(model.needsALook.conflicts.first?.clipName, "VID_0001.mp4")
+        XCTAssertEqual(model.needsALook.deletes.count, 1)
+
+        await model.resolveConflict(card.id, itemId: "nal_app1", takeMirror: true)
+        await model.resolveDelete(card.id, requestId: "del_app1", delete: false)
+        await source.settle()
+        XCTAssertTrue(model.needsALook.isEmpty)
+        XCTAssertEqual(model.libraries.first?.needsALookCount, 0)
+        XCTAssertEqual(try library.record(record.id)?.rating, 5)
     }
 }

@@ -73,9 +73,11 @@ public struct HTTPResponse: Sendable {
     public var status: Int
     public var headers: [(String, String)]
     public var body: Body
+    /// Called once the whole response body has been handed to the network cleanly (never on error or early close).
+    public var onSent: (@Sendable () -> Void)?
 
-    public init(status: Int, headers: [(String, String)] = [], body: Body = .none) {
-        self.status = status; self.headers = headers; self.body = body
+    public init(status: Int, headers: [(String, String)] = [], body: Body = .none, onSent: (@Sendable () -> Void)? = nil) {
+        self.status = status; self.headers = headers; self.body = body; self.onSent = onSent
     }
 
     public var bodyLength: Int64 {

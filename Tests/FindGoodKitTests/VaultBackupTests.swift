@@ -958,6 +958,112 @@ final class VaultBackupTests: XCTestCase {
         XCTAssertEqual(retry.stopReason, .budgetReached)
         XCTAssertTrue(retry.verifiedFiles.isEmpty)
     }
+
+    // MARK: - N14: Single backup run at a time per Drive location
+
+    func testSecondConcurrentBackupRunIsRefused() async throws {
+        try writeFile(under: masterRoot, relativePath: "RawFootage/MAY-26/SYD-MEL/clip.mov", content: String(repeating: "A", count: 2048))
+
+        let firstEnteredCopy = DispatchSemaphore(value: 0)
+        let allowFirstToFinish = DispatchSemaphore(value: 0)
+        let firstRunner = FakeRcloneRunner(remoteRoot: remoteRoot)
+        firstRunner.onCopyStarted = {
+            firstEnteredCopy.signal()
+            _ = allowFirstToFinish.wait(timeout: .now() + 10)
+        }
+
+        let locationId = "loc_singlebackuprun1234567890"
+        let config = BackupConfig(masterRoot: masterRoot, remote: remoteRoot.path, folders: ["RawFootage"], locationId: locationId, schedule: .anyTime)
+        let first = DriveBackup(config: config, runner: firstRunner, stateFolder: stateFolder)
+
+        let firstTask = Task { try await first.run() }
+        XCTAssertEqual(firstEnteredCopy.wait(timeout: .now() + 5), .success, "First run should reach copy")
+        XCTAssertTrue(first.isRunning)
+        XCTAssertTrue(first.status().running)
+
+        // A second DriveBackup for the same Drive location (e.g. CLI while app is running) must be refused plainly.
+        let secondRunner = FakeRcloneRunner(remoteRoot: remoteRoot)
+        let second = DriveBackup(config: config, runner: secondRunner, stateFolder: stateFolder)
+        XCTAssertTrue(second.isRunning)
+        XCTAssertTrue(second.status().running)
+        let secondResult = try await second.run()
+
+        // A different Drive location is independent and is NOT blocked by the first location's lock.
+        let otherRemote = tempRoot.appendingPathComponent("remote-other", isDirectory: true)
+        try FileManager.default.createDirectory(at: otherRemote, withIntermediateDirectories: true)
+        let otherConfig = BackupConfig(masterRoot: masterRoot, remote: otherRemote.path, folders: ["RawFootage"], locationId: "loc_otherbackuprun1234567890", schedule: .anyTime)
+        let otherBackup = DriveBackup(config: otherConfig, runner: FakeRcloneRunner(remoteRoot: otherRemote), stateFolder: stateFolder)
+        let otherResult = try await otherBackup.run()
+        XCTAssertEqual(otherResult.stopReason, .completed)
+
+        allowFirstToFinish.signal()
+        let firstResult = try await firstTask.value
+
+        XCTAssertEqual(firstResult.stopReason, .completed)
+        XCTAssertFalse(first.isRunning)
+        XCTAssertFalse(first.status().running)
+        XCTAssertEqual(secondResult.stopReason, .alreadyRunning)
+        XCTAssertTrue(secondRunner.recordedCalls.filter { $0.first == "copy" }.isEmpty, "Second run must never invoke rclone copy while first is running")
+        XCTAssertTrue(secondResult.verifiedFiles.isEmpty)
+        XCTAssertTrue(secondResult.message.lowercased().contains("already"), "Expected plain 'already running' message, got: \(secondResult.message)")
+
+        // Once the first run finishes, another run acquires the lock cleanly.
+        let thirdResult = try await second.run()
+        XCTAssertEqual(thirdResult.stopReason, .completed)
+    }
+
+    func testCrossProcessBackupLockRefusesSecondRun() async throws {
+        try writeFile(under: masterRoot, relativePath: "RawFootage/MAY-26/SYD-MEL/clip.mov", content: String(repeating: "B", count: 1024))
+        let locationId = "loc_crossproclock123456789012"
+        let config = BackupConfig(masterRoot: masterRoot, remote: remoteRoot.path, folders: ["RawFootage"], locationId: locationId, schedule: .anyTime)
+        let runner = FakeRcloneRunner(remoteRoot: remoteRoot)
+        let backup = DriveBackup(config: config, runner: runner, stateFolder: stateFolder)
+
+        try FileManager.default.createDirectory(at: backup.store.backupDirectory, withIntermediateDirectories: true)
+        let lockPath = backup.store.runLockURL.path
+
+        // Hold an exclusive flock in a separate child process (simulating CLI vs app).
+        let holder = Process()
+        holder.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        holder.arguments = ["-c", """
+        import fcntl, os, sys
+        fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        sys.stdout.write("LOCKED\\n")
+        sys.stdout.flush()
+        sys.stdin.read()
+        """, lockPath]
+        let outPipe = Pipe()
+        let inPipe = Pipe()
+        holder.standardOutput = outPipe
+        holder.standardInput = inPipe
+        try holder.run()
+        defer {
+            try? inPipe.fileHandleForWriting.close()
+            holder.terminate()
+            holder.waitUntilExit()
+        }
+
+        // Wait for child to print LOCKED.
+        let locked = outPipe.fileHandleForReading.availableData
+        XCTAssertTrue(String(data: locked, encoding: .utf8)?.contains("LOCKED") == true)
+
+        XCTAssertTrue(backup.isRunning)
+        XCTAssertTrue(backup.status().running)
+        let blocked = try await backup.run()
+        XCTAssertEqual(blocked.stopReason, .alreadyRunning)
+        XCTAssertTrue(blocked.message.lowercased().contains("already"))
+        XCTAssertTrue(runner.recordedCalls.isEmpty, "Must not even call rclone when another process holds the run lock")
+
+        // Release the child process's lock and verify backup runs cleanly now.
+        try inPipe.fileHandleForWriting.close()
+        holder.waitUntilExit()
+
+        XCTAssertFalse(backup.isRunning)
+        let after = try await backup.run()
+        XCTAssertEqual(after.stopReason, .completed)
+        XCTAssertEqual(after.verifiedFiles, ["RawFootage/MAY-26/SYD-MEL/clip.mov"])
+    }
 }
 
 // MARK: - Test doubles

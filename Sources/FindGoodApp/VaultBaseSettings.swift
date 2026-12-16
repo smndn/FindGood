@@ -6,6 +6,7 @@ import FindGoodKit
 /// other Mac: connecting to the base.
 struct VaultBaseSettings: View {
     @ObservedObject var model: VaultBaseModel
+    @State private var rebinding: BaseClient?
 
     @MainActor init(model: VaultBaseModel? = nil) { self.model = model ?? .shared }
 
@@ -47,6 +48,14 @@ struct VaultBaseSettings: View {
             }
         }
         .formStyle(.grouped)
+        .sheet(item: $rebinding) { client in
+            VaultRebindDriveSheet(client: client, drives: model.mirrorDrives) { target in
+                model.service.rebind(client: client.id, to: target)
+                rebinding = nil
+            } cancel: {
+                rebinding = nil
+            }
+        }
     }
 
     // MARK: The base
@@ -69,6 +78,27 @@ struct VaultBaseSettings: View {
                         .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
                     Button("Choose…") { chooseMasterRoot() }.controlSize(.small)
                         .help("The RAID's RawFootage folder. Trips sent home are filed here; nothing in it is moved or deleted.")
+                }
+            }
+            LabeledContent("Base state folder") {
+                HStack(spacing: 6) {
+                    VStack(alignment: .trailing, spacing: 1) {
+                        Text(model.stateFolder ?? "Default (Application Support)")
+                            .font(.system(size: 12, design: model.stateFolder == nil ? .default : .monospaced))
+                            .foregroundStyle(model.stateFolder == nil ? .secondary : .primary)
+                            .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                        if let bytes = model.stateFolderBytes {
+                            Text(bytes == 0 ? "Empty" : VaultWords.size(bytes))
+                                .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: 210, alignment: .trailing)
+                    Button("Choose…") { chooseStateFolder() }.controlSize(.small)
+                        .help("Holds export files, upload scratch and the backup log. Pick an external SSD to save space on this Mac's drive.")
+                    if model.stateFolder != nil {
+                        Button("Default") { model.service.setStateFolder(nil) }.controlSize(.small)
+                            .help("Use Application Support again")
+                    }
                 }
             }
             ForEach(model.addresses, id: \.host) { address in
@@ -103,19 +133,35 @@ struct VaultBaseSettings: View {
                 Text("Nothing yet. Add a device below.").foregroundStyle(.secondary)
             }
             ForEach(model.clients) { client in
-                HStack(spacing: 12) {
-                    Image(systemName: client.symbol).font(.system(size: 15)).foregroundStyle(Tone.ink.opacity(0.75))
-                        .frame(width: 32, height: 32)
-                        .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(client.name).font(.system(size: 13, weight: .semibold))
-                        Text(VaultWords.scopes(client.scopes)).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 12) {
+                        Image(systemName: client.symbol).font(.system(size: 15)).foregroundStyle(Tone.ink.opacity(0.75))
+                            .frame(width: 32, height: 32)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(client.name).font(.system(size: 13, weight: .semibold))
+                            Text(VaultWords.scopes(client.scopes)).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
+                        }
+                        Spacer(minLength: 8)
+                        Text(client.lastSeen.map { VaultWords.ago($0).vaultSentence } ?? "Never").font(.system(size: 11)).foregroundStyle(.secondary)
+                            .help("Last seen")
+                        Button("Remove") { model.service.remove(client: client.id) }.controlSize(.small)
+                            .help("It will need a new code to connect again")
                     }
-                    Spacer(minLength: 8)
-                    Text(client.lastSeen.map { VaultWords.ago($0).vaultSentence } ?? "Never").font(.system(size: 11)).foregroundStyle(.secondary)
-                        .help("Last seen")
-                    Button("Remove") { model.service.remove(client: client.id) }.controlSize(.small)
-                        .help("It will need a new code to connect again")
+                    if client.driveId != nil || (model.isBase && model.isAdmin && client.kind == .mac && !model.mirrorDrives.isEmpty) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "externaldrive").font(.system(size: 11)).foregroundStyle(.secondary)
+                            Text("Travel drive: \(client.driveName ?? client.driveId ?? "Not bound yet")")
+                                .font(.system(size: 11)).foregroundStyle(.secondary)
+                                .lineLimit(1).truncationMode(.middle)
+                            Spacer(minLength: 8)
+                            if model.isBase && model.isAdmin {
+                                Button("Move to another drive…") { rebinding = client }.controlSize(.small)
+                                    .help("Bind this device to a different travel drive, or let it pick the next drive it syncs with")
+                            }
+                        }
+                        .padding(.leading, 44)
+                    }
                 }
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel("\(client.name). \(VaultWords.scopes(client.scopes)). Last seen \(client.lastSeen.map { VaultWords.ago($0) } ?? "never").")
@@ -230,9 +276,60 @@ struct VaultBaseSettings: View {
         if panel.runModal() == .OK, let url = panel.url { model.service.setMasterRoot(url.path) }
     }
 
+    private func chooseStateFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.message = "Choose where the home base keeps export files, upload scratch and backup state (such as a folder on an external SSD)."
+        panel.prompt = "Choose"
+        if panel.runModal() == .OK, let url = panel.url { model.service.setStateFolder(url.path) }
+    }
+
     private var digits: String { model.code.filter(\.isNumber) }
     private var isFailed: Bool { if case .failed = model.connection { true } else { false } }
     private func connectWithCode() { if digits.count == 6 { model.service.connect(code: digits) } }
+}
+
+/// Admin sheet to move a paired device's token to another travel drive (`VaultTokens.rebind`).
+struct VaultRebindDriveSheet: View {
+    let client: BaseClient
+    let drives: [BaseMirrorDrive]
+    let apply: (String?) -> Void
+    let cancel: () -> Void
+    @State private var selection: String
+
+    init(client: BaseClient, drives: [BaseMirrorDrive], apply: @escaping (String?) -> Void, cancel: @escaping () -> Void) {
+        self.client = client
+        self.drives = drives
+        self.apply = apply
+        self.cancel = cancel
+        _selection = State(initialValue: client.driveId ?? "")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Move “\(client.name)” to another drive").font(.system(size: 15, weight: .semibold))
+            Text("Each paired device keeps to its own travel drive. Choose a different drive below, or let it take the next travel drive it syncs with.")
+                .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Picker("Travel drive", selection: $selection) {
+                Text("Next travel drive it syncs with").tag("")
+                ForEach(drives) { drive in
+                    Text(drive.root.map { "\(drive.name) (\($0))" } ?? drive.name).tag(drive.id)
+                }
+            }
+            .pickerStyle(.radioGroup)
+            HStack {
+                Spacer()
+                Button("Cancel", action: cancel).keyboardShortcut(.cancelAction)
+                Button("Move") { apply(selection.isEmpty ? nil : selection) }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
+    }
 }
 
 /// The pairing code, big, with how long it still works.
