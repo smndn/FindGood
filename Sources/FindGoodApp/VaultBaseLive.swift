@@ -115,6 +115,9 @@ import FindGoodKit
             : homeBase.stateFolder
         let masterPath = s.masterRoot?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let master = masterPath.isEmpty ? nil : URL(fileURLWithPath: (masterPath as NSString).expandingTildeInPath, isDirectory: true)
+        // Measured off the main thread, so an older measurement can finish after a newer one: only the newest lands.
+        sizeGeneration += 1
+        let generation = sizeGeneration
         Task { [weak self] in
             let bytes = await Task.detached(priority: .utility) { HomeBaseHousekeeping.folderSize(folder) }.value
             // Free space on the two drives the base writes most to (a master whose drive is off shows nothing).
@@ -122,11 +125,15 @@ import FindGoodKit
                 let onMaster = master.flatMap { FileManager.default.fileExists(atPath: $0.path) ? DiskSpace.readSystem($0) : nil }
                 return (DiskSpace.readSystem(folder), onMaster)
             }.value
-            self?.model?.stateFolderBytes = bytes
-            self?.model?.stateVolume = stateVolume
-            self?.model?.masterVolume = masterVolume
+            guard let self, generation == self.sizeGeneration else { return }
+            self.model?.stateFolderBytes = bytes
+            self.model?.stateVolume = stateVolume
+            self.model?.masterVolume = masterVolume
         }
     }
+
+    /// Goes up with every state-folder measurement asked for (`refreshStateFolderSize`).
+    private var sizeGeneration = 0
 
     /// Starts the base as the settings are now (stopping it first), or stops it when they say off. One at a time.
     private func restart(then: (@MainActor () -> Void)? = nil) {
