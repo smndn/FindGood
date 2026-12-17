@@ -89,7 +89,7 @@ struct VaultLibrarySummary: Identifiable, Equatable {
     var catalogue: VaultCataloguePlace? = nil
     /// Changes made on this library's travel drive (its journal) that the home base hasn't taken yet.
     var pendingSync: Int = 0
-    /// Clips whose only checked copy is on a travel drive: not on the master archive or the Drive backup yet.
+    /// Clips with a copy on a travel drive and no original on the master archive or Drive backup yet.
     var onlyOnMirror: Int = 0
 
     var master: VaultLocationSummary? { locations.first { $0.location.role == .master } }
@@ -459,8 +459,12 @@ enum LibraryWords {
     }
 
     /// The name as said in a sentence: "the Studio" for the home base, else the name.
+    /// Possessive names ("SimonBot’s Mac Studio") already read naturally without "the".
     static func spoken(_ name: String, kind: VaultRoute.Kind) -> String {
-        kind == .base && !name.lowercased().hasPrefix("the ") ? "the " + name : name
+        guard kind == .base else { return name }
+        let lower = name.lowercased()
+        if lower.hasPrefix("the ") || lower.contains("'s ") || lower.contains("’s ") { return name }
+        return "the " + name
     }
 
     /// "From the Studio", "Just 0:12–0:31 from the Studio", "Open it here".

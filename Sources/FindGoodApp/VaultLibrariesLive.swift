@@ -166,7 +166,9 @@ struct VaultLibraryFolder: Sendable {
         }
     }
 
-    /// Clips with a copy on a travel drive and no checked original on the master archive or a backup: only there.
+    /// Clips with a copy on a travel drive and no original on the master archive or a backup: only there.
+    /// An unverified copy linked by `vault-init` still counts as on the master for display (eviction separately
+    /// requires a full SHA-256 check); a copy whose hash disagrees with the record does not.
     nonisolated static func onlyOnMirror(_ records: [ClipRecord], registry: LocationRegistry) -> Int {
         let mirrors = Set(registry.locations.filter { $0.role == .mirror }.map(\.id))
         guard !mirrors.isEmpty else { return 0 }
@@ -174,7 +176,7 @@ struct VaultLibraryFolder: Sendable {
         return records.filter { record in
             let locations = record.locations ?? []
             guard locations.contains(where: { mirrors.contains($0.at) }) else { return false }
-            return !locations.contains { safe.contains($0.at) && $0.isVerifiedOriginal && (record.sha256 == nil || $0.sha256 == record.sha256) }
+            return !locations.contains { safe.contains($0.at) && $0.role == .original && !record.isKnownMismatch($0) }
         }.count
     }
 

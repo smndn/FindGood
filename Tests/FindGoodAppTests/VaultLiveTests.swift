@@ -168,6 +168,17 @@ final class VaultLiveTests: XCTestCase {
         }
         try library.save(record(1, alsoOnTheRaid: false), sidecar: false)
         try library.save(record(2, alsoOnTheRaid: true), sidecar: false)
+        // A clip linked to the RAID by vault-init (not SHA-256 verified yet) is on the RAID, not "only on PNYSSD".
+        var unverifiedOnRaid = ClipRecord(id: "fg1-3123456789abcdef0123456",
+                                          source: .init(root: raid.path, relativePath: "MAY-26/BOM-KUL-ADL/X4/VID_0003.mp4",
+                                                        byteSize: 1_000, modified: Date(timeIntervalSince1970: 1_778_000_000)))
+        unverifiedOnRaid.locations = [
+            ClipLocation(at: mirror.id, role: .original, bytes: 1_000),
+            ClipLocation(at: master.id, role: .original, bytes: 1_000)
+        ]
+        try library.save(unverifiedOnRaid, sidecar: false)
+        XCTAssertEqual(LibraryWords.spoken("SimonBot’s Mac Studio", kind: .base), "SimonBot’s Mac Studio")
+        XCTAssertEqual(LibraryWords.spoken("Studio", kind: .base), "the Studio")
         let journal = MirrorJournal(library: library, deviceId: "dev_laptop")
         _ = try journal.append(libraryId: "lib_x", clipId: "fg1-1123456789abcdef0123456", baseRev: nil, op: .setRating(4))
         _ = try journal.append(libraryId: "lib_x", clipId: "fg1-2123456789abcdef0123456", baseRev: nil, op: .addTags(["A380"]))
