@@ -5,6 +5,8 @@ import Darwin
 public struct BackupConfig: Codable, Equatable, Sendable {
     /// Default rolling 24-hour budget: 700 GB (safely below Google Drive's 750 GB daily cap).
     public static let defaultDailyBudgetBytes: Int64 = 700_000_000_000
+    /// Default per-batch byte target: 4 GB (always takes at least 1 file so big clips upload & verify one at a time).
+    public static let defaultBatchMaxBytes: Int64 = 4_000_000_000
 
     public var masterRoot: URL
     /// rclone destination, e.g. `gdrive:FlightFormula` (or a local directory path in tests).
@@ -21,6 +23,8 @@ public struct BackupConfig: Codable, Equatable, Sendable {
     public var bandwidthLimit: String?
     /// Maximum files passed to each `rclone copy` batch.
     public var batchSize: Int
+    /// Maximum bytes grouped into one `rclone copy` batch (always includes at least 1 file).
+    public var batchMaxBytes: Int64
     /// Re-send files flagged by the planner as already existing on Drive with different content.
     /// Off by default: different remote files are reported plainly and never overwritten unasked.
     public var allowOverwrite: Bool
@@ -34,6 +38,7 @@ public struct BackupConfig: Codable, Equatable, Sendable {
         schedule: BackupSchedule = .overnight,
         bandwidthLimit: String? = nil,
         batchSize: Int = 10,
+        batchMaxBytes: Int64 = BackupConfig.defaultBatchMaxBytes,
         allowOverwrite: Bool = false
     ) {
         self.masterRoot = masterRoot.standardizedFileURL
@@ -44,6 +49,7 @@ public struct BackupConfig: Codable, Equatable, Sendable {
         self.schedule = schedule
         self.bandwidthLimit = bandwidthLimit
         self.batchSize = max(1, batchSize)
+        self.batchMaxBytes = max(1, batchMaxBytes)
         self.allowOverwrite = allowOverwrite
     }
 }
@@ -136,6 +142,9 @@ public final class DriveBackup: @unchecked Sendable {
     private let lock = NSLock()
     private var cachedStatus: BackupStatus
     private var liveBytesPerSecond: Double?
+    private var liveInFlightBytes: Int64?
+    private var liveCurrentFile: String?
+    private var lastLiveStatusSave: Date?
     private var activeTask: Task<Void, Never>?
     private var pauseRequested = false
     private var runningLocally = false
@@ -198,10 +207,24 @@ public final class DriveBackup: @unchecked Sendable {
         let plan = store.loadPlan()
         lock.lock()
         let liveSpeed = liveBytesPerSecond
+        let inFlight = liveInFlightBytes
+        let currentFile = liveCurrentFile
         let runningNow = runningLocally
         var current = cachedStatus
         lock.unlock()
-        current.running = runningNow || store.isRunLockHeld()
+        let externalRunning = !runningNow && store.isRunLockHeld()
+        current.running = runningNow || externalRunning
+        if externalRunning, let persisted = store.loadStatus() {
+            current.inFlightBytes = persisted.inFlightBytes
+            current.currentFile = persisted.currentFile
+            if let s = persisted.bytesPerSecond, s > 0 { current.bytesPerSecond = s }
+        } else if runningNow {
+            current.inFlightBytes = inFlight
+            current.currentFile = currentFile
+        } else {
+            current.inFlightBytes = nil
+            current.currentFile = nil
+        }
 
         if let ledger {
             current.locationId = locationId
@@ -215,9 +238,10 @@ public final class DriveBackup: @unchecked Sendable {
                 current.filesBackedUp = filesDone
                 current.bytesBackedUp = bytesDone
             }
-            let speed = liveSpeed ?? ledger.measuredBytesPerSecond
+            let speed = liveSpeed ?? (externalRunning ? current.bytesPerSecond : nil) ?? ledger.measuredBytesPerSecond
             current.bytesPerSecond = speed
-            let remaining = max(Int64(0), current.bytesTotal - current.bytesBackedUp)
+            let effectiveBackedUp = min(current.bytesTotal, current.bytesBackedUp + max(Int64(0), current.inFlightBytes ?? 0))
+            let remaining = max(Int64(0), current.bytesTotal - effectiveBackedUp)
             if remaining == 0 && current.filesTotal > 0 {
                 current.estimatedSecondsRemaining = 0
             } else if let speed, speed > 0 {
@@ -614,7 +638,7 @@ public final class DriveBackup: @unchecked Sendable {
                 if candidate.relativePath.contains("\n") || candidate.relativePath.contains("\r") {
                     break
                 }
-                if !batch.isEmpty && batchBytes + candidate.bytes > remainingBudget {
+                if !batch.isEmpty && (batchBytes + candidate.bytes > remainingBudget || batchBytes + candidate.bytes > config.batchMaxBytes) {
                     break
                 }
                 batch.append(candidate)
@@ -966,7 +990,9 @@ public final class DriveBackup: @unchecked Sendable {
             "--drive-chunk-size", "256M",
             "--tpslimit", "8",
             "--use-json-log",
-            "--stats", "5s"
+            "--stats", "5s",
+            "--stats-log-level", "NOTICE",
+            "--stats-file-name-length", "0"
         ]
         if !config.allowOverwrite {
             args.append("--ignore-existing")
@@ -1000,13 +1026,14 @@ public final class DriveBackup: @unchecked Sendable {
         let args = copyArguments(filesFromPath: listFile.path)
         let resultBox = ResultBox()
 
+        let fallbackFile = batch.first?.relativePath
+        setLiveProgress(RcloneProgress(bytesTransferred: 0, totalBytes: batch.reduce(0) { $0 + $1.bytes }, bytesPerSecond: 0, currentFile: fallbackFile), fallbackFile: fallbackFile)
+
         let task = Task {
             do {
                 let res = try await self.runner.run(arguments: args) { progress in
                     progressBox.update(progress)
-                    if progress.bytesPerSecond > 0 {
-                        self.setLiveSpeed(progress.bytesPerSecond)
-                    }
+                    self.setLiveProgress(progress, fallbackFile: fallbackFile)
                     onEvent?(.progress(progress))
                 }
                 resultBox.set(.success(res))
@@ -1088,15 +1115,48 @@ public final class DriveBackup: @unchecked Sendable {
         lock.unlock()
     }
 
-    private func setLiveSpeed(_ speed: Double) {
+    private func setLiveProgress(_ progress: RcloneProgress, fallbackFile: String?) {
+        let now = clock()
+        var snapshotToSave: BackupStatus?
         lock.lock()
-        liveBytesPerSecond = speed
+        if progress.bytesPerSecond > 0 {
+            liveBytesPerSecond = progress.bytesPerSecond
+        }
+        if progress.bytesTransferred > 0 {
+            liveInFlightBytes = progress.bytesTransferred
+        }
+        if let file = progress.currentFile, !file.isEmpty {
+            liveCurrentFile = file
+        } else if liveCurrentFile == nil {
+            liveCurrentFile = fallbackFile
+        }
+        let shouldPersist = lastLiveStatusSave.map { now.timeIntervalSince($0) >= 10 } ?? true
+        if shouldPersist {
+            lastLiveStatusSave = now
+            var st = cachedStatus
+            st.running = runningLocally
+            st.inFlightBytes = liveInFlightBytes
+            st.currentFile = liveCurrentFile
+            if let s = liveBytesPerSecond, s > 0 { st.bytesPerSecond = s }
+            let effective = min(st.bytesTotal, st.bytesBackedUp + max(Int64(0), st.inFlightBytes ?? 0))
+            let rem = max(Int64(0), st.bytesTotal - effective)
+            if let s = st.bytesPerSecond, s > 0 { st.estimatedSecondsRemaining = Double(rem) / s }
+            st.updated = now
+            cachedStatus = st
+            snapshotToSave = st
+        }
         lock.unlock()
+        if let snapshotToSave {
+            try? store.saveStatus(snapshotToSave)
+        }
     }
 
     private func clearLiveSpeed() {
         lock.lock()
         liveBytesPerSecond = nil
+        liveInFlightBytes = nil
+        liveCurrentFile = nil
+        lastLiveStatusSave = nil
         lock.unlock()
     }
 
@@ -1175,9 +1235,12 @@ public final class DriveBackup: @unchecked Sendable {
         lock.lock()
         let speed = liveBytesPerSecond ?? ledger.measuredBytesPerSecond
         let runningNow = runningLocally
+        let inFlight = runningNow ? liveInFlightBytes : nil
+        let currentFile = runningNow ? liveCurrentFile : nil
         lock.unlock()
 
-        let bytesRemaining = max(Int64(0), bytesTotal - bytesBackedUp)
+        let effectiveBackedUp = min(bytesTotal, bytesBackedUp + max(Int64(0), inFlight ?? 0))
+        let bytesRemaining = max(Int64(0), bytesTotal - effectiveBackedUp)
         let eta: Double?
         if bytesRemaining == 0 && filesTotal > 0 {
             eta = 0
@@ -1199,7 +1262,9 @@ public final class DriveBackup: @unchecked Sendable {
             lastProblem: ledger.lastProblem,
             updated: now,
             bytesPerSecond: speed,
-            estimatedSecondsRemaining: eta
+            estimatedSecondsRemaining: eta,
+            inFlightBytes: inFlight,
+            currentFile: currentFile
         )
     }
 

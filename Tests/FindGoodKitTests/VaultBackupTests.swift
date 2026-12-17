@@ -752,7 +752,11 @@ final class VaultBackupTests: XCTestCase {
         let safeBackup = DriveBackup(config: safeConfig, runner: runner, stateFolder: stateFolder)
         let overwriteBackup = DriveBackup(config: overwriteConfig, runner: runner, stateFolder: stateFolder)
 
-        XCTAssertTrue(safeBackup.copyArguments(filesFromPath: "/tmp/f").contains("--ignore-existing"))
+        let safeArgs = safeBackup.copyArguments(filesFromPath: "/tmp/f")
+        XCTAssertTrue(safeArgs.contains("--ignore-existing"))
+        XCTAssertTrue(safeArgs.contains("--stats-log-level"))
+        XCTAssertTrue(safeArgs.contains("NOTICE"))
+        XCTAssertTrue(safeArgs.contains("--stats-file-name-length"))
         XCTAssertFalse(overwriteBackup.copyArguments(filesFromPath: "/tmp/f").contains("--ignore-existing"))
 
         // Plan while remote is empty -> queued as missing.

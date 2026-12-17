@@ -299,17 +299,23 @@ public struct BackupStatus: Codable, Equatable, Sendable {
     public var bytesPerSecond: Double?
     /// Rough seconds left at the measured speed; nil when speed is unknown, 0 when caught up.
     public var estimatedSecondsRemaining: Double?
+    /// Bytes uploaded so far in the active batch (before SHA-256 verification finishes); nil when idle.
+    public var inFlightBytes: Int64?
+    /// Relative path (or name) of the file currently being uploaded; nil when idle.
+    public var currentFile: String?
     public init(locationId: String, filesTotal: Int = 0, filesBackedUp: Int = 0, bytesTotal: Int64 = 0, bytesBackedUp: Int64 = 0,
                 bytesToday: Int64 = 0, paused: Bool = false, running: Bool = false, lastProblem: String? = nil, updated: Date = Date(),
-                bytesPerSecond: Double? = nil, estimatedSecondsRemaining: Double? = nil) {
+                bytesPerSecond: Double? = nil, estimatedSecondsRemaining: Double? = nil,
+                inFlightBytes: Int64? = nil, currentFile: String? = nil) {
         self.locationId = locationId; self.filesTotal = filesTotal; self.filesBackedUp = filesBackedUp; self.bytesTotal = bytesTotal
         self.bytesBackedUp = bytesBackedUp; self.bytesToday = bytesToday; self.paused = paused; self.running = running
         self.lastProblem = lastProblem; self.updated = updated
         self.bytesPerSecond = bytesPerSecond; self.estimatedSecondsRemaining = estimatedSecondsRemaining
+        self.inFlightBytes = inFlightBytes; self.currentFile = currentFile
     }
 
     private enum CodingKeys: String, CodingKey {
-        case locationId, filesTotal, filesBackedUp, bytesTotal, bytesBackedUp, bytesToday, paused, running, lastProblem, updated, bytesPerSecond, estimatedSecondsRemaining
+        case locationId, filesTotal, filesBackedUp, bytesTotal, bytesBackedUp, bytesToday, paused, running, lastProblem, updated, bytesPerSecond, estimatedSecondsRemaining, inFlightBytes, currentFile
     }
 
     public init(from decoder: Decoder) throws {
@@ -326,5 +332,7 @@ public struct BackupStatus: Codable, Equatable, Sendable {
         updated = try c.decodeIfPresent(Date.self, forKey: .updated) ?? Date()
         bytesPerSecond = try c.decodeIfPresent(Double.self, forKey: .bytesPerSecond)
         estimatedSecondsRemaining = try c.decodeIfPresent(Double.self, forKey: .estimatedSecondsRemaining)
+        inFlightBytes = try c.decodeIfPresent(Int64.self, forKey: .inFlightBytes)
+        currentFile = try c.decodeIfPresent(String.self, forKey: .currentFile)
     }
 }

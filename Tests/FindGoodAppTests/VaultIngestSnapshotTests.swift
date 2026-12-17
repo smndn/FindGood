@@ -178,6 +178,9 @@ final class VaultIngestLogicTests: XCTestCase {
         XCTAssertEqual(VaultWords.size(142_300_000_000, of: 286_000_000_000), "142 of 286 GB")
         XCTAssertEqual(VaultWords.size(4_200_000_000_000, of: 13_000_000_000_000), "4.2 of 13 TB")
         XCTAssertEqual(VaultWords.size(512_000_000_000, of: 750_000_000_000), "512 of 750 GB")
+        // Early progress smaller than 0.1 of the total unit keeps its own unit rather than reading "0.0".
+        XCTAssertEqual(VaultWords.size(4_200_000_000, of: 8_700_000_000_000), "4.2 GB of 8.7 TB")
+        XCTAssertEqual(VaultWords.size(0, of: 8_700_000_000_000), "0.0 of 8.7 TB")
     }
 
     func testSpeedsAndTimes() {

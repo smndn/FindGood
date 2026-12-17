@@ -161,7 +161,7 @@ struct VaultBackupSettings: View {
                         .disabled(progress.phase == .caughtUp)
                 }
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(VaultWords.size(progress.status.bytesBackedUp, of: progress.status.bytesTotal)).font(Palette.display(30))
+                    Text(VaultWords.size(progress.liveBackedUpBytes, of: progress.status.bytesTotal)).font(Palette.display(30)).monospacedDigit()
                     Text("on Google Drive").font(.system(size: 12)).foregroundStyle(.secondary)
                 }
                 Meter(fraction: progress.fraction, tint: Tone.blue, height: 6, track: Color.primary.opacity(0.08))
@@ -169,6 +169,12 @@ struct VaultBackupSettings: View {
                 Text([ "\(Format.count(progress.status.filesBackedUp)) of \(Format.count(progress.status.filesTotal)) files", progress.eta ]
                         .compactMap { $0 }.joined(separator: " · "))
                     .font(.system(size: 12)).foregroundStyle(.secondary)
+                if let activity = progress.activityLine {
+                    Text(activity)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                }
             }
             .padding(.vertical, 6)
         }
@@ -179,7 +185,7 @@ struct VaultBackupSettings: View {
                           track: Color.primary.opacity(0.08))
                         .frame(width: 130)
                         .accessibilityLabel("Today's upload against Google's limit")
-                    Text("\(VaultWords.size(progress.status.bytesToday, of: BackupMath.dailyCap))").monospacedDigit()
+                    Text("\(VaultWords.size(progress.liveTodayBytes, of: BackupMath.dailyCap))").monospacedDigit()
                 }
             }
         } footer: {
@@ -262,7 +268,7 @@ struct VaultBackupCard: View {
                 Button("Set Up the Backup…", action: open).buttonStyle(.vault(.quiet, compact: true)).padding(.top, 2)
             case .ready:
                 if let progress = model.progress {
-                    Text(VaultWords.size(progress.status.bytesBackedUp, of: progress.status.bytesTotal)).font(Palette.display(24))
+                    Text(VaultWords.size(progress.liveBackedUpBytes, of: progress.status.bytesTotal)).font(Palette.display(24)).monospacedDigit()
                     Meter(fraction: progress.fraction, tint: Tone.blue, height: 4)
                     HStack(spacing: 6) {
                         StatusDot(color: progress.phase == .dailyLimit ? Tone.amber : progress.phase == .running ? Tone.blue : Tone.muted, size: 6)
@@ -273,7 +279,7 @@ struct VaultBackupCard: View {
                     HStack(spacing: 8) {
                         Text("Today").font(.system(size: 11)).foregroundStyle(Tone.muted)
                         Meter(fraction: progress.todayFraction, tint: progress.phase == .dailyLimit ? Tone.amber : Tone.muted, height: 3).frame(width: 70)
-                        Text(VaultWords.size(progress.status.bytesToday, of: BackupMath.dailyCap)).font(Palette.mono(10)).foregroundStyle(Tone.muted)
+                        Text(VaultWords.size(progress.liveTodayBytes, of: BackupMath.dailyCap)).font(Palette.mono(10)).foregroundStyle(Tone.muted)
                     }
                     if let eta = progress.eta { Text("Done in \(eta)").font(.system(size: 11)).foregroundStyle(Tone.muted) }
                     Button("Backup Settings…", action: open).buttonStyle(.vault(.quiet, compact: true)).padding(.top, 2)

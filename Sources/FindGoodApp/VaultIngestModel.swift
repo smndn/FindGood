@@ -339,11 +339,15 @@ enum VaultWords {
         return "\(number(value, unit: unit)) \(unit)"
     }
 
-    /// Both in the larger one's unit: "142 of 286 GB", "4.2 of 13 TB".
+    /// Both in the larger one's unit ("142 of 286 GB", "4.2 of 13 TB"), unless `done` is positive and smaller than
+    /// 0.1 of the larger unit — then keep its own unit ("4.2 GB of 8.7 TB") so early progress doesn't read "0.0".
     static func size(_ done: Int64, of total: Int64) -> String {
         let (whole, unit) = scaled(total)
         let divisor = whole > 0 ? Double(total) / whole : 1
         let part = Double(done) / divisor
+        if done > 0, (part * 10).rounded() < 1 {
+            return "\(size(done)) of \(number(whole, unit: unit)) \(unit)"
+        }
         return "\(number(part, unit: unit)) of \(number(whole, unit: unit)) \(unit)"
     }
 

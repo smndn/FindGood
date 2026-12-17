@@ -52,7 +52,8 @@ import FindGoodKit
         polling?.cancel()
         polling = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(20))
+                let fast = self?.model?.progress?.phase == .running
+                try? await Task.sleep(for: .seconds(fast ? 4 : 20))
                 guard let self else { return }
                 self.refresh()
             }

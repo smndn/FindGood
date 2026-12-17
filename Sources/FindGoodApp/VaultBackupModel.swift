@@ -56,13 +56,43 @@ struct BackupProgress: Equatable {
     var remote: String
     var lastProblemAt: Date?
 
-    var fraction: Double { status.bytesTotal > 0 ? Double(status.bytesBackedUp) / Double(status.bytesTotal) : 0 }
-    var todayFraction: Double { Double(status.bytesToday) / Double(BackupMath.dailyCap) }
+    /// Verified bytes plus bytes already sent in the active batch while running.
+    var liveBackedUpBytes: Int64 {
+        guard phase == .running else { return status.bytesBackedUp }
+        let live = status.bytesBackedUp + max(Int64(0), status.inFlightBytes ?? 0)
+        return status.bytesTotal > 0 ? min(status.bytesTotal, live) : live
+    }
+
+    /// Bytes sent today including the active batch while running.
+    var liveTodayBytes: Int64 {
+        guard phase == .running else { return status.bytesToday }
+        return status.bytesToday + max(Int64(0), status.inFlightBytes ?? 0)
+    }
+
+    var fraction: Double { status.bytesTotal > 0 ? Double(liveBackedUpBytes) / Double(status.bytesTotal) : 0 }
+    var todayFraction: Double { Double(liveTodayBytes) / Double(BackupMath.dailyCap) }
+
+    /// What the active upload is doing right now, shown calmly below the file count while running.
+    var activityLine: String? {
+        guard phase == .running else { return nil }
+        if let raw = status.currentFile, !raw.isEmpty {
+            let name = URL(fileURLWithPath: raw).lastPathComponent
+            if let inFlight = status.inFlightBytes, inFlight > 0 {
+                return "Uploading \(name) · \(VaultWords.size(inFlight)) in flight"
+            }
+            return "Uploading \(name)"
+        }
+        if status.filesTotal == 0 { return "Scanning RAID and Google Drive…" }
+        if let inFlight = status.inFlightBytes, inFlight > 0 {
+            return "Uploading · \(VaultWords.size(inFlight)) in flight"
+        }
+        return "Starting next batch…"
+    }
 
     /// "about 3 weeks at this speed".
     var eta: String? {
         guard phase != .caughtUp, let bitsPerSecond, bitsPerSecond > 0 else { return nil }
-        let days = BackupMath.days(remaining: status.bytesTotal - status.bytesBackedUp, bitsPerSecond: bitsPerSecond, hoursPerDay: schedule.hours)
+        let days = BackupMath.days(remaining: status.bytesTotal - liveBackedUpBytes, bitsPerSecond: bitsPerSecond, hoursPerDay: schedule.hours)
         return "\(VaultWords.duration(days * 86_400)) at \(phase == .running ? "this" : "the usual") speed"
     }
 
