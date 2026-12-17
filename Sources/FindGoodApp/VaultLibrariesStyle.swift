@@ -70,59 +70,6 @@ struct VaultDot: View {
     }
 }
 
-/// One location of a library: "● LocalRAID · master". A backup on its way fills from the left.
-struct VaultLocationPill: View {
-    let summary: VaultLocationSummary
-
-    var body: some View {
-        VaultToneReader { tone in
-            let notSetUp = summary.holds == .notSetUp
-            HStack(spacing: 6) {
-                VaultDot(on: summary.online, dashed: notSetUp)
-                Image(systemName: symbol).font(.system(size: 10)).foregroundStyle(tone.muted)
-                Text(summary.pillText).font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(summary.online && !notSetUp ? tone.ink : tone.muted)
-            }
-            .padding(.horizontal, 10).frame(height: 24)
-            .background {
-                GeometryReader { geometry in
-                    if let share = summary.share, summary.online {
-                        Rectangle().fill(tone.good.opacity(tone.dark ? 0.16 : 0.12)).frame(width: geometry.size.width * share)
-                    }
-                }
-                .clipShape(Capsule())
-            }
-            .overlay(Capsule().stroke(tone.rule.opacity(notSetUp ? 0 : 1)))
-            .overlay {
-                if notSetUp { Capsule().stroke(tone.off, style: StrokeStyle(lineWidth: 1, dash: [3, 2])) }
-            }
-            .fixedSize()
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(summary.spoken)
-            .help(help)
-        }
-    }
-
-    private var symbol: String {
-        switch summary.location.kind {
-        case .volume: summary.location.role == .mirror ? "externaldrive" : "externaldrive.fill"
-        case .googleDrive: "icloud"
-        case .base: "macstudio"
-        case .remote: "server.rack"
-        }
-    }
-
-    private var help: String {
-        switch (summary.location.role, summary.holds) {
-        case (_, .notSetUp): "Google Drive isn't set up on this Mac yet."
-        case (.master, _): summary.online ? "The master copy: every original. FindGood only ever adds files here." : "The master copy, switched off right now."
-        case (.mirror, _): "A travel copy: the whole catalogue, and the files you chose to carry."
-        case (.backup, .backup(let done, let total)): "Backed up so far: \(LibraryWords.size(done)) of \(LibraryWords.size(total)). Google allows 750 GB a day."
-        default: summary.pillText
-        }
-    }
-}
-
 /// A filter a brief makes, or (fixed) one FindGood works out anyway.
 struct VaultFacetChip: View {
     let title: String

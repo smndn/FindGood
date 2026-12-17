@@ -37,6 +37,12 @@ struct VaultLibraryFolder: Sendable {
     var speeds: RouteSpeeds? = nil
     /// Shows a fetched file (the app's: in Finder; tests note it).
     var reveal: (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
+    /// The home base's settings on this Mac (whether it is the base, where trips go, its state folder, its Drive folder).
+    var homeBase: () -> HomeBaseSettings = { HomeBaseSettings() }
+    /// Whether the home base is answering, when this Mac is it.
+    var baseRunning: @Sendable () async -> Bool = { false }
+    /// On the home base: the other Macs with FindGood paired with it.
+    var pairedMacs: () -> [String] = { [] }
 }
 
 /// The Libraries page's source, for real: the B-roll, Overlay and Music folders chosen in FindGood and any added on the
@@ -49,6 +55,7 @@ struct VaultLibraryFolder: Sendable {
     static let publicDomainId = "publicdomain"
 
     private(set) var libraries: [VaultLibrarySummary] = []
+    private(set) var thisMac = VaultThisMac()
     /// Good Junk's sign-in doesn't list organisations yet, so the organisation is typed (`suggestedOrganisation`).
     var organisations: [OrgRef] { [] }
     private(set) var googleDriveReady = false
@@ -105,9 +112,14 @@ struct VaultLibraryFolder: Sendable {
         let baseUp = inputs.baseReachable()
         let driveReady = inputs.driveReady
         let speedsFile = inputs.speeds
+        let settings = inputs.homeBase()
+        let paired = inputs.base()
+        let pairedMacs = settings.isOn ? inputs.pairedMacs() : []
+        let baseRunning = inputs.baseRunning
         refreshing?.cancel()
         refreshing = Task {
             let ready = await driveReady()
+            let running = settings.isOn ? await baseRunning() : false
             let built = await Task.detached(priority: .utility) {
                 Self.build(folders, backup: backup, baseUp: baseUp, driveReady: ready)
             }.value
@@ -121,8 +133,49 @@ struct VaultLibraryFolder: Sendable {
             var shown = built.map(\.summary)
             if let publicDomain { shown.append(Self.publicDomain(publicDomain.url, online: publicDomain.online)) }
             libraries = shown
+            thisMac = Self.thisMac(settings: settings, running: running, paired: paired, reachable: baseUp, pairedMacs: pairedMacs,
+                                   driveReady: ready, backup: backup)
             model?.reload()
         }
+    }
+
+    /// This Mac's part: the home base when its switch is on, a travel Mac when paired with one, else on its own.
+    nonisolated static func thisMac(settings: HomeBaseSettings, running: Bool, paired: PairedBase?, reachable: Bool, pairedMacs: [String],
+                                    driveReady: Bool, backup: BackupStatus?) -> VaultThisMac {
+        let role: VaultMacRole = if settings.isOn { .homeBase(running: running) }
+            else if let paired { .travelMac(base: paired.name, reachable: reachable) }
+            else { .standalone }
+        let remote = settings.driveRemote?.isEmpty == false ? settings.driveRemote : nil
+        // The backup runs on the base; a travel Mac knows it from the base's status (Settings › Backup reads it).
+        let backupState: VaultThisMac.Backup = if let backup, backup.bytesTotal > 0 || driveReady {
+            .ready(done: backup.bytesBackedUp, total: backup.bytesTotal, remote: remote)
+        } else if driveReady, settings.isOn { .ready(done: 0, total: 0, remote: remote) }
+        else { .notSetUp }
+        return VaultThisMac(role: role, tripsGoTo: settings.isOn ? settings.masterRoot : nil, stateFolder: settings.isOn ? settings.stateFolder : nil,
+                            pairedMacs: pairedMacs, backup: backupState)
+    }
+
+    /// Entries in a library's travel-drive journals (`.findgood/journal/<device>.jsonl`) the home base hasn't taken yet.
+    /// Only reads: a library that was never a mirror has no journal folder and counts 0.
+    nonisolated static func pendingSync(_ library: Library) -> Int {
+        let folder = library.workspace.appendingPathComponent("journal", isDirectory: true)
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return 0 }
+        return names.filter { $0.hasSuffix(".jsonl") }.reduce(0) { sum, name in
+            let device = String(name.dropLast(".jsonl".count))
+            return sum + ((try? MirrorJournal(directory: folder, deviceId: device).unacknowledged().entries.count) ?? 0)
+        }
+    }
+
+    /// Clips with a copy on a travel drive and no checked original on the master archive or a backup: only there.
+    nonisolated static func onlyOnMirror(_ records: [ClipRecord], registry: LocationRegistry) -> Int {
+        let mirrors = Set(registry.locations.filter { $0.role == .mirror }.map(\.id))
+        guard !mirrors.isEmpty else { return 0 }
+        let safe = Set(registry.locations.filter { $0.role == .master || $0.role == .backup }.map(\.id))
+        return records.filter { record in
+            let locations = record.locations ?? []
+            guard locations.contains(where: { mirrors.contains($0.at) }) else { return false }
+            return !locations.contains { safe.contains($0.at) && $0.isVerifiedOriginal && (record.sha256 == nil || $0.sha256 == record.sha256) }
+        }.count
     }
 
     /// Waits for the reading under way (tests).
@@ -183,10 +236,11 @@ struct VaultLibraryFolder: Sendable {
                             : .bytes(records.filter { $0.location(at: location.id) != nil }.reduce(0) { $0 + max(0, $1.source.byteSize) })
                         locations.append(.init(location: location, online: attachedIds.contains(location.id), holds: holds))
                     case .googleDrive:
-                        if !driveReady { locations.append(.init(location: location, online: false, holds: .notSetUp)) }
-                        else if let backup, backup.locationId == location.id {
+                        // The backup's own status first: on a travel Mac it comes from the base, where rclone is.
+                        if let backup, backup.locationId == location.id {
                             locations.append(.init(location: location, online: true, holds: .backup(done: backup.bytesBackedUp, total: backup.bytesTotal)))
-                        } else {
+                        } else if !driveReady { locations.append(.init(location: location, online: false, holds: .notSetUp)) }
+                        else {
                             locations.append(.init(location: location, online: true, holds: .backup(done: 0, total: 0)))
                         }
                     case .base: locations.append(.init(location: location, online: baseUp, holds: location.role == .master ? .everything : .readOnly))
@@ -202,6 +256,9 @@ struct VaultLibraryFolder: Sendable {
             summary.needsSetUp = info != nil && (info?.id == nil || registry.locations.isEmpty)
             summary.setUpMasterPath = kind == .broll ? folder.master?.standardizedFileURL.path : nil
             summary.needsALookCount = exists ? VaultNeedsALook.count(in: library) : 0
+            summary.catalogue = VaultCataloguePlace(path: root.path, drive: VaultStorageMap.volume(of: root.path), online: exists)
+            summary.pendingSync = exists ? pendingSync(library) : 0
+            summary.onlyOnMirror = onlyOnMirror(records, registry: registry)
             out.append(Built(summary: summary, place: Place(id: id, root: root, kind: kind, master: folder.master, registry: registry, attached: attached),
                              read: read))
         }
@@ -576,6 +633,9 @@ struct VaultLibraryFolder: Sendable {
             guard VaultRclone.found else { return false }
             return HomeBaseSettings.load().driveRemote?.isEmpty == false
         }
+        inputs.homeBase = { HomeBaseSettings.load() }
+        inputs.baseRunning = { await HomeBase.shared.status().running }
+        inputs.pairedMacs = { HomeBase.shared.tokens.list().filter { $0.effectiveKind == .device }.map(\.name) }
         inputs.changed = { [weak review] root in
             guard let review else { return }
             if review.libraryURL?.standardizedFileURL == root { review.reload() }

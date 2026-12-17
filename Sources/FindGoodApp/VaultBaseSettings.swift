@@ -22,6 +22,7 @@ struct VaultBaseSettings: View {
 
     var body: some View {
         Form {
+            VaultRoleSection(model: model)
             Section {
                 Toggle(isOn: Binding(get: { model.isBase }, set: { model.service.setHomeBase($0) })) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -430,5 +431,93 @@ struct VaultPairingCode: View {
             }
             .padding(.vertical, 6)
         }
+    }
+}
+
+/// The top of Settings › Home base: the three parts a Mac can play, which one this Mac plays, and what that puts on it.
+struct VaultRoleSection: View {
+    @ObservedObject var model: VaultBaseModel
+
+    /// This Mac's part, from the switch and the pairing.
+    static func role(_ model: VaultBaseModel) -> VaultMacRole {
+        if model.isBase { return .homeBase(running: model.running) }
+        if case .connected(let name, _) = model.connection { return .travelMac(base: name, reachable: true) }
+        return .standalone
+    }
+
+    /// What this part puts on this Mac, line by line: (symbol, what, where).
+    static func lines(_ model: VaultBaseModel) -> [(symbol: String, title: String, detail: String)] {
+        switch role(model) {
+        case .homeBase:
+            let macs = model.clients.filter { $0.kind == .mac }
+            return [
+                ("film.stack", "Master archive", model.masterRoot.map { $0 + " · add-only" } ?? "Not chosen yet: Trips go to, below"),
+                ("books.vertical", "Catalogues", "Each library's .findgood folder (Libraries shows where)"),
+                ("tray.2", "Base state", model.stateFolder ?? "Application Support, on this Mac's own disk"),
+                ("laptopcomputer", "Travel Macs", macs.isEmpty ? "None paired yet: Add a device, below"
+                    : macs.map { $0.name + ($0.driveName.map { " (\($0))" } ?? "") }.joined(separator: ", ")),
+            ]
+        case .travelMac(let base, _):
+            let spoken = LibraryWords.spoken(base, kind: .base)
+            return [
+                ("house", "Home base", "\(spoken.vaultSentence) keeps the originals and the master catalogue"),
+                ("externaldrive", "Your travel drive", "A copy of the catalogue, the clips you carry, and what you change until it syncs"),
+                ("tray.and.arrow.up", "Trips", "Dropped on Ingest, they go to \(spoken); clear the cards only once it says Safe to clear"),
+            ]
+        case .standalone:
+            return [
+                ("macstudio", "Keeps the RAID and stays on?", "Turn on This Mac is the home base, below"),
+                ("laptopcomputer", "Travels with you?", "Pair it with your home base, below, over Tailscale"),
+            ]
+        }
+    }
+
+    var body: some View {
+        let role = Self.role(model)
+        Section {
+            HStack(spacing: 8) {
+                tile(.homeBase(running: true), "Keeps the RAID and every catalogue. Stays on.", current: role.isHomeBase)
+                tile(.travelMac(base: "", reachable: true), "Paired with the base. Carries a travel mirror.", current: role.isTravelMac)
+                tile(.standalone, "No home base yet. Everything on this Mac.", current: role == .standalone)
+            }
+            .padding(.vertical, 4)
+            VStack(alignment: .leading, spacing: 7) {
+                Text(role.headline).font(.system(size: 13, weight: .semibold))
+                ForEach(Self.lines(model), id: \.title) { line in
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Image(systemName: line.symbol).font(.system(size: 11)).foregroundStyle(Tone.blue).frame(width: 18)
+                        Text(line.title).font(.system(size: 12, weight: .medium)).frame(width: 150, alignment: .leading)
+                        Text(line.detail).font(.system(size: 11.5)).foregroundStyle(.secondary)
+                            .lineLimit(2).truncationMode(.middle).fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+            }
+            .padding(.vertical, 2)
+        } header: {
+            Text("This Mac's part")
+        } footer: {
+            VaultHint(VaultWhereWords.goodJunk + " The Libraries page shows where every part of each library lives.")
+        }
+    }
+
+    private func tile(_ role: VaultMacRole, _ words: String, current: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: role.symbol).font(.system(size: 13))
+                Text(role.title).font(.system(size: 12, weight: .semibold))
+                Spacer(minLength: 0)
+                if current { Image(systemName: "checkmark.circle.fill").font(.system(size: 11)).foregroundStyle(Tone.blue) }
+            }
+            .foregroundStyle(current ? Tone.ink : Color.secondary)
+            Text(words).font(.system(size: 10.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(9)
+        .frame(maxWidth: .infinity, minHeight: 64, alignment: .topLeading)
+        .background(RoundedRectangle(cornerRadius: 8).fill(current ? Tone.blue.opacity(0.08) : Color.primary.opacity(0.03)))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(current ? Tone.blue.opacity(0.45) : Color.primary.opacity(0.08)))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(role.title)\(current ? ", this Mac" : ""). \(words)")
     }
 }

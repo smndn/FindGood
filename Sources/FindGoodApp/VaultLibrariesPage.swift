@@ -14,12 +14,18 @@ struct VaultLibrariesPage: View {
                 header(tone)
                 Rule(color: tone.rule)
                 if model.libraries.isEmpty {
-                    EmptyState(title: "No libraries yet",
-                               detail: "A library is a body of footage with its own organisation, its own drives and its own idea of what to look for.",
-                               onScreen: tone.dark, action: ("New Library…", { model.sheet = .newLibrary }))
+                    VStack(spacing: 0) {
+                        VaultStorageMapPanel(map: model.map, act: perform)
+                            .padding(.horizontal, 32).padding(.top, 22)
+                            .frame(maxWidth: 1360)
+                        EmptyState(title: "No libraries yet",
+                                   detail: "A library is a body of footage with its own organisation, its own drives and its own idea of what to look for.",
+                                   onScreen: tone.dark, action: ("New Library…", { model.sheet = .newLibrary }))
+                    }
                 } else {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 34) {
+                            VaultStorageMapPanel(map: model.map, act: perform)
                             ForEach(model.groups, id: \.title) { group in
                                 section(group.title, group.libraries, tone)
                             }
@@ -62,6 +68,18 @@ struct VaultLibrariesPage: View {
     }
 
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
+
+    /// A setup step's button: a Settings tab, or Set Up for the Vault on a library.
+    private func perform(_ action: VaultStorageMap.Step.Action) {
+        switch action {
+        case .settings(let tab):
+            UserDefaults.standard.set(tab, forKey: VaultSettingsTab.key)
+            openSettings()
+        case .setUp(let id):
+            model.sheet = .setUp(id)
+        }
+    }
 
     private var setUpName: String { model.confirmSetUp.flatMap { model.library($0)?.name }.map { "“\($0)”" } ?? "it" }
 
@@ -80,10 +98,20 @@ struct VaultLibrariesPage: View {
         .padding(.horizontal, 32).padding(.top, 22).padding(.bottom, 18)
     }
 
-    /// "5 libraries · 21,492 clips · Every location connected" or what's off.
+    /// "5 libraries · 21,492 clips · Every location connected" or what's off. On a travel Mac the home base's drives
+    /// are at home, as they should be, and the travel drive only counts when it should be plugged in; on the home base
+    /// a travel drive is away with the laptop.
     private var summary: String {
         let clips = model.libraries.filter { $0.kind != .music }.compactMap(\.total?.count).reduce(0, +)
-        let off = Set(model.libraries.flatMap(\.locations).filter { !$0.online && $0.holds != .notSetUp }.map(\.location.name))
+        let role = model.thisMac.role
+        let off = Set(model.libraries.flatMap(\.locations).filter { summary in
+            guard !summary.online, summary.holds != .notSetUp, summary.location.kind == .volume else { return false }
+            switch summary.location.role {
+            case .master: return !role.isTravelMac
+            case .mirror: return role.isTravelMac
+            case .backup: return false
+            }
+        }.map(\.location.name))
         let n = model.libraries.count
         if n == 0 { return "Nothing set up yet" }
         var parts = ["\(n) \(n == 1 ? "library" : "libraries")", "\(LibraryWords.count(clips)) \(clips == 1 ? "clip" : "clips")"]
@@ -137,12 +165,9 @@ struct VaultLibraryCard: View {
                 Rule(color: tone.rule).padding(.horizontal, 20)
 
                 VStack(alignment: .leading, spacing: 14) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Eyebrow("Where it is", tone: tone.muted)
-                        FlowLayout(spacing: 6) {
-                            ForEach(library.locations) { VaultLocationPill(summary: $0) }
-                        }
-                        if let note = offlineNote { VaultNote(symbol: "power", text: note, caution: true) }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Eyebrow("Where it lives", tone: tone.muted)
+                        VaultLibraryPartsView(parts: VaultLibraryPart.parts(of: library, role: model.thisMac.role))
                     }
                     lookingFor(tone)
                 }
@@ -209,15 +234,6 @@ struct VaultLibraryCard: View {
             lines.append(LibraryWords.count(r.count) + " 360° recordings" + (r.bytes.map { ", " + LibraryWords.size($0) } ?? ""))
         }
         return lines
-    }
-
-    /// What's off, and what still works.
-    private var offlineNote: String? {
-        guard let master = library.master, !master.online, master.location.kind == .volume else { return nil }
-        let others = library.locations.filter { $0.online && $0.location.role != .master && $0.holds != .notSetUp }
-            .map { $0.location.kind == .volume ? "the " + $0.location.name : $0.location.name }
-        if others.isEmpty { return "\(master.location.name) is switched off. Search still works; clips open when it's back." }
-        return "\(master.location.name) is switched off. Search still works; originals come from " + others.joined(separator: " or ") + "."
     }
 
     // MARK: Looks for
@@ -296,6 +312,10 @@ struct VaultLibrariesLocationsSheet: View {
                         if index > 0 { Rule(color: tone.rule) }
                         row(summary, tone)
                     }
+                    if let catalogue = library.catalogue {
+                        Rule(color: tone.rule)
+                        catalogueRow(catalogue, tone)
+                    }
                 }
                 .background(RoundedRectangle(cornerRadius: 8).fill(tone.card))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(tone.rule))
@@ -339,11 +359,36 @@ struct VaultLibrariesLocationsSheet: View {
         .accessibilityElement(children: .combine)
     }
 
+    /// The catalogue: where the library's brain is on this Mac.
+    private func catalogueRow(_ catalogue: VaultCataloguePlace, _ tone: VaultTone) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            VaultDot(on: catalogue.online).padding(.top, 6)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(catalogue.drive ?? "This Mac").font(.system(size: 14, weight: .semibold))
+                    Text("Catalogue (.findgood)").font(.system(size: 12)).foregroundStyle(tone.muted)
+                }
+                Text(catalogue.online ? VaultWhereWords.catalogue : "Switched off right now.")
+                    .font(.system(size: 12)).foregroundStyle(catalogue.online ? tone.ink.opacity(0.85) : tone.caution)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(catalogue.path).font(Palette.mono(10.5)).foregroundStyle(tone.faint).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+            }
+            Spacer(minLength: 0)
+            if catalogue.online {
+                Button { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: catalogue.path)]) } label: { Image(systemName: "folder") }
+                    .buttonStyle(.plain).foregroundStyle(tone.muted).help("Show in Finder")
+                    .accessibilityLabel("Show the catalogue in Finder")
+            }
+        }
+        .padding(.horizontal, 16).padding(.vertical, 13)
+        .accessibilityElement(children: .combine)
+    }
+
     private func role(_ location: VaultLocation) -> String {
         switch location.role {
-        case .master: location.kind == .remote ? "Read only, over the network" : "The master copy"
-        case .mirror: "A travel copy"
-        case .backup: "The backup"
+        case .master: location.kind == .remote ? "Read only, over the network" : location.addOnly == true ? "Master archive · add-only" : "Master archive"
+        case .mirror: "Travel mirror · cached subset"
+        case .backup: "Drive backup · footage only"
         }
     }
 
@@ -352,8 +397,8 @@ struct VaultLibrariesLocationsSheet: View {
         case .notSetUp: return "Not set up on this Mac yet. Set Google Drive up in Settings, and backing up starts overnight."
         case _ where !summary.online: return summary.location.kind == .volume ? "Switched off right now." : "Can't be reached right now."
         case .everything: return "Every original. FindGood only ever adds files here; nothing is moved or deleted."
-        case .bytes(let bytes): return "\(LibraryWords.size(bytes)) of the clips you keep, and the whole catalogue."
-        case .backup(let done, let total): return "\(LibraryWords.size(done)) of \(LibraryWords.size(total)) backed up so far. Google allows 750 GB a day."
+        case .bytes(let bytes): return "\(LibraryWords.size(bytes)) of the clips you keep, a copy of the catalogue, and changes waiting to sync."
+        case .backup(let done, let total): return "\(LibraryWords.size(done)) of \(LibraryWords.size(total)) backed up so far. Footage only; nothing is deleted there. Google allows 750 GB a day."
         case .readOnly: return "Searched where it is. Nothing is copied here unless you take a clip."
         }
     }

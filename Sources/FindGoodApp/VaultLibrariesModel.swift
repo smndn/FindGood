@@ -84,8 +84,23 @@ struct VaultLibrarySummary: Identifiable, Equatable {
     var setUpMasterPath: String? = nil
     /// Waiting journal conflicts + delete requests in `.findgood/needs-a-look.json` and `pending-deletes.json`.
     var needsALookCount: Int = 0
+    /// Where its catalogue (the `.findgood` folder: ratings, tags, sheets, brief) is on this Mac; nil when it has none
+    /// here (Public Domain).
+    var catalogue: VaultCataloguePlace? = nil
+    /// Changes made on this library's travel drive (its journal) that the home base hasn't taken yet.
+    var pendingSync: Int = 0
+    /// Clips whose only checked copy is on a travel drive: not on the master archive or the Drive backup yet.
+    var onlyOnMirror: Int = 0
 
     var master: VaultLocationSummary? { locations.first { $0.location.role == .master } }
+}
+
+/// Where a library's catalogue (`.findgood`) is: its folder, the drive it's on, and whether it's there now.
+struct VaultCataloguePlace: Equatable {
+    var path: String
+    /// The drive's name ("SimonBotStudioSSD"); nil when it's on this Mac's own disk.
+    var drive: String?
+    var online: Bool
 }
 
 /// One location of a library, as a pill: its name, whether it's there now, and how much it holds.
@@ -249,6 +264,8 @@ protocol VaultLibrariesSource: AnyObject {
     func resolveDelete(_ libraryId: String, requestId: String, delete: Bool) async throws
     /// The organisation typed last, for a new library when there's no Good Junk list.
     var suggestedOrganisation: String? { get }
+    /// This Mac's part in the vault and what the home base keeps where, for the "Where everything lives" map.
+    var thisMac: VaultThisMac { get }
 }
 
 extension VaultLibrariesSource {
@@ -260,6 +277,7 @@ extension VaultLibrariesSource {
     func resolveConflict(_ libraryId: String, itemId: String, takeMirror: Bool) async throws {}
     func resolveDelete(_ libraryId: String, requestId: String, delete: Bool) async throws {}
     var suggestedOrganisation: String? { nil }
+    var thisMac: VaultThisMac { VaultThisMac() }
 }
 
 /// The Libraries page's state: the libraries, which sheet is open, and what's happening.
@@ -285,7 +303,7 @@ final class VaultLibrariesModel: ObservableObject {
     }
 
     /// The app's: the real libraries, or the made-up ones with `--vault-fixture`.
-    static let shared = VaultLibrariesModel(source: VaultFixtures.isOn ? VaultLibrariesFixture() : VaultLibrariesLive())
+    static let shared = VaultLibrariesModel(source: VaultFixtures.isOn ? VaultLibrariesFixture(role: VaultLibrariesFixture.launchRole) : VaultLibrariesLive())
 
     /// Connects the app's page to the app's libraries (once the app has its models).
     static func connect(_ review: ReviewModel) {
@@ -294,6 +312,8 @@ final class VaultLibrariesModel: ObservableObject {
 
     let source: any VaultLibrariesSource
     @Published private(set) var libraries: [VaultLibrarySummary] = []
+    /// This Mac's part in the vault (home base, travel Mac, on its own) and what the home base keeps where.
+    @Published private(set) var thisMac = VaultThisMac()
     /// The Search window shows the Libraries page instead of a search.
     @Published var isShowing = false
     @Published var sheet: Sheet?
@@ -313,10 +333,14 @@ final class VaultLibrariesModel: ObservableObject {
     init(source: any VaultLibrariesSource) {
         self.source = source
         libraries = source.libraries
+        thisMac = source.thisMac
         source.attach(self)
     }
 
-    func reload() { libraries = source.libraries }
+    func reload() { libraries = source.libraries; thisMac = source.thisMac }
+
+    /// Where everything lives, and what's left to set up.
+    var map: VaultStorageMap { VaultStorageMap.make(thisMac, libraries: libraries) }
     func refresh() { source.refresh() }
 
     func library(_ id: String) -> VaultLibrarySummary? { libraries.first { $0.id == id } }

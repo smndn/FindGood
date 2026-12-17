@@ -420,6 +420,22 @@ The vault pages run on the real kit; made-up data only with `--vault-fixture` an
   Look For, and **Set Up for the Vault** (a card button with a one-line OK, shown on a library from before the vault;
   it runs `VaultInit` with the B-roll's archive as the master). Public Domain shows when its tab is on. Organisations are
   typed (the last one is remembered) until Good Junk lists them.
+- **Where everything lives** (top of Libraries, `VaultStorageMap` + `VaultStorageMapPanel`): this Mac's part
+  (`VaultMacRole`: **home base** when Settings › Home base is on, **travel Mac** when paired with one, else **on its
+  own**), then three places side by side: the **travel mirror** (a copy of the catalogue, the clips chosen to carry, and
+  changes not yet synced), the **home base** (the master archive, add-only; each library's catalogue, `.findgood`; the
+  base's state folder) and the **Drive backup** (footage only, upload only). Each lists its drives by name with whether
+  they're here, away as they should be ("at the Studio", "with your travel Mac") or off. A dashed line says **Good Junk
+  holds none of the library**: no footage, no catalogue, no ratings or tags; it signs in and relays CutGood's web hunts.
+  Below, the setup steps for this role (choose this Mac's part, where trips are filed, Set Up for the Vault, pair a
+  travel Mac, plug in the travel drive, changes waiting to sync, the Drive backup), each with the button that does it
+  (a Settings tab or the library's Set Up sheet). Each card's **Where it lives** shows the library's four parts the same
+  way (`VaultLibraryPart`): footage (master, add-only), catalogue (`.findgood`, the master on the base, a copy on a
+  mirror), travel mirror (with **N to sync** from its journal's unacknowledged entries and **N only here** for clips
+  whose only checked copy is on the mirror) and Drive backup. All of it is worked out from what the page already reads
+  (`VaultThisMac` from `HomeBaseSettings`, the pairing and the base's tokens); nothing is written. Settings › Home base
+  opens with the same three parts and what this one puts on this Mac (`VaultRoleSection`); Settings › Backup says what
+  Drive holds and doesn't. `--vault-fixture-role base|travel|standalone` picks the Mac `--vault-fixture` pretends to be.
 - **Where it is / Get it**: the clip's `locations` + `RoutePlanner` (`RouteSpeeds.shared`). A clip with no locations
   shows nothing. Local opens the file; the base sends a section (an export job) or the original into
   `~/Movies/FindGood Fetched/`, checked by SHA-256, and records the speed; Drive is `rclone copyto` (copy only).

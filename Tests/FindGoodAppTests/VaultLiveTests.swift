@@ -144,6 +144,56 @@ final class VaultLiveTests: XCTestCase {
         XCTAssertFalse(card.needsSetUp)
     }
 
+    /// A travel drive's library, read as the laptop reads it: its catalogue is on the drive, two changes wait in its
+    /// journal (one once the base has taken the first), and one clip is only on the drive. Reading writes nothing new.
+    func testTravelDriveLibraryShowsItsCatalogueWhatWaitsToSyncAndWhatIsOnlyThere() async throws {
+        let raid = temp.appendingPathComponent("LocalRAID/RawFootage", isDirectory: true)
+        let root = temp.appendingPathComponent("PNYSSD/FlightFormula-B-roll", isDirectory: true)
+        try FileManager.default.createDirectory(at: raid, withIntermediateDirectories: true)
+        let library = Library(root: root)
+        try library.prepare()
+        _ = try library.label(.broll, name: "Flight Formula B-roll")
+        let master = VaultLocation(name: "LocalRAID", kind: .volume, role: .master, root: raid.path, addOnly: true)
+        let mirror = VaultLocation(name: "PNYSSD", kind: .volume, role: .mirror, root: root.path)
+        try library.saveLocations(LocationRegistry(locations: [master, mirror]))
+        func record(_ n: Int, alsoOnTheRaid: Bool) -> ClipRecord {
+            var record = ClipRecord(id: "fg1-\(n)123456789abcdef0123456",
+                                    source: .init(root: raid.path, relativePath: "MAY-26/BOM-KUL-ADL/X4/VID_000\(n).mp4",
+                                                  byteSize: 1_000, modified: Date(timeIntervalSince1970: 1_778_000_000)))
+            let hash = String(repeating: "\(n)", count: 64)
+            record.sha256 = hash
+            record.locations = [ClipLocation(at: mirror.id, role: .original, sha256: hash, bytes: 1_000, verified: Date())]
+            if alsoOnTheRaid { record.locations?.append(ClipLocation(at: master.id, role: .original, sha256: hash, bytes: 1_000, verified: Date())) }
+            return record
+        }
+        try library.save(record(1, alsoOnTheRaid: false), sidecar: false)
+        try library.save(record(2, alsoOnTheRaid: true), sidecar: false)
+        let journal = MirrorJournal(library: library, deviceId: "dev_laptop")
+        _ = try journal.append(libraryId: "lib_x", clipId: "fg1-1123456789abcdef0123456", baseRev: nil, op: .setRating(4))
+        _ = try journal.append(libraryId: "lib_x", clipId: "fg1-2123456789abcdef0123456", baseRev: nil, op: .addTags(["A380"]))
+
+        var inputs = VaultLibrariesInputs()
+        inputs.folders = { [VaultLibraryFolder(root: root, kind: .broll, records: nil, chosen: true)] }
+        inputs.defaults = defaults
+        inputs.base = { PairedBase(url: URL(string: "http://studio.tail2b4c.ts.net:7788")!, name: "Studio") }
+        let source = VaultLibrariesLive(inputs: inputs)
+        let model = VaultLibrariesModel(source: source)
+        await source.settle()
+        let shown = try XCTUnwrap(model.libraries.first)
+        XCTAssertEqual(model.thisMac.role, .travelMac(base: "Studio", reachable: false))
+        XCTAssertEqual(shown.catalogue?.path, root.standardizedFileURL.path)
+        XCTAssertEqual(shown.catalogue?.online, true)
+        XCTAssertEqual(shown.pendingSync, 2)
+        XCTAssertEqual(shown.onlyOnMirror, 1)
+        XCTAssertEqual(model.map.place(.travelMirror)?.notes.first?.text, "2 changes on PNYSSD waiting to sync to the Studio.")
+
+        _ = try journal.acknowledge(seq: 1)
+        source.refresh()
+        await source.settle()
+        XCTAssertEqual(model.libraries.first?.pendingSync, 1)
+        try render("live-travel-libraries", width: 1300, height: 900) { VaultLibrariesPage(model: model) }
+    }
+
     func testWhereIsFromTheClipsLocations() async throws {
         let (library, record) = try oldLibrary()
         let (model, source) = live([VaultLibraryFolder(root: library.root, kind: .broll, records: nil, chosen: true)])

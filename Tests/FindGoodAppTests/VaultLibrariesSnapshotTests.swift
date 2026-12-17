@@ -41,9 +41,9 @@ final class VaultLibrariesSnapshotTests: XCTestCase {
     }
 
     private func model(raidOnline: Bool = true, signedIn: Bool = true, driveReady: Bool = true, empty: Bool = false,
-                       whereabouts: VaultLibrariesFixture.Whereabouts = .threeRoutes) -> VaultLibrariesModel {
+                       whereabouts: VaultLibrariesFixture.Whereabouts = .threeRoutes, role: VaultLibrariesFixture.Role = .base) -> VaultLibrariesModel {
         VaultLibrariesModel(source: VaultLibrariesFixture(raidOnline: raidOnline, signedIn: signedIn, googleDriveReady: driveReady,
-                                                          whereabouts: whereabouts, empty: empty))
+                                                          whereabouts: whereabouts, empty: empty, role: role))
     }
 
     private var record: ClipRecord {
@@ -57,7 +57,15 @@ final class VaultLibrariesSnapshotTests: XCTestCase {
         // LocalRAID switched off: its pills say so and the B-roll card says what still works.
         try render(VaultLibrariesPage(model: model(raidOnline: false)), width: 1400, height: 1720, "libraries-raid-off")
         try render(VaultLibrariesPage(model: model()), width: 1100, height: 1500, "libraries-narrow", darkToo: false)
-        try render(VaultLibrariesPage(model: model(empty: true)), width: 1100, height: 560, "libraries-empty")
+        try render(VaultLibrariesPage(model: model(empty: true, role: .standalone)), width: 1100, height: 900, "libraries-empty")
+    }
+
+    /// The page as each Mac sees it: the Studio (home base), the laptop with PNYSSD (travel Mac), a Mac on its own.
+    func testLibrariesPageForEachRole() throws {
+        try render(VaultLibrariesPage(model: model()), width: 1400, height: 1900, "libraries-role-base")
+        try render(VaultLibrariesPage(model: model(role: .travel)), width: 1400, height: 1900, "libraries-role-travel")
+        try render(VaultLibrariesPage(model: model(driveReady: false, role: .standalone)), width: 1400, height: 1900, "libraries-role-standalone", darkToo: false)
+        try render(VaultStorageMapPanel(map: model(role: .travel).map).padding(20), width: 1200, "map-travel")
     }
 
     /// The page in the Search window, under the header's Libraries tab.
@@ -165,7 +173,8 @@ final class VaultLibrariesSnapshotTests: XCTestCase {
 
         let fixture = VaultLibrariesFixture(raidOnline: false)
         let broll = fixture.libraries[0]
-        XCTAssertEqual(broll.locations.map(\.pillText), ["LocalRAID · off", "Travel SSD · 1.9 TB here", "Google Drive · 32% backed up"])
+        XCTAssertEqual(broll.locations.map(\.pillText), ["LocalRAID · off", "PNYSSD · off", "Google Drive · 32% backed up"])
+        XCTAssertEqual(VaultLibrariesFixture(role: .travel).libraries[0].locations[1].pillText, "PNYSSD · 1.9 TB here")
         XCTAssertEqual(VaultLibrariesFixture().libraries[0].locations[0].pillText, "LocalRAID · master")
         let groups = VaultLibrariesModel(source: fixture).groups.map(\.title)
         XCTAssertEqual(groups, ["Flight Formula", "Simon Dean (Tech)", "Every organisation"])

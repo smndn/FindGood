@@ -123,12 +123,20 @@ enum BackupMath {
     }
 
     /// The app's: the real backup, or the made-up one with `--vault-fixture`.
-    static let shared = VaultBackupModel(service: VaultFixtures.isOn ? VaultBackupFixture(.running) : VaultBackupLive())
+    static let shared = VaultBackupModel(service: VaultFixtures.isOn ? VaultBackupFixture(VaultBackupFixture.launchScenario) : VaultBackupLive())
 }
 
 /// Made-up backups for snapshots and `--vault-fixture`: 4.2 of 13 TB at 42 Mbps.
 @MainActor final class VaultBackupFixture: VaultBackupService {
-    enum Scenario { case notInstalled, notConnected, running, dailyLimit, paused }
+    enum Scenario { case notInstalled, notConnected, running, dailyLimit, paused, onTheBase }
+    /// `--vault-fixture-role travel` reads the Studio's backup; `standalone` hasn't set one up.
+    @MainActor static var launchScenario: Scenario {
+        switch VaultLibrariesFixture.launchRole {
+        case .base: .running
+        case .travel: .onTheBase
+        case .standalone: .notConnected
+        }
+    }
     private let scenario: Scenario
     private weak var model: VaultBackupModel?
     init(_ scenario: Scenario) { self.scenario = scenario }
@@ -160,6 +168,10 @@ enum BackupMath {
         case .paused:
             model.setup = .ready
             model.progress = Self.progress(.paused)
+        case .onTheBase:
+            model.readOnlyFrom = "Studio"
+            model.setup = .ready
+            model.progress = Self.progress(.running)
         }
     }
 

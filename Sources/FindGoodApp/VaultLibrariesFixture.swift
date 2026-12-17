@@ -9,19 +9,48 @@ final class VaultLibrariesFixture: VaultLibrariesSource {
     /// Which "where is this clip" the fixture answers with.
     enum Whereabouts { case threeRoutes, none, here }
 
+    /// Which Mac the fixture pretends to be: the home base (the Studio), the travel Mac (the laptop with PNYSSD), or a
+    /// Mac on its own. `--vault-fixture-role base|travel|standalone` picks one with `--vault-fixture`.
+    enum Role: String { case base, travel, standalone }
+
     var raidOnline: Bool
     var signedIn: Bool
     var googleDriveReady: Bool
     var whereabouts: Whereabouts
+    var role: Role
     var canRefine = true
     private(set) var libraries: [VaultLibrarySummary]
     private var sampleNeedsALook: [String: VaultNeedsALookBundle] = [:]
 
-    init(raidOnline: Bool = true, signedIn: Bool = true, googleDriveReady: Bool = true, whereabouts: Whereabouts = .threeRoutes, empty: Bool = false) {
+    init(raidOnline: Bool = true, signedIn: Bool = true, googleDriveReady: Bool = true, whereabouts: Whereabouts = .threeRoutes, empty: Bool = false,
+         role: Role = .base) {
         self.raidOnline = raidOnline; self.signedIn = signedIn; self.googleDriveReady = googleDriveReady; self.whereabouts = whereabouts
-        libraries = empty ? [] : Self.libraries(raidOnline: raidOnline)
-        if !empty, let first = libraries.first {
+        self.role = role
+        libraries = empty ? [] : Self.libraries(raidOnline: raidOnline, role: role, driveReady: googleDriveReady)
+        if !empty, role != .travel, let first = libraries.first {
             sampleNeedsALook[first.id] = Self.defaultNeedsALook()
+        }
+    }
+
+    /// The role `--vault-fixture-role` asks for (home base when it isn't given).
+    static var launchRole: Role {
+        let arguments = CommandLine.arguments
+        guard let at = arguments.firstIndex(of: "--vault-fixture-role"), at + 1 < arguments.count else { return .base }
+        return Role(rawValue: arguments[at + 1]) ?? .base
+    }
+
+    var thisMac: VaultThisMac {
+        let tb: Int64 = 1_000_000_000_000, gb: Int64 = 1_000_000_000
+        switch role {
+        case .base:
+            return VaultThisMac(role: .homeBase(running: true), tripsGoTo: Self.raid.root, stateFolder: "/Volumes/SimonBotStudioSSD/FindGoodBase",
+                                pairedMacs: ["Simon's MacBook Pro"],
+                                backup: googleDriveReady ? .ready(done: 4_200 * gb, total: 13 * tb, remote: Self.drive.root) : .notSetUp)
+        case .travel:
+            return VaultThisMac(role: .travelMac(base: "Studio", reachable: false),
+                                backup: googleDriveReady ? .ready(done: 4_200 * gb, total: 13 * tb, remote: Self.drive.root) : .notSetUp)
+        case .standalone:
+            return VaultThisMac(role: .standalone)
         }
     }
 
@@ -47,46 +76,71 @@ final class VaultLibrariesFixture: VaultLibrariesSource {
 
     static let raid = VaultLocation(id: "loc_localraid", name: "LocalRAID", kind: .volume, role: .master,
                                     root: "/Volumes/LocalRAID/FlightFormula/RawFootage", addOnly: true)
-    static let travel = VaultLocation(id: "loc_travelssd", name: "Travel SSD", kind: .volume, role: .mirror, root: "/Volumes/TravelSSD/B-roll")
+    static let travel = VaultLocation(id: "loc_pnyssd", name: "PNYSSD", kind: .volume, role: .mirror, root: "/Volumes/PNYSSD/FlightFormula-B-roll")
     static let drive = VaultLocation(id: "loc_gdrive", name: "Google Drive", kind: .googleDrive, role: .backup, root: "gdrive:FlightFormula/RawFootage")
-    static let pny = VaultLocation(id: "loc_pnyssd", name: "PNY SSD", kind: .volume, role: .master, root: "/Volumes/PNYSSD/Overlay")
+    static let studioSSD = VaultLocation(id: "loc_studiossd", name: "SimonBotStudioSSD", kind: .volume, role: .master,
+                                         root: "/Volumes/SimonBotStudioSSD/FindGood/Overlay")
+    static let musicSSD = VaultLocation(id: "loc_studiossd_music", name: "SimonBotStudioSSD", kind: .volume, role: .master,
+                                        root: "/Volumes/SimonBotStudioSSD/FindGood/Music")
+    /// Where each library's catalogue (`.findgood`) is on the home base.
+    static let catalogueRoot = "/Volumes/SimonBotStudioSSD/FindGood/Libraries"
     static let warehouse = VaultLocation(id: "loc_warehouse", name: "Warehouse", kind: .remote, role: .master, addresses: ["http://warehouse:7788"])
     static let studio = VaultLocation(id: "loc_studio", name: "Studio", kind: .base, role: .master, addresses: ["http://studio.local:7788"])
 
-    static func libraries(raidOnline: Bool) -> [VaultLibrarySummary] {
+    static func libraries(raidOnline: Bool, role: Role = .base, driveReady: Bool = true) -> [VaultLibrarySummary] {
         let tb: Int64 = 1_000_000_000_000, gb: Int64 = 1_000_000_000
         let techRaid = VaultLocation(id: "loc_localraid_tech", name: "LocalRAID", kind: .volume, role: .master,
                                      root: "/Volumes/LocalRAID/SimonDeanTech/RawFootage", addOnly: true)
-        return [
-            VaultLibrarySummary(
-                id: "lib_flightformulabroll000000", name: "Flight Formula B-roll", org: flightFormula, kind: .ownFootage,
-                total: .init(count: 20_043, seconds: 403 * 3600, bytes: 9_700 * gb),
-                kept: .init(count: 12_652, seconds: 98 * 3600, bytes: 1_900 * gb),
-                recordings360: .init(count: 906, seconds: nil, bytes: 4_300 * gb),
-                locations: [
-                    .init(location: raid, online: raidOnline, holds: .everything),
-                    .init(location: travel, online: true, holds: .bytes(1_900 * gb)),
-                    .init(location: drive, online: true, holds: .backup(done: 4_200 * gb, total: 13 * tb)),
-                ],
-                brief: .aviation, formerNames: ["B-Roll"], needsALookCount: 3),
-            VaultLibrarySummary(
-                id: "lib_flightformulaoverlay0000", name: "Flight Formula Overlay", org: flightFormula, kind: .foundOnline,
-                total: .init(count: 1_132, seconds: nil, bytes: 148 * gb),
-                locations: [
-                    .init(location: pny, online: true, holds: .everything),
-                    .init(location: drive, online: true, holds: .notSetUp),
-                ],
-                brief: Brief.aviation.withNamedPeople, formerNames: ["Overlay"]),
-            VaultLibrarySummary(
-                id: "lib_flightformulamusic000000", name: "Music", org: flightFormula, kind: .music,
-                total: .init(count: 317, seconds: nil, bytes: nil),
-                locations: [.init(location: pny, online: true, holds: .everything)],
-                brief: nil),
-            VaultLibrarySummary(
-                id: "lib_simondeantechbroll000000", name: "Tech B-roll", org: tech, kind: .ownFootage,
-                total: .init(count: 0, seconds: 0, bytes: 0),
-                locations: [.init(location: techRaid, online: raidOnline, holds: .everything)],
-                brief: BriefDrafter.draft(words: BriefPresets.tech.words, preset: .tech).brief),
+        let travel = role == .travel
+        // On the travel Mac the RAID and the Studio's SSD are at home; PNYSSD is plugged in and holds the B-roll's
+        // catalogue copy. On the home base PNYSSD is away with the laptop.
+        let raidHere = travel ? false : raidOnline
+        let studioHere = !travel
+        func catalogue(_ folder: String) -> VaultCataloguePlace {
+            VaultCataloguePlace(path: catalogueRoot + "/" + folder, drive: "SimonBotStudioSSD", online: studioHere)
+        }
+        var broll = VaultLibrarySummary(
+            id: "lib_flightformulabroll000000", name: "Flight Formula B-roll", org: flightFormula, kind: .ownFootage,
+            total: .init(count: 20_043, seconds: 403 * 3600, bytes: 9_700 * gb),
+            kept: .init(count: 12_652, seconds: 98 * 3600, bytes: 1_900 * gb),
+            recordings360: .init(count: 906, seconds: nil, bytes: 4_300 * gb),
+            locations: [
+                .init(location: raid, online: raidHere, holds: .everything),
+                .init(location: Self.travel, online: travel, holds: .bytes(1_900 * gb)),
+                driveReady ? .init(location: drive, online: true, holds: .backup(done: 4_200 * gb, total: 13 * tb))
+                    : .init(location: drive, online: false, holds: .notSetUp),
+            ],
+            brief: .aviation, formerNames: ["B-Roll"], needsALookCount: travel ? 0 : 3)
+        broll.catalogue = travel ? VaultCataloguePlace(path: Self.travel.root ?? "", drive: "PNYSSD", online: true) : catalogue("FlightFormula-B-roll")
+        if travel { broll.pendingSync = 12; broll.onlyOnMirror = 4 }
+
+        var overlay = VaultLibrarySummary(
+            id: "lib_flightformulaoverlay0000", name: "Flight Formula Overlay", org: flightFormula, kind: .foundOnline,
+            total: .init(count: 1_132, seconds: nil, bytes: 148 * gb),
+            locations: [
+                .init(location: studioSSD, online: studioHere, holds: .everything),
+                .init(location: drive, online: true, holds: .notSetUp),
+            ],
+            brief: Brief.aviation.withNamedPeople, formerNames: ["Overlay"])
+        overlay.catalogue = VaultCataloguePlace(path: studioSSD.root ?? "", drive: "SimonBotStudioSSD", online: studioHere)
+
+        var music = VaultLibrarySummary(
+            id: "lib_flightformulamusic000000", name: "Music", org: flightFormula, kind: .music,
+            total: .init(count: 317, seconds: nil, bytes: nil),
+            locations: [.init(location: musicSSD, online: studioHere, holds: .everything)],
+            brief: nil)
+        music.catalogue = VaultCataloguePlace(path: musicSSD.root ?? "", drive: "SimonBotStudioSSD", online: studioHere)
+
+        var tech = VaultLibrarySummary(
+            id: "lib_simondeantechbroll000000", name: "Tech B-roll", org: Self.tech, kind: .ownFootage,
+            total: .init(count: 0, seconds: 0, bytes: 0),
+            locations: [.init(location: techRaid, online: raidHere, holds: .everything)],
+            brief: BriefDrafter.draft(words: BriefPresets.tech.words, preset: .tech).brief)
+        tech.catalogue = catalogue("SimonDeanTech-B-roll")
+        // A Mac on its own still has a library from before the vault.
+        if role == .standalone { tech.needsSetUp = true; tech.setUpMasterPath = techRaid.root }
+
+        return [broll, overlay, music, tech,
             VaultLibrarySummary(
                 id: "lib_publicdomain000000000000", name: "Public Domain", org: nil, kind: .publicDomain,
                 total: nil,
@@ -121,10 +175,12 @@ final class VaultLibrariesFixture: VaultLibrariesSource {
             locations.append(.init(location: VaultLocation(name: "Google Drive", kind: .googleDrive, role: .backup, root: draft.drivePath),
                                    online: googleDriveReady, holds: googleDriveReady ? .backup(done: 0, total: 0) : .notSetUp))
         }
-        libraries.append(VaultLibrarySummary(
+        var made = VaultLibrarySummary(
             id: id, name: draft.name.trimmingCharacters(in: .whitespaces), org: OrgRef(id: draft.orgId, name: draft.org.trimmingCharacters(in: .whitespaces)),
             kind: draft.kind, total: .init(count: 0, seconds: 0, bytes: 0), locations: locations,
-            brief: draft.kind == .music ? nil : draft.brief.brief))
+            brief: draft.kind == .music ? nil : draft.brief.brief)
+        made.catalogue = VaultCataloguePlace(path: draft.masterPath, drive: VaultStorageMap.volume(of: draft.masterPath), online: true)
+        libraries.append(made)
         return id
     }
 
@@ -156,7 +212,7 @@ final class VaultLibrariesFixture: VaultLibrariesSource {
                          .init(location: Self.raid, status: .away, online: raidOnline),
                          .init(location: Self.drive, status: .away, online: true)],
                 routes: RouteChoice(clipId: record.id, routes: [
-                    VaultRoute(kind: .local, locationId: Self.travel.id, address: "/Volumes/TravelSSD/B-roll/MAY-26/BOM-KUL-ADL/X4/VID_0001.mp4",
+                    VaultRoute(kind: .local, locationId: Self.travel.id, address: "/Volumes/PNYSSD/FlightFormula-B-roll/MAY-26/BOM-KUL-ADL/X4/VID_0001.mp4",
                                canSendSection: false, bytes: 2_100 * mb, estimatedSeconds: 0),
                 ]),
                 section: section, names: names)

@@ -29,6 +29,7 @@ struct VaultBackupSettings: View {
                     }
                 }
             }
+            if model.setup == .ready { holds }
             switch model.setup {
             case .notSetUp(let rclone, let connected):
                 if model.readOnlyFrom == nil { setUp(rclone: rclone, connected: connected) }
@@ -37,6 +38,26 @@ struct VaultBackupSettings: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    // MARK: What it holds
+
+    /// What the backup is, and what it isn't: footage only, upload only, run by the home base.
+    private var holds: some View {
+        Section {
+            ForEach(Array(zip(["film.stack", "books.vertical", "arrow.up.circle"], VaultWhereWords.driveHolds)), id: \.1) { symbol, words in
+                HStack(spacing: 10) {
+                    Image(systemName: symbol).font(.system(size: 11)).foregroundStyle(Tone.blue).frame(width: 18)
+                    Text(words).font(.system(size: 12))
+                }
+                .accessibilityElement(children: .combine)
+            }
+        } header: {
+            Text("What Google Drive holds")
+        } footer: {
+            VaultHint("The catalogue lives on the home base and its copy on your travel mirror. Good Junk holds none of it. "
+                      + (model.readOnlyFrom == nil ? "The backup runs on the home base." : "This Mac only shows how it's going."))
+        }
     }
 
     // MARK: Not set up
@@ -48,7 +69,7 @@ struct VaultBackupSettings: View {
                     .frame(width: 44)
                 VStack(alignment: .leading, spacing: 5) {
                     Text("Back up to Google Drive").font(Palette.display(24))
-                    Text("A plain copy of the RAID's RawFootage folder, in the same folders, readable without FindGood. Nothing is ever deleted from Drive or the RAID.")
+                    Text("A plain copy of the RAID's RawFootage folder, in the same folders, readable without FindGood. Footage only: the catalogue, ratings and tags stay on the home base and your travel mirror. Nothing is ever deleted from Drive or the RAID.")
                         .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }

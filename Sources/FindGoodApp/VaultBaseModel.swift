@@ -166,7 +166,7 @@ enum BaseConnection: Equatable {
     }
 
     /// The app's: the real home base, or the made-up one with `--vault-fixture`.
-    static let shared = VaultBaseModel(service: VaultFixtures.isOn ? VaultBaseFixture(.base) : VaultBaseLive())
+    static let shared = VaultBaseModel(service: VaultFixtures.isOn ? VaultBaseFixture(VaultBaseFixture.launchScenario) : VaultBaseLive())
 }
 
 /// `--vault-fixture`: the vault pages show made-up libraries, trips, bases and backups (for layouts and screenshots).
@@ -178,13 +178,21 @@ enum VaultFixtures {
 @MainActor final class VaultBaseFixture: VaultBaseService {
     enum Scenario { case base, baseIdle, baseNoTailscale, connect, connectNotTailscale, connectSignedOut, connected }
     static let tailscaleName = VaultPairingRoute.exampleAddress
+    /// `--vault-fixture-role travel` shows a paired travel Mac, `standalone` one not paired yet.
+    @MainActor static var launchScenario: Scenario {
+        switch VaultLibrariesFixture.launchRole {
+        case .base: .base
+        case .travel: .connected
+        case .standalone: .connect
+        }
+    }
     private let scenario: Scenario
     private weak var model: VaultBaseModel?
     init(_ scenario: Scenario) { self.scenario = scenario }
 
     static let clients: [BaseClient] = [
         .init(id: "dev_mbp", name: "Simon's MacBook Pro", kind: .mac, scopes: ["read", "preview", "original", "intake", "suggest"],
-              lastSeen: Date().addingTimeInterval(-4 * 60), driveId: "loc_travelssd", driveName: "Travel SSD"),
+              lastSeen: Date().addingTimeInterval(-4 * 60), driveId: "loc_pnyssd", driveName: "PNYSSD"),
         .init(id: "dev_iphone", name: "Simon's iPhone", kind: .iphone, scopes: ["read", "preview"], lastSeen: Date().addingTimeInterval(-26 * 3600)),
         .init(id: "app_cutgood", name: "CutGood", kind: .app, scopes: ["read", "preview", "original", "intake"], lastSeen: Date().addingTimeInterval(-40)),
         .init(id: "app_pilotgood", name: "PilotGood", kind: .app, scopes: ["read", "preview", "original"], lastSeen: Date().addingTimeInterval(-3 * 86_400)),
@@ -192,7 +200,7 @@ enum VaultFixtures {
     ]
 
     static let mirrorDrives: [BaseMirrorDrive] = [
-        .init(id: "loc_travelssd", name: "Travel SSD", root: "/Volumes/TravelSSD/B-roll"),
+        .init(id: "loc_pnyssd", name: "PNYSSD", root: "/Volumes/PNYSSD/FlightFormula-B-roll"),
         .init(id: "loc_travelssd2", name: "Backup SSD", root: "/Volumes/BackupSSD/B-roll")
     ]
 
