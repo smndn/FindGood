@@ -110,14 +110,14 @@ final class VaultLiveTests: XCTestCase {
         XCTAssertEqual(renamed.formerNames, ["B-Roll"])
         XCTAssertEqual(library.info()?.id, info.id, "Renaming keeps the permanent id")
 
-        try render("live-libraries", width: 1100, height: 700) { VaultLibrariesPage(model: model) }
+        try render("live-libraries", width: 560, height: 700) { VaultLibrariesSettings(model: model, expanded: Set(model.libraries.map(\.id))) }
     }
 
     func testNewLibraryWritesIdentityBriefAndLocations() async throws {
         let (model, source) = live([])
         await source.settle()
         XCTAssertTrue(model.libraries.isEmpty)
-        try render("live-libraries-empty", width: 1100, height: 560) { VaultLibrariesPage(model: model) }
+        try render("live-libraries-empty", width: 560, height: 560) { VaultLibrariesSettings(model: model) }
 
         var draft = NewLibraryDraft()
         draft.kind = .foundOnline
@@ -191,7 +191,7 @@ final class VaultLiveTests: XCTestCase {
         source.refresh()
         await source.settle()
         XCTAssertEqual(model.libraries.first?.pendingSync, 1)
-        try render("live-travel-libraries", width: 1300, height: 900) { VaultLibrariesPage(model: model) }
+        try render("live-travel-libraries", width: 560, height: 900) { VaultLibrariesSettings(model: model, expanded: Set(model.libraries.map(\.id))) }
     }
 
     func testWhereIsFromTheClipsLocations() async throws {

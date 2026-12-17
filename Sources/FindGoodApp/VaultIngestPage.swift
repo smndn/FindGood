@@ -5,17 +5,26 @@ import FindGoodKit
 /// Which Settings tab to open on (Settings › Home base, Settings › Backup).
 enum VaultSettingsTab {
     static let key = "settingsTab"
-    static let ai = "ai", base = "base", backup = "backup"
+    static let ai = "ai", libraries = "libraries", base = "base", backup = "backup"
 }
 
-/// Settings' tabs: AI (FindGood's `SettingsWindow`), Home base and Backup. Ingest's links open the one they name.
+/// Settings' tabs: AI (FindGood's `SettingsWindow`), Libraries, Home base and Backup. Ingest's links open the one they
+/// name.
 struct VaultSettingsTabs<AI: View>: View {
     @ViewBuilder let ai: () -> AI
     @AppStorage(VaultSettingsTab.key) private var tab = VaultSettingsTab.ai
+    @EnvironmentObject private var review: ReviewModel
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         TabView(selection: $tab) {
             ai().tabItem { Label("AI", systemImage: "sparkles") }.tag(VaultSettingsTab.ai)
+            VaultLibrariesSettings(model: .shared, open: { library in
+                openWindow(id: "search")
+                review.search.scope = library.kind.scope
+            }, showTab: { tab = $0 })
+                .frame(width: 560, height: SettingsWindow.fitted())
+                .tabItem { Label("Libraries", systemImage: "books.vertical") }.tag(VaultSettingsTab.libraries)
             VaultBaseSettings().frame(width: 560, height: SettingsWindow.fitted())
                 .tabItem { Label("Home base", systemImage: "house") }.tag(VaultSettingsTab.base)
             VaultBackupSettings().frame(width: 560, height: SettingsWindow.fitted())

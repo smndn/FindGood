@@ -414,28 +414,30 @@ Home base, over Tailscale.
 
 The vault pages run on the real kit; made-up data only with `--vault-fixture` and in snapshot tests.
 
-- **Libraries** (`VaultLibrariesLive`): the B-roll, Overlay and Music folders chosen in FindGood plus any made on the
-  page (kept in the setting `vault.libraryFolders`), read from `library.json`, `brief.json` and `locations.json`; counts
-  from the records the app already has. Reading never writes. A library is written only by New Library, Rename, What to
-  Look For, and **Set Up for the Vault** (a card button with a one-line OK, shown on a library from before the vault;
+- **Libraries** (Settings › Libraries, ⌘6; `VaultLibrariesSettings` fed by `VaultLibrariesLive`). Library setup is
+  in Settings, not among the Search window's tabs. Libraries are the B-roll, Overlay and Music folders chosen in
+  FindGood plus any made here (kept in the setting `vault.libraryFolders`), read from `library.json`, `brief.json` and
+  `locations.json`; counts come from the records the app already has. Reading never writes. A library is written only by
+  New Library, Rename, What to Look For, and **Set Up for the Vault** (a one-line OK on a library from before the vault;
   it runs `VaultInit` with the B-roll's archive as the master). Public Domain shows when its tab is on. Organisations are
   typed (the last one is remembered) until Good Junk lists them.
-- **Where everything lives** (top of Libraries, `VaultStorageMap` + `VaultStorageMapPanel`): this Mac's part
-  (`VaultMacRole`: **home base** when Settings › Home base is on, **travel Mac** when paired with one, else **on its
-  own**), then three places side by side: the **travel mirror** (a copy of the catalogue, the clips chosen to carry, and
-  changes not yet synced), the **home base** (the master archive, add-only; each library's catalogue, `.findgood`; the
-  base's state folder) and the **Drive backup** (footage only, upload only). Each lists its drives by name with whether
-  they're here, away as they should be ("at the Studio", "with your travel Mac") or off. A dashed line says **Good Junk
-  holds none of the library**: no footage, no catalogue, no ratings or tags; it signs in and relays CutGood's web hunts.
-  Below, the setup steps for this role (choose this Mac's part, where trips are filed, Set Up for the Vault, pair a
-  travel Mac, plug in the travel drive, changes waiting to sync, the Drive backup), each with the button that does it
-  (a Settings tab or the library's Set Up sheet). Each card's **Where it lives** shows the library's four parts the same
-  way (`VaultLibraryPart`): footage (master, add-only), catalogue (`.findgood`, the master on the base, a copy on a
-  mirror), travel mirror (with **N to sync** from its journal's unacknowledged entries and **N only here** for clips
-  whose only checked copy is on the mirror) and Drive backup. All of it is worked out from what the page already reads
-  (`VaultThisMac` from `HomeBaseSettings`, the pairing and the base's tokens); nothing is written. Settings › Home base
-  opens with the same three parts and what this one puts on this Mac (`VaultRoleSection`); Settings › Backup says what
-  Drive holds and doesn't. `--vault-fixture-role base|travel|standalone` picks the Mac `--vault-fixture` pretends to be.
+- **The Libraries tab** has three parts, all worked out from what it already reads, with nothing written:
+  - **Where everything lives** (`VaultStorageMap`): one line each for the **home base** (originals, add-only; each
+    catalogue, `.findgood`; the base's state), the **travel mirror** (a catalogue copy and the clips carried, syncing
+    home) and the **Drive backup** (footage only, upload only). Each line has its state and any note, and is marked
+    THIS MAC where that applies (`VaultMacRole`: **home base**, **travel Mac** or **on its own**). The footer says
+    **Good Junk holds none of the library**.
+  - **To finish setting up**, shown only while something is left: each step with the button that does it (another
+    Settings tab, or the library's Set Up sheet).
+  - **One row per library**, grouped by organisation, with a few words on its state (`VaultLibraryPart.status`):
+    All good, *X is off*, Not backed up, *N to sync*, *N only on PNYSSD*. A row opens to its four parts
+    (`VaultLibraryPart`): footage, catalogue, travel mirror (with **N to sync** from the journal's unacknowledged
+    entries and **N only here**) and Drive backup. Each part shows its path and a Show in Finder button. The open row
+    also has Open, Rename, What to Look For, Needs a Look and Set Up.
+  
+  `VaultThisMac` comes from `HomeBaseSettings`, the pairing and the base's tokens. Settings › Home base opens with this
+  Mac's part (`VaultRoleSection`); Settings › Backup says what Drive holds and doesn't.
+  `--vault-fixture-role base|travel|standalone` picks the Mac `--vault-fixture` pretends to be.
 - **Where it is / Get it**: the clip's `locations` + `RoutePlanner` (`RouteSpeeds.shared`). A clip with no locations
   shows nothing. Local opens the file; the base sends a section (an export job) or the original into
   `~/Movies/FindGood Fetched/`, checked by SHA-256, and records the speed; Drive is `rclone copyto` (copy only).

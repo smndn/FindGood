@@ -3,7 +3,7 @@ import FindGoodKit
 
 // Where everything lives (docs/VAULT.md): this Mac's part in the vault, what each place holds, each library's four
 // parts, and what's left to set up. Pure: built from `VaultThisMac` and the libraries the page already has, so the
-// Libraries page, Settings and the tests all read the same words. Nothing here reads a drive or the network.
+// Settings › Libraries, Settings › Home base and the tests all read the same words. Nothing here reads a drive or the network.
 
 /// This Mac's part in the vault.
 enum VaultMacRole: Equatable {
@@ -60,7 +60,7 @@ enum VaultMacRole: Equatable {
     }
 }
 
-/// What the Libraries page knows about this Mac beyond its libraries: its part, and what the home base keeps where.
+/// What Settings › Libraries knows about this Mac beyond its libraries: its part, and what the home base keeps where.
 struct VaultThisMac: Equatable {
     enum Backup: Equatable {
         /// No Google Drive folder, or no rclone, on the home base.
@@ -94,6 +94,15 @@ enum VaultWhereWords {
         "The clips you chose to carry: a cached subset.",
         "What you change on the road, until it syncs home.",
     ]
+    /// What a place holds, in one line (Settings › Libraries).
+    static func short(_ kind: VaultStorageMap.Place.Kind) -> String {
+        switch kind {
+        case .homeBase: "Every original (add-only), each catalogue, the base's state"
+        case .travelMirror: "A catalogue copy and the clips you carry; syncs home"
+        case .driveBackup: "A copy of the footage only; nothing is deleted there"
+        }
+    }
+
     static let driveHolds = [
         "A plain copy of RawFootage, in the same folders.",
         "Footage only: no catalogue, ratings or tags.",
@@ -101,7 +110,7 @@ enum VaultWhereWords {
     ]
 }
 
-/// The map on the Libraries page: three places and what's left to set up.
+/// Where everything lives (Settings › Libraries): three places and what's left to set up.
 struct VaultStorageMap: Equatable {
     /// How a drive or folder in a place is right now.
     enum State: Equatable {
@@ -273,7 +282,7 @@ struct VaultStorageMap: Equatable {
         let subtitle: String = switch mac.role {
         case .homeBase(let running): running ? "This Mac · answering" : "This Mac · stopped"
         case .travelMac(let base, let reachable): base + (reachable ? " · reachable" : " · out of reach right now")
-        case .standalone: "No home base yet · everything is on this Mac's drives"
+        case .standalone: "No home base yet"
         }
         return Place(kind: .homeBase, title: mac.role == .standalone ? "This Mac" : "Home base", subtitle: subtitle, holds: VaultWhereWords.baseHolds, drives: drives,
                      isThisMac: !mac.role.isTravelMac, isSetUp: !(mac.role == .standalone), notes: notes)
@@ -423,7 +432,7 @@ struct VaultStorageMap: Equatable {
     }
 }
 
-/// A library's four parts, as its card shows them: the footage, the catalogue, the travel mirror and the Drive backup.
+/// A library's four parts, as its row shows them when opened: the footage, the catalogue, the travel mirror and the Drive backup.
 struct VaultLibraryPart: Identifiable, Equatable {
     enum Kind: String { case footage, catalogue, mirror, backup }
     enum Health: Equatable {
@@ -468,6 +477,31 @@ struct VaultLibraryPart: Identifiable, Equatable {
     /// The row read aloud.
     var spoken: String {
         ([title + ", " + role, place, status] + badges.map(\.text)).joined(separator: ". ")
+    }
+
+    /// A library's state in a few words, for its row: the first thing that needs a look, else changes waiting, else fine.
+    static func status(of library: VaultLibrarySummary, role: VaultMacRole) -> (text: String, health: Health) {
+        if library.kind == .publicDomain {
+            return library.master?.online == false ? ("Can't be reached", .caution) : ("On " + (library.master?.location.name ?? "the warehouse"), .away)
+        }
+        if library.needsSetUp { return ("Not set up for the vault", .caution) }
+        let parts = parts(of: library, role: role)
+        if let part = parts.first(where: { $0.health == .caution }) {
+            switch part.kind {
+            case .footage:
+                guard let master = library.master else { return ("No master yet", .caution) }
+                switch master.location.kind {
+                case .base: return ("Home base out of reach", .caution)
+                case .remote: return ("Can't be reached", .caution)
+                default: return ("\(master.location.name) is off", .caution)
+                }
+            case .catalogue: return ("Catalogue is off", .caution)
+            case .mirror: return ("\(LibraryWords.count(library.onlyOnMirror)) only on \(part.place)", .caution)
+            case .backup: return (part.place == "None" ? "Not backed up" : "Backup not set up", .caution)
+            }
+        }
+        if library.pendingSync > 0 { return ("\(LibraryWords.count(library.pendingSync)) to sync", .away) }
+        return ("All good", .good)
     }
 
     static func parts(of library: VaultLibrarySummary, role: VaultMacRole) -> [VaultLibraryPart] {

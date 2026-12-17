@@ -86,14 +86,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundleURLSchemes</key><array><string>org.cutgood.findgood</string></array>
   </dict></array>
   <key>NSAppTransportSecurity</key><dict>
-    <key>NSAllowsLocalNetworking</key><true/>
-    <key>NSAllowsArbitraryLoadsForMedia</key><true/>
-    <key>NSExceptionDomains</key><dict>
-      <key>ts.net</key><dict>
-        <key>NSIncludesSubdomains</key><true/>
-        <key>NSExceptionAllowsInsecureHTTPLoads</key><true/>
-      </dict>
-    </dict>
+    <key>NSAllowsArbitraryLoads</key><true/>
   </dict>
 $feed
 </dict></plist>

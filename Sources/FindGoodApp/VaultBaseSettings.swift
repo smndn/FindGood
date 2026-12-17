@@ -452,7 +452,7 @@ struct VaultRoleSection: View {
             let macs = model.clients.filter { $0.kind == .mac }
             return [
                 ("film.stack", "Master archive", model.masterRoot.map { $0 + " · add-only" } ?? "Not chosen yet: Trips go to, below"),
-                ("books.vertical", "Catalogues", "Each library's .findgood folder (Libraries shows where)"),
+                ("books.vertical", "Catalogues", "Each library's .findgood folder (the Libraries tab shows where)"),
                 ("tray.2", "Base state", model.stateFolder ?? "Application Support, on this Mac's own disk"),
                 ("laptopcomputer", "Travel Macs", macs.isEmpty ? "None paired yet: Add a device, below"
                     : macs.map { $0.name + ($0.driveName.map { " (\($0))" } ?? "") }.joined(separator: ", ")),
@@ -498,7 +498,7 @@ struct VaultRoleSection: View {
         } header: {
             Text("This Mac's part")
         } footer: {
-            VaultHint(VaultWhereWords.goodJunk + " The Libraries page shows where every part of each library lives.")
+            VaultHint(VaultWhereWords.goodJunk + " The Libraries tab shows where every part of each library lives.")
         }
     }
 

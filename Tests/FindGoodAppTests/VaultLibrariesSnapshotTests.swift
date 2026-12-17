@@ -4,7 +4,7 @@ import AppKit
 @testable import FindGoodKit
 @testable import FindGoodApp
 
-/// The Libraries page, New Library's three steps, Rename, What to look for, Locations and "Where it is", drawn
+/// Settings › Libraries, New Library's three steps, Rename, What to look for and "Where it is", drawn
 /// offscreen from `VaultLibrariesFixture` in light and dark, as PNGs in `FINDGOOD_SNAPSHOT_DIR` (skipped when it isn't
 /// set). Nothing reads a drive, the network or the AI.
 @MainActor
@@ -51,35 +51,33 @@ final class VaultLibrariesSnapshotTests: XCTestCase {
                                                      byteSize: 2_100_000_000, modified: Date(timeIntervalSince1970: 1_778_000_000)))
     }
 
-    // MARK: Libraries page
+    // MARK: Settings › Libraries
 
-    func testLibrariesPage() throws {
-        // LocalRAID switched off: its pills say so and the B-roll card says what still works.
-        try render(VaultLibrariesPage(model: model(raidOnline: false)), width: 1400, height: 1720, "libraries-raid-off")
-        try render(VaultLibrariesPage(model: model()), width: 1100, height: 1500, "libraries-narrow", darkToo: false)
-        try render(VaultLibrariesPage(model: model(empty: true, role: .standalone)), width: 1100, height: 900, "libraries-empty")
+    /// The tab as each Mac sees it: the Studio (home base), the laptop with PNYSSD (travel Mac), a Mac on its own;
+    /// closed, then with B-roll open.
+    func testLibrariesTab() throws {
+        let base = model()
+        try render(VaultLibrariesSettings(model: base), width: 560, height: 760, "libraries-tab-base")
+        try render(VaultLibrariesSettings(model: base, expanded: [base.libraries[0].id]), width: 560, height: 1000, "libraries-tab-base-open")
+        let travel = model(role: .travel)
+        try render(VaultLibrariesSettings(model: travel, expanded: [travel.libraries[0].id]), width: 560, height: 1000, "libraries-tab-travel")
+        try render(VaultLibrariesSettings(model: model(raidOnline: false)), width: 560, height: 760, "libraries-tab-raid-off", darkToo: false)
+        try render(VaultLibrariesSettings(model: model(driveReady: false, role: .standalone)), width: 560, height: 900, "libraries-tab-standalone", darkToo: false)
+        try render(VaultLibrariesSettings(model: model(empty: true, role: .standalone)), width: 560, height: 600, "libraries-tab-empty", darkToo: false)
     }
 
-    /// The page as each Mac sees it: the Studio (home base), the laptop with PNYSSD (travel Mac), a Mac on its own.
-    func testLibrariesPageForEachRole() throws {
-        try render(VaultLibrariesPage(model: model()), width: 1400, height: 1900, "libraries-role-base")
-        try render(VaultLibrariesPage(model: model(role: .travel)), width: 1400, height: 1900, "libraries-role-travel")
-        try render(VaultLibrariesPage(model: model(driveReady: false, role: .standalone)), width: 1400, height: 1900, "libraries-role-standalone", darkToo: false)
-        try render(VaultStorageMapPanel(map: model(role: .travel).map).padding(20), width: 1200, "map-travel")
-    }
-
-    /// The page in the Search window, under the header's Libraries tab.
-    func testLibrariesInTheSearchWindow() throws {
-        let review = ReviewModel(startup: false)
-        let libraries = model(raidOnline: false)
-        libraries.isShowing = true
-        let window = SearchWindow(libraries: libraries)
-            .environmentObject(review)
-            .environmentObject(review.search)
-            .environmentObject(review.music)
-            .environmentObject(review.publicDomain)
-            .environmentObject(GoodJunkModel())
-        try render(window, width: 1600, height: 980, "libraries-window", darkToo: false)
+    /// Each row's few words: fine, off, not backed up, waiting to sync.
+    func testLibraryRowStatus() {
+        let base = VaultLibrariesFixture()
+        let role = VaultMacRole.homeBase(running: true)
+        XCTAssertEqual(VaultLibraryPart.status(of: base.libraries[0], role: role).text, "All good")
+        let off = VaultLibrariesFixture(raidOnline: false)
+        XCTAssertEqual(VaultLibraryPart.status(of: off.libraries[0], role: role).text, "LocalRAID is off")
+        var pending = base.libraries[0]
+        pending.pendingSync = 3
+        XCTAssertEqual(VaultLibraryPart.status(of: pending, role: role).text, "3 to sync")
+        pending.onlyOnMirror = 2
+        XCTAssertEqual(VaultLibraryPart.status(of: pending, role: role).text, "2 only on PNYSSD")
     }
 
     // MARK: New library
@@ -109,7 +107,7 @@ final class VaultLibrariesSnapshotTests: XCTestCase {
                    width: 700, "new-3-files-no-drive", darkToo: false)
     }
 
-    // MARK: Rename, what to look for, locations
+    // MARK: Rename, what to look for, needs a look, set up
 
     func testLibrarySheets() throws {
         let m = model(raidOnline: false)
@@ -122,10 +120,6 @@ final class VaultLibrariesSnapshotTests: XCTestCase {
         XCTAssertEqual(editing.draft.brief, Brief.aviation, "opened as saved: no change, no reading again")
         editing.words += ", lounge brand"
         try render(VaultLibrariesBriefSheet(model: m, library: broll, editing: editing), width: 680, "what-to-look-for")
-
-        try render(VaultLibrariesLocationsSheet(model: m, library: broll), width: 580, "locations")
-        let overlay = try XCTUnwrap(m.libraries.first { $0.kind == .foundOnline })
-        try render(VaultLibrariesLocationsSheet(model: m, library: overlay), width: 580, "locations-drive-not-set-up", darkToo: false)
 
         m.needsALook = VaultLibrariesFixture.defaultNeedsALook()
         try render(VaultNeedsALookSheet(model: m, library: broll), width: 620, "needs-a-look")

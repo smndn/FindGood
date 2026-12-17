@@ -287,7 +287,6 @@ final class VaultLibrariesModel: ObservableObject {
         case newLibrary
         case rename(String)
         case brief(String)
-        case locations(String)
         case setUp(String)
         case needsALook(String)
         var id: String {
@@ -295,7 +294,6 @@ final class VaultLibrariesModel: ObservableObject {
             case .newLibrary: "new"
             case .rename(let id): "rename-" + id
             case .brief(let id): "brief-" + id
-            case .locations(let id): "locations-" + id
             case .setUp(let id): "setup-" + id
             case .needsALook(let id): "needs-a-look-" + id
             }
@@ -314,8 +312,6 @@ final class VaultLibrariesModel: ObservableObject {
     @Published private(set) var libraries: [VaultLibrarySummary] = []
     /// This Mac's part in the vault (home base, travel Mac, on its own) and what the home base keeps where.
     @Published private(set) var thisMac = VaultThisMac()
-    /// The Search window shows the Libraries page instead of a search.
-    @Published var isShowing = false
     @Published var sheet: Sheet?
     /// A failure in plain words, shown on the page.
     @Published var problem: String?
