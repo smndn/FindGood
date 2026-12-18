@@ -5,8 +5,10 @@ import Darwin
 public struct BackupConfig: Codable, Equatable, Sendable {
     /// Default rolling 24-hour budget: 700 GB (safely below Google Drive's 750 GB daily cap).
     public static let defaultDailyBudgetBytes: Int64 = 700_000_000_000
-    /// Default per-batch byte target: 4 GB (always takes at least 1 file so big clips upload & verify one at a time).
+    /// Default per-batch byte target: 4 GB (after filling all parallel transfer slots).
     public static let defaultBatchMaxBytes: Int64 = 4_000_000_000
+    /// Default parallel file transfers for `rclone copy` (4 streams saturate ~50+ Mbps even when Google throttles single streams).
+    public static let defaultTransfers: Int = 4
 
     public var masterRoot: URL
     /// rclone destination, e.g. `gdrive:FlightFormula` (or a local directory path in tests).
@@ -23,8 +25,10 @@ public struct BackupConfig: Codable, Equatable, Sendable {
     public var bandwidthLimit: String?
     /// Maximum files passed to each `rclone copy` batch.
     public var batchSize: Int
-    /// Maximum bytes grouped into one `rclone copy` batch (always includes at least 1 file).
+    /// Maximum bytes grouped into one `rclone copy` batch once all parallel transfer slots are filled.
     public var batchMaxBytes: Int64
+    /// Number of simultaneous files `rclone copy` uploads in parallel (`--transfers`).
+    public var transfers: Int
     /// Re-send files flagged by the planner as already existing on Drive with different content.
     /// Off by default: different remote files are reported plainly and never overwritten unasked.
     public var allowOverwrite: Bool
@@ -39,6 +43,7 @@ public struct BackupConfig: Codable, Equatable, Sendable {
         bandwidthLimit: String? = nil,
         batchSize: Int = 10,
         batchMaxBytes: Int64 = BackupConfig.defaultBatchMaxBytes,
+        transfers: Int = BackupConfig.defaultTransfers,
         allowOverwrite: Bool = false
     ) {
         self.masterRoot = masterRoot.standardizedFileURL
@@ -50,6 +55,7 @@ public struct BackupConfig: Codable, Equatable, Sendable {
         self.bandwidthLimit = bandwidthLimit
         self.batchSize = max(1, batchSize)
         self.batchMaxBytes = max(1, batchMaxBytes)
+        self.transfers = min(8, max(1, transfers))
         self.allowOverwrite = allowOverwrite
     }
 }
@@ -625,9 +631,11 @@ public final class DriveBackup: @unchecked Sendable {
                 )
             }
 
-            // Assemble the next batch fitting within batchSize and remainingBudget.
+            // Assemble the next batch fitting within batchSize, remainingBudget, and batchMaxBytes.
+            // Always fill at least `minFiles` (up to `transfers`) so large clips still upload in parallel.
             var batch: [BackupPlanItem] = []
             var batchBytes: Int64 = 0
+            let minFiles = min(config.transfers, config.batchSize)
             while index < queue.count && batch.count < config.batchSize {
                 let candidate = queue[index]
                 if let existing = ledger.entries[candidate.relativePath], existing.isVerified, existing.bytes == candidate.bytes,
@@ -638,7 +646,10 @@ public final class DriveBackup: @unchecked Sendable {
                 if candidate.relativePath.contains("\n") || candidate.relativePath.contains("\r") {
                     break
                 }
-                if !batch.isEmpty && (batchBytes + candidate.bytes > remainingBudget || batchBytes + candidate.bytes > config.batchMaxBytes) {
+                if !batch.isEmpty && batchBytes + candidate.bytes > remainingBudget {
+                    break
+                }
+                if batch.count >= minFiles && batchBytes + candidate.bytes > config.batchMaxBytes {
                     break
                 }
                 batch.append(candidate)
@@ -670,6 +681,22 @@ public final class DriveBackup: @unchecked Sendable {
                     return BackupRunResult(
                         stopReason: .paused,
                         message: "Paused",
+                        status: st,
+                        plan: activePlan,
+                        verifiedFiles: verifiedFiles,
+                        verifiedClipLocations: verifiedClips,
+                        mismatches: mismatches,
+                        skippedOverwrites: skippedOverwrites,
+                        failedFiles: failedFiles
+                    )
+                }
+                if !config.schedule.isAllowed(at: nowCancel, calendar: calendar) {
+                    let msg = "Outside backup hours (runs \(config.schedule.plainDescription))"
+                    let st = rebuildAndSaveStatus(ledger: ledger, plan: activePlan, now: nowCancel)
+                    onEvent?(.stopped(.outsideSchedule, msg))
+                    return BackupRunResult(
+                        stopReason: .outsideSchedule,
+                        message: msg,
                         status: st,
                         plan: activePlan,
                         verifiedFiles: verifiedFiles,
@@ -986,7 +1013,7 @@ public final class DriveBackup: @unchecked Sendable {
             "copy",
             "--files-from-raw", filesFromPath,
             "--drive-stop-on-upload-limit",
-            "--transfers", "2",
+            "--transfers", String(config.transfers),
             "--drive-chunk-size", "256M",
             "--tpslimit", "8",
             "--use-json-log",
@@ -1043,6 +1070,22 @@ public final class DriveBackup: @unchecked Sendable {
         }
         setActiveTask(task)
         defer { clearActiveTask() }
+
+        // Stop rclone cleanly right when quiet hours start instead of letting a large batch run past bedtime.
+        var scheduleWatchdog: Task<Void, Never>?
+        if let windowEnd = config.schedule.nextWindowEnd(after: clock(), calendar: calendar) {
+            let delay = max(0, windowEnd.timeIntervalSince(clock()))
+            scheduleWatchdog = Task { [weak self] in
+                if delay > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(min(delay, 86_400) * 1_000_000_000))
+                }
+                guard !Task.isCancelled, let self else { return }
+                if !self.config.schedule.isAllowed(at: self.clock(), calendar: self.calendar) {
+                    task.cancel()
+                }
+            }
+        }
+        defer { scheduleWatchdog?.cancel() }
 
         await withTaskCancellationHandler {
             await task.value
@@ -1126,7 +1169,8 @@ public final class DriveBackup: @unchecked Sendable {
             liveInFlightBytes = progress.bytesTransferred
         }
         if let file = progress.currentFile, !file.isEmpty {
-            liveCurrentFile = file
+            let base = URL(fileURLWithPath: file).lastPathComponent
+            liveCurrentFile = progress.activeTransfers > 1 ? "\(progress.activeTransfers) files · \(base)" : file
         } else if liveCurrentFile == nil {
             liveCurrentFile = fallbackFile
         }

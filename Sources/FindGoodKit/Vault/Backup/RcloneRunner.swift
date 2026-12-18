@@ -122,10 +122,12 @@ public struct RcloneProgress: Equatable, Sendable {
     public var transfersDone: Int
     public var totalTransfers: Int
     public var currentFile: String?
+    /// Number of files actively uploading in parallel right now.
+    public var activeTransfers: Int
 
     public init(bytesTransferred: Int64 = 0, totalBytes: Int64 = 0, bytesPerSecond: Double = 0,
                 etaSeconds: Double? = nil, transfersDone: Int = 0, totalTransfers: Int = 0,
-                currentFile: String? = nil) {
+                currentFile: String? = nil, activeTransfers: Int = 0) {
         self.bytesTransferred = bytesTransferred
         self.totalBytes = totalBytes
         self.bytesPerSecond = bytesPerSecond
@@ -133,6 +135,7 @@ public struct RcloneProgress: Equatable, Sendable {
         self.transfersDone = transfersDone
         self.totalTransfers = totalTransfers
         self.currentFile = currentFile
+        self.activeTransfers = activeTransfers
     }
 }
 
@@ -630,7 +633,8 @@ public final class RcloneRunner: RcloneRunning, @unchecked Sendable {
             etaSeconds: stats.eta,
             transfersDone: stats.transfers ?? 0,
             totalTransfers: stats.totalTransfers ?? 0,
-            currentFile: stats.transferring?.first?.name
+            currentFile: stats.transferring?.first?.name,
+            activeTransfers: stats.transferring?.count ?? 0
         )
     }
 

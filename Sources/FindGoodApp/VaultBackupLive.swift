@@ -28,10 +28,22 @@ import FindGoodKit
     /// the `DriveBackup`).
     var schedule: BackupSchedule { Self.schedule(HomeBaseSettings.load(from: settingsURL).backupSchedule) }
 
-    /// The page's two choices from the kit's: any time, or a window (overnight).
-    static func schedule(_ kit: FindGoodKit.BackupSchedule) -> BackupSchedule { kit == .anyTime ? .anyTime : .overnight }
+    /// The page's three choices from the kit's: daytime (quiet overnight), overnight, or any time.
+    static func schedule(_ kit: FindGoodKit.BackupSchedule) -> BackupSchedule {
+        switch kit {
+        case .anyTime: .anyTime
+        case .daytime: .daytime
+        case .window, .range: .overnight
+        }
+    }
 
-    static func kitSchedule(_ schedule: BackupSchedule) -> FindGoodKit.BackupSchedule { schedule == .anyTime ? .anyTime : .overnight }
+    static func kitSchedule(_ schedule: BackupSchedule) -> FindGoodKit.BackupSchedule {
+        switch schedule {
+        case .daytime: .daytime
+        case .overnight: .overnight
+        case .anyTime: .anyTime
+        }
+    }
 
     /// A choice an older build kept in the app's defaults goes into the base's settings, once.
     private func moveOldSchedule() {
@@ -118,7 +130,7 @@ import FindGoodKit
     /// The pages' backup from the kit's status. Shows `.running` ("Backing up") only while a run is really going.
     static func progress(_ status: BackupStatus, schedule: BackupSchedule, kitSchedule: FindGoodKit.BackupSchedule?, remote: String,
                          folders: [String], now: Date = Date()) -> BackupProgress {
-        let window = kitSchedule ?? (schedule == .overnight ? .overnight : .anyTime)
+        let window = kitSchedule ?? Self.kitSchedule(schedule)
         let phase: BackupProgress.Phase
         if status.paused { phase = .paused }
         else if status.running { phase = .running }
@@ -133,11 +145,12 @@ import FindGoodKit
                               folders: shown, remote: remote, lastProblemAt: status.lastProblem == nil ? nil : status.updated)
     }
 
-    /// "11 pm".
+    /// "11 pm" or "12:30 am".
     static func clock(_ date: Date) -> String {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_AU")
-        f.dateFormat = "h a"
+        let minute = Calendar.current.component(.minute, from: date)
+        f.dateFormat = minute == 0 ? "h a" : "h:mm a"
         return f.string(from: date).lowercased()
     }
 

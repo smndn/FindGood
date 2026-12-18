@@ -201,7 +201,7 @@ struct VaultBackupSettings: View {
         } header: {
             Text("When")
         } footer: {
-            VaultHint(progress.schedule == .overnight ? "The home internet is left free during the day." : "Uploads whenever the home base is on. Overnight leaves the home internet free during the day.")
+            VaultHint(progress.schedule.detail)
         }
         Section {
             ForEach(progress.folders) { folder in

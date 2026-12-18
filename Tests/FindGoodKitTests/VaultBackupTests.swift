@@ -177,7 +177,7 @@ final class VaultBackupTests: XCTestCase {
         let copyCall = try XCTUnwrap(runner.recordedCalls.first { $0.first == "copy" })
         XCTAssertTrue(copyCall.contains("--drive-stop-on-upload-limit"))
         XCTAssertTrue(copyCall.contains("--transfers"))
-        XCTAssertTrue(copyCall.contains("2"))
+        XCTAssertTrue(copyCall.contains("4"))
         XCTAssertTrue(copyCall.contains("--drive-chunk-size"))
         XCTAssertTrue(copyCall.contains("256M"))
         XCTAssertTrue(copyCall.contains("--tpslimit"))
@@ -251,8 +251,21 @@ final class VaultBackupTests: XCTestCase {
         XCTAssertFalse(overnight.isAllowed(at: makeDate(year: 2026, month: 6, day: 2, hour: 22, minute: 59), calendar: utcCalendar))
 
         XCTAssertEqual(try BackupSchedule.parse("23-8"), .window(startHour: 23, endHour: 8))
+        XCTAssertEqual(try BackupSchedule.parse("8:00-0:30"), .daytime)
+        XCTAssertEqual(try BackupSchedule.parse("daytime"), .daytime)
         XCTAssertEqual(try BackupSchedule.parse("any-time"), .anyTime)
         XCTAssertThrowsError(try BackupSchedule.parse("not-hours"))
+
+        // Daytime (08:00–00:30): allowed all day + early after midnight, quiet 00:30–08:00.
+        let daytime = BackupSchedule.daytime
+        XCTAssertTrue(daytime.isAllowed(at: makeDate(year: 2026, month: 6, day: 1, hour: 8, minute: 0), calendar: utcCalendar))
+        XCTAssertTrue(daytime.isAllowed(at: makeDate(year: 2026, month: 6, day: 2, hour: 0, minute: 29), calendar: utcCalendar))
+        XCTAssertFalse(daytime.isAllowed(at: makeDate(year: 2026, month: 6, day: 2, hour: 0, minute: 30), calendar: utcCalendar))
+        XCTAssertFalse(daytime.isAllowed(at: makeDate(year: 2026, month: 6, day: 2, hour: 7, minute: 59), calendar: utcCalendar))
+        XCTAssertEqual(daytime.nextWindowEnd(after: makeDate(year: 2026, month: 6, day: 1, hour: 23, minute: 45), calendar: utcCalendar),
+                       makeDate(year: 2026, month: 6, day: 2, hour: 0, minute: 30))
+        XCTAssertEqual(daytime.nextWindowStart(after: makeDate(year: 2026, month: 6, day: 2, hour: 0, minute: 30), calendar: utcCalendar),
+                       makeDate(year: 2026, month: 6, day: 2, hour: 8, minute: 0))
 
         try writeFile(under: masterRoot, relativePath: "RawFootage/MAY-26/night.mov", content: "night-upload")
         let clock = MutableClock(makeDate(year: 2026, month: 6, day: 2, hour: 14, minute: 0))

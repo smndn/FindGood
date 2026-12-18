@@ -15,11 +15,31 @@ enum BackupSetup: Equatable {
 
 /// When the backup may upload.
 enum BackupSchedule: String, CaseIterable, Equatable {
-    case overnight, anyTime
+    case daytime, overnight, anyTime
 
-    var words: String { self == .overnight ? "Overnight, 11 pm–8 am" : "Any time" }
+    var words: String {
+        switch self {
+        case .daytime: "Daytime"
+        case .overnight: "Overnight"
+        case .anyTime: "Any time"
+        }
+    }
+    /// Plain hours shown under the picker.
+    var detail: String {
+        switch self {
+        case .daytime: "Uploads 8 am–12:30 am, up to 4 files at once. Quiet overnight (12:30 am–8 am) so noisy drives can sleep."
+        case .overnight: "Uploads 11 pm–8 am, up to 4 files at once, so the home internet stays free during the day."
+        case .anyTime: "Uploads whenever the home base is on, up to 4 files at once. Daytime keeps drives quiet overnight."
+        }
+    }
     /// Hours a day it can upload.
-    var hours: Double { self == .overnight ? 9 : 24 }
+    var hours: Double {
+        switch self {
+        case .daytime: 16.5
+        case .overnight: 9
+        case .anyTime: 24
+        }
+    }
 }
 
 /// The backup as the pages show it: `BackupStatus` plus what it's doing now.
@@ -76,7 +96,7 @@ struct BackupProgress: Equatable {
     var activityLine: String? {
         guard phase == .running else { return nil }
         if let raw = status.currentFile, !raw.isEmpty {
-            let name = URL(fileURLWithPath: raw).lastPathComponent
+            let name = raw.contains("/") ? URL(fileURLWithPath: raw).lastPathComponent : raw
             if let inFlight = status.inFlightBytes, inFlight > 0 {
                 return "Uploading \(name) · \(VaultWords.size(inFlight)) in flight"
             }
